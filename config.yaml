@@ -8,7 +8,22 @@ llm:
       base_url: "https://api.openai.com/v1"
     anthropic:
       api_key: "${ANTHROPIC_API_KEY}"
-    # Uncomment for local models:
+    # GLM / Z.AI (OpenAI-compatible) — models: glm-5, glm-4.7, glm-4.6, glm-4.5, glm-4.5-air
+    # glm:
+    #   api_key: "${GLM_API_KEY}"
+    # Groq (OpenAI-compatible) — models: llama-3.3-70b-versatile, llama-3.1-8b-instant, mixtral-8x7b-32768
+    # groq:
+    #   api_key: "${GROQ_API_KEY}"
+    # NVIDIA NIM (OpenAI-compatible, free tier) — models: meta/llama-3.1-405b-instruct, meta/llama-3.1-70b-instruct
+    # nvidia:
+    #   api_key: "${NVIDIA_API_KEY}"
+    # DeepSeek (OpenAI-compatible) — models: deepseek-chat, deepseek-reasoner
+    # deepseek:
+    #   api_key: "${DEEPSEEK_API_KEY}"
+    # OpenRouter (OpenAI-compatible) — any model on openrouter.ai
+    # openrouter:
+    #   api_key: "${OPENROUTER_API_KEY}"
+    # Local models via Ollama (no API key needed):
     # ollama:
     #   base_url: "http://localhost:11434/v1"
 

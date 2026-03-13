@@ -193,6 +193,16 @@ func (c *Config) applyDefaults() {
 				p.BaseURL = "https://api.openai.com/v1"
 			case "anthropic":
 				p.BaseURL = "https://api.anthropic.com/v1"
+			case "groq":
+				p.BaseURL = "https://api.groq.com/openai/v1"
+			case "nvidia":
+				p.BaseURL = "https://integrate.api.nvidia.com/v1"
+			case "glm", "zai":
+				p.BaseURL = "https://api.z.ai/api/paas/v4"
+			case "deepseek":
+				p.BaseURL = "https://api.deepseek.com/v1"
+			case "openrouter":
+				p.BaseURL = "https://openrouter.ai/api/v1"
 			}
 			c.LLM.Providers[name] = p
 		}

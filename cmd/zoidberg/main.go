@@ -19,11 +19,35 @@ import (
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
 	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
 	"github.com/ResistanceIsUseless/zoidberg/internal/webui"
+	"github.com/ResistanceIsUseless/zoidberg/internal/wizard"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
+
+// PromptExtraction is the structured output the LLM returns when parsing
+// a natural language prompt into target/mode/objective fields.
+type PromptExtraction struct {
+	Target    string `json:"target"    description:"The primary target: domain, URL, IP/CIDR, or repo URL"`
+	Mode      string `json:"mode"      description:"One of: bounty, ctf, pentest, recon, code_review"`
+	Objective string `json:"objective" description:"A concise objective description summarizing the user's intent"`
+}
 
 func main() {
+	// ── Subcommand handling (before flag parsing) ────────────────
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "setup", "wizard":
+			configPath := "config.yaml"
+			if len(os.Args) > 2 {
+				configPath = os.Args[2]
+			}
+			if err := wizard.Run(configPath); err != nil {
+				log.Fatalf("Setup failed: %v", err)
+			}
+			os.Exit(0)
+		}
+	}
+
 	var (
 		target     string
 		mode       string
@@ -55,14 +79,18 @@ func main() {
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Zoidberg v%s — Autonomous tool-chaining agent\n\n", version)
 		fmt.Fprintf(os.Stderr, "Usage:\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --target <target> [options]\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --resume <session-id|latest> [options]\n\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg \"<natural language prompt>\"       Describe what you want (auto-extracts target/mode)\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg --target <target> [options]       Start a new scan with explicit flags\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg --resume <session-id|latest>      Resume a session\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg setup [config.yaml]               Run the setup wizard\n\n")
 		fmt.Fprintf(os.Stderr, "Examples:\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --target example.com\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --target https://example.com --mode ctf --objective \"progress through levels\"\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg \"do recon on campuscloud.io and find vulnerabilities on related endpoints\"\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg \"See how far you can get on the Natas CTF at https://overthewire.org/wargames/natas/\"\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg \"do a network penetration test of 192.168.0.0/24\"\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg \"review the source code at https://github.com/org/repo for p0/p1 bugs\"\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg --target example.com --mode recon\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg --target 192.168.0.0/24 --mode pentest --webui :8080\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --resume latest\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --resume abc123-def456 --webui :8080\n\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg --resume latest\n\n")
 		fmt.Fprintf(os.Stderr, "Options:\n")
 		flag.PrintDefaults()
 	}
@@ -74,8 +102,12 @@ func main() {
 		os.Exit(0)
 	}
 
-	if target == "" && resumeID == "" {
-		fmt.Fprintf(os.Stderr, "Error: --target or --resume is required\n\n")
+	// ── Natural language prompt mode ─────────────────────────────
+	// Remaining positional args (after flags) are joined as the prompt.
+	prompt := strings.TrimSpace(strings.Join(flag.Args(), " "))
+
+	if target == "" && resumeID == "" && prompt == "" {
+		fmt.Fprintf(os.Stderr, "Error: provide a prompt, --target, or --resume\n\n")
 		flag.Usage()
 		os.Exit(1)
 	}
@@ -114,6 +146,30 @@ func main() {
 	router, err := llm.NewRouter(cfg)
 	if err != nil {
 		log.Fatalf("Failed to initialize LLM router: %v", err)
+	}
+
+	// ── Extract target/mode/objective from natural language prompt ──
+	if prompt != "" && target == "" {
+		fmt.Printf("Zoidberg v%s\n", version)
+		fmt.Printf("Prompt:      %s\n", prompt)
+		fmt.Println("Parsing prompt...")
+
+		extracted, err := extractFromPrompt(context.Background(), router, prompt)
+		if err != nil {
+			log.Fatalf("Failed to parse prompt: %v", err)
+		}
+
+		target = extracted.Target
+		if mode == "" {
+			mode = extracted.Mode
+			cfg.Agent.DefaultMode = mode
+		}
+		// Use the full original prompt as the objective — it preserves
+		// nuance that a summary might lose.
+		objective = prompt
+
+		fmt.Printf("Extracted:   target=%s  mode=%s\n", target, mode)
+		fmt.Println()
 	}
 
 	// Initialize store.
@@ -205,7 +261,10 @@ func main() {
 			log.Fatalf("Failed to create session: %v", err)
 		}
 
-		fmt.Printf("Zoidberg v%s\n", version)
+		// Only print the header if we didn't already print it during prompt extraction.
+		if prompt == "" {
+			fmt.Printf("Zoidberg v%s\n", version)
+		}
 		fmt.Printf("Target:      %s (%s)\n", target, targetType)
 		fmt.Printf("Mode:        %s\n", cfg.Agent.DefaultMode)
 		fmt.Printf("Objective:   %s\n", objective)
@@ -281,6 +340,52 @@ func main() {
 			}
 		}
 	}
+}
+
+// extractFromPrompt uses the cheap LLM tier to parse a natural language
+// prompt into structured target/mode/objective fields.
+func extractFromPrompt(ctx context.Context, router *llm.Router, prompt string) (*PromptExtraction, error) {
+	messages := []llm.Message{
+		{
+			Role: "system",
+			Content: `You are a prompt parser for a security/analysis tool. Extract structured fields from the user's natural language request.
+
+Rules:
+- target: The primary target (domain, URL, IP/CIDR, or git repo URL). Extract the most specific target mentioned.
+- mode: Classify as one of: bounty, ctf, pentest, recon, code_review
+  - "recon" = reconnaissance, enumeration, finding endpoints/subdomains
+  - "pentest" = network penetration testing, port scanning, vulnerability exploitation
+  - "ctf" = capture the flag challenges, wargames
+  - "bounty" = bug bounty hunting, finding vulnerabilities for reward
+  - "code_review" = source code analysis, finding bugs in code
+- objective: A concise summary of what the user wants to accomplish`,
+		},
+		{
+			Role:    "user",
+			Content: prompt,
+		},
+	}
+
+	result, err := llm.CompleteStructured[PromptExtraction](ctx, router, "cheap", messages)
+	if err != nil {
+		return nil, fmt.Errorf("extract prompt: %w", err)
+	}
+
+	// Validate extracted fields.
+	if result.Target == "" {
+		return nil, fmt.Errorf("could not extract a target from prompt: %q", prompt)
+	}
+
+	// Validate mode — default to recon if the model returned something weird.
+	validModes := map[string]bool{
+		"bounty": true, "ctf": true, "pentest": true,
+		"recon": true, "code_review": true,
+	}
+	if !validModes[result.Mode] {
+		result.Mode = "recon"
+	}
+
+	return &result, nil
 }
 
 // logEvents drains the agent event channel and prints to stdout.

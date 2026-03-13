@@ -297,12 +297,31 @@ func estimateCost(model string, promptTokens, completionTokens int) float64 {
 	}
 
 	rates := map[string]rate{
-		"gpt-4o-mini":               {0.15, 0.60},
-		"gpt-4o":                    {2.50, 10.0},
-		"gpt-4-turbo":               {10.0, 30.0},
+		// OpenAI
+		"gpt-4o-mini": {0.15, 0.60},
+		"gpt-4o":      {2.50, 10.0},
+		"gpt-4-turbo": {10.0, 30.0},
+		// Anthropic
 		"claude-sonnet-4-20250514":  {3.0, 15.0},
 		"claude-3-5-haiku-20241022": {0.80, 4.0},
 		"claude-3-opus-20240229":    {15.0, 75.0},
+		// GLM / Z.AI (approximate; GLM-5 is ~3x the others)
+		"glm-5":       {3.0, 12.0},
+		"glm-4.7":     {1.0, 4.0},
+		"glm-4.6":     {1.0, 4.0},
+		"glm-4.5":     {1.0, 4.0},
+		"glm-4.5-air": {0.30, 1.0},
+		// Groq (free tier — approximate usage-based rates)
+		"llama-3.3-70b-versatile": {0.59, 0.79},
+		"llama-3.1-8b-instant":    {0.05, 0.08},
+		"mixtral-8x7b-32768":      {0.24, 0.24},
+		"gemma2-9b-it":            {0.20, 0.20},
+		// NVIDIA NIM (free tier — rate limit based, costs approximate)
+		"meta/llama-3.1-405b-instruct": {0.0, 0.0},
+		"meta/llama-3.1-70b-instruct":  {0.0, 0.0},
+		// DeepSeek
+		"deepseek-chat":     {0.14, 0.28},
+		"deepseek-reasoner": {0.55, 2.19},
 	}
 
 	r, ok := rates[model]
