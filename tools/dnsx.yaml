@@ -1,0 +1,118 @@
+# tools/dnsx.yaml
+name: dnsx
+description: "DNS toolkit — resolves, brute-forces, and queries multiple record types for domains"
+install: "go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@latest"
+command: "dnsx -d {target} -json -silent {flags}"
+timeout: 300
+
+requires:
+  - domain
+
+produces:
+  - ip
+  - domain
+  - technology
+
+tags: [recon, active, dns, network]
+
+presets:
+  resolve:
+    flags: "-a -aaaa -resp"
+    description: "Resolve A and AAAA records"
+  full:
+    flags: "-a -aaaa -cname -mx -ns -txt -soa -resp"
+    description: "Query all common record types"
+  brute:
+    flags: "-w /usr/share/seclists/Discovery/DNS/subdomains-top1million-5000.txt -a -resp"
+    description: "Subdomain brute-force with resolution"
+  wildcard:
+    flags: "-a -resp -wd"
+    description: "Resolve with wildcard detection"
+  ptr:
+    flags: "-ptr -resp"
+    description: "Reverse DNS lookups"
+
+parsing:
+  format: "jsonl"
+
+  extractors:
+    hosts:
+      enabled: true
+      json_path: ".host"
+      entity_type: "domain"
+      deduplicate: true
+      normalize: "lowercase"
+
+    a_records:
+      enabled: true
+      json_path: ".a"
+      entity_type: "ip"
+      deduplicate: true
+
+    aaaa_records:
+      enabled: true
+      json_path: ".aaaa"
+      entity_type: "ip"
+      deduplicate: true
+
+    cname_records:
+      enabled: true
+      json_path: ".cname"
+      entity_type: "domain"
+      deduplicate: true
+      normalize: "lowercase"
+
+    mx_records:
+      enabled: true
+      json_path: ".mx"
+      entity_type: "domain"
+      deduplicate: true
+      normalize: "lowercase"
+
+    ns_records:
+      enabled: true
+      json_path: ".ns"
+      entity_type: "domain"
+      deduplicate: true
+      normalize: "lowercase"
+
+    txt_records:
+      enabled: true
+      json_path: ".txt"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    custom:
+      enabled: true
+      custom:
+        - name: "spf_records"
+          pattern: '(v=spf1[^"]*)'
+          entity_type: "technology"
+          metadata_key: "spf_record"
+
+        - name: "dmarc_records"
+          pattern: '(v=DMARC1[^"]*)'
+          entity_type: "technology"
+          metadata_key: "dmarc_record"
+
+        - name: "cloud_providers"
+          pattern: '(?i)(amazonaws\.com|azure|cloudfront|googleusercontent|heroku|fastly)'
+          entity_type: "technology"
+          metadata_key: "cloud_provider"
+
+        - name: "takeover_cnames"
+          pattern: '(?i)(s3\.amazonaws\.com|github\.io|herokuapp\.com|azurewebsites\.net|cloudfront\.net|trafficmanager\.net|unbouncepages\.com)'
+          entity_type: "vulnerability"
+          metadata_key: "potential_takeover"
+
+  llm_review:
+    enabled: true
+    trigger: "on_new_entity_types"
+    sample_strategy: "head_tail"
+    sample_size: 2000
+    prompt: |
+      Review this DNS resolution output for security-relevant patterns:
+      CNAME records pointing to decommissioned services (subdomain takeover),
+      missing or weak SPF/DMARC records, internal hostnames leaking in records,
+      IP ranges suggesting cloud vs on-prem infrastructure, DNS provider
+      indicators, and mail server configurations that might be exploitable.

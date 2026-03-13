@@ -1,0 +1,109 @@
+# tools/nuclei.yaml
+name: nuclei
+description: "Vulnerability scanner — runs community and custom templates against targets to identify CVEs, misconfigurations, and exposures"
+install: "go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"
+command: "nuclei -u {target} -json -silent {flags}"
+timeout: 900
+
+requires:
+  - endpoint
+  - domain
+  - ip
+
+produces:
+  - vulnerability
+  - technology
+  - endpoint
+
+tags: [vuln, active, web, scanning]
+
+presets:
+  quick:
+    flags: "-severity critical,high -rate-limit 100"
+    description: "Critical and high severity templates only"
+  standard:
+    flags: "-severity critical,high,medium -rate-limit 50"
+    description: "Critical, high, and medium severity"
+  full:
+    flags: "-rate-limit 25"
+    description: "All templates, slower rate"
+  cves:
+    flags: "-t cves/ -severity critical,high"
+    description: "CVE templates only"
+  misconfig:
+    flags: "-t misconfiguration/ -t exposed-panels/"
+    description: "Misconfigurations and exposed panels"
+  exposures:
+    flags: "-t exposures/ -t token-spray/"
+    description: "Exposed files, tokens, and credentials"
+
+parsing:
+  format: "jsonl"
+
+  extractors:
+    vulnerabilities:
+      enabled: true
+      json_path: ".info.name"
+      entity_type: "vulnerability"
+      deduplicate: true
+
+    severity:
+      enabled: true
+      json_path: ".info.severity"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    matched_url:
+      enabled: true
+      json_path: ".matched-at"
+      entity_type: "endpoint"
+      deduplicate: true
+      normalize: "strip_trailing_slash"
+
+    template_id:
+      enabled: true
+      json_path: ".template-id"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    extracted_results:
+      enabled: true
+      json_path: ".extracted-results"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    technologies:
+      enabled: true
+      json_path: ".info.tags"
+      entity_type: "technology"
+      deduplicate: true
+
+    custom:
+      enabled: true
+      custom:
+        - name: "cve_ids"
+          pattern: '(CVE-\d{4}-\d{4,})'
+          entity_type: "vulnerability"
+          metadata_key: "cve_id"
+
+        - name: "cwe_ids"
+          pattern: '(CWE-\d+)'
+          entity_type: "raw"
+          metadata_key: "cwe_id"
+
+        - name: "ip_addresses"
+          pattern: '(\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b)'
+          entity_type: "ip"
+
+  llm_review:
+    enabled: true
+    trigger: "always"
+    sample_strategy: "head_tail"
+    sample_size: 3000
+    prompt: |
+      Review this nuclei JSON output for findings the parsers might miss:
+      chained vulnerabilities (where multiple low-severity findings combine
+      into a high-severity attack path), implicit information disclosure
+      from response patterns, technology version details in matched content,
+      and any indicators of misconfiguration severity beyond what the
+      template severity rating suggests. Focus on exploitability.

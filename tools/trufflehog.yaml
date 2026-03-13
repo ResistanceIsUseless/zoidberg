@@ -1,0 +1,107 @@
+# tools/trufflehog.yaml
+name: trufflehog
+description: "Secret scanner — discovers leaked credentials, API keys, and tokens in git repos, filesystems, and S3 buckets"
+install: "brew install trufflehog"
+command: "trufflehog {source_type:git} {target} --json --only-verified {flags}"
+timeout: 600
+
+requires:
+  - source_file
+  - domain
+
+produces:
+  - secret
+  - vulnerability
+
+tags: [secrets, code_review, passive, credentials]
+
+presets:
+  git:
+    source_type: "git"
+    flags: "--only-verified"
+    description: "Scan git repo for verified secrets"
+  git_all:
+    source_type: "git"
+    flags: ""
+    description: "Scan git repo for all secrets (including unverified)"
+  filesystem:
+    source_type: "filesystem"
+    flags: "--only-verified"
+    description: "Scan filesystem path for verified secrets"
+  github_org:
+    source_type: "github"
+    flags: "--org={target} --only-verified"
+    description: "Scan entire GitHub organization"
+  s3:
+    source_type: "s3"
+    flags: "--bucket={target} --only-verified"
+    description: "Scan S3 bucket for secrets"
+
+parsing:
+  format: "jsonl"
+
+  extractors:
+    secrets:
+      enabled: true
+      json_path: ".Raw"
+      entity_type: "secret"
+      deduplicate: true
+
+    detector_type:
+      enabled: true
+      json_path: ".DetectorType"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    source_metadata:
+      enabled: true
+      json_path: ".SourceMetadata"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    verified:
+      enabled: true
+      json_path: ".Verified"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    custom:
+      enabled: true
+      custom:
+        - name: "aws_keys"
+          pattern: '(AKIA[0-9A-Z]{16})'
+          entity_type: "secret"
+          metadata_key: "aws_access_key"
+
+        - name: "github_tokens"
+          pattern: '(gh[ps]_[A-Za-z0-9]{36,})'
+          entity_type: "secret"
+          metadata_key: "github_token"
+
+        - name: "jwt_tokens"
+          pattern: '(eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)'
+          entity_type: "secret"
+          metadata_key: "jwt_token"
+
+        - name: "private_keys"
+          pattern: '(-----BEGIN (?:RSA |DSA |EC )?PRIVATE KEY-----)'
+          entity_type: "secret"
+          metadata_key: "private_key"
+
+        - name: "file_paths"
+          pattern: '"file":"([^"]+)"'
+          entity_type: "source_file"
+
+  llm_review:
+    enabled: true
+    trigger: "always"
+    sample_strategy: "head_tail"
+    sample_size: 2000
+    prompt: |
+      Review this TruffleHog secret scanning output for context:
+      assess the severity of each finding (active vs rotated credentials),
+      identify patterns suggesting systematic credential mismanagement,
+      note any secrets that might grant access to additional systems
+      (lateral movement potential), and flag secrets in files that suggest
+      they were committed accidentally vs intentionally (e.g., example
+      configs vs production configs).

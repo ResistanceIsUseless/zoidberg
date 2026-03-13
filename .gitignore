@@ -1,0 +1,43 @@
+# Binaries
+/zoidberg
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Go build artifacts
+/vendor/
+
+# SQLite databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Environment / secrets
+.env
+.envrc
+
+# macOS
+.DS_Store
+.DS_Store?
+._*
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Temp directories
+/tmp/
+./tmp/
+
+# Session data
+/sessions/
+
+# Debug
+__debug_bin*
+*.test
+*.out
+*.prof

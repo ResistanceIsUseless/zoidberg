@@ -1,0 +1,306 @@
+package tools
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"gopkg.in/yaml.v3"
+)
+
+// ── Manifest types (YAML-backed) ───────────────────────────────────────────
+
+// ToolManifest is the full parsed YAML manifest for a single tool.
+type ToolManifest struct {
+	Name        string            `yaml:"name"`
+	Description string            `yaml:"description"`
+	Install     string            `yaml:"install"`
+	Command     string            `yaml:"command"`
+	Timeout     int               `yaml:"timeout"` // seconds
+	Replaces    []string          `yaml:"replaces,omitempty"`
+	Requires    []string          `yaml:"requires,omitempty"`
+	Produces    []string          `yaml:"produces,omitempty"`
+	Tags        []string          `yaml:"tags,omitempty"`
+	Presets     map[string]Preset `yaml:"presets,omitempty"`
+	Parsing     ParsingConfig     `yaml:"parsing"`
+}
+
+// Preset is a named set of flags for a tool.
+type Preset struct {
+	Flags       string `yaml:"flags"`
+	Description string `yaml:"description,omitempty"`
+}
+
+// ParsingConfig describes how to extract findings from tool output.
+type ParsingConfig struct {
+	Format     string                     `yaml:"format,omitempty"` // "json" | "jsonl" | ""
+	Extractors map[string]ExtractorConfig `yaml:"extractors,omitempty"`
+	LLMReview  *LLMReviewConfig           `yaml:"llm_review,omitempty"`
+}
+
+// ExtractorConfig is the per-extractor block inside parsing.extractors.
+// Fields are a superset — each extractor type uses only the fields it needs.
+type ExtractorConfig struct {
+	Enabled             bool              `yaml:"enabled"`
+	JSONPath            string            `yaml:"json_path,omitempty"`
+	JSONFilter          string            `yaml:"json_filter,omitempty"`
+	EntityType          string            `yaml:"entity_type,omitempty"`
+	EntityMappings      []EntityMapping   `yaml:"entity_mappings,omitempty"`
+	Deduplicate         bool              `yaml:"deduplicate,omitempty"`
+	Normalize           string            `yaml:"normalize,omitempty"`
+	StoreAs             string            `yaml:"store_as,omitempty"` // "metadata" to store as session metadata
+	Interesting         []string          `yaml:"interesting,omitempty"`
+	DetectRoutingSplits bool              `yaml:"detect_routing_splits,omitempty"`
+	ExtractJSURLs       bool              `yaml:"extract_js_urls,omitempty"`
+	InlinePatterns      []string          `yaml:"inline_patterns,omitempty"`
+	HiddenFields        bool              `yaml:"hidden_fields,omitempty"`
+	ActionsAsEndpoints  bool              `yaml:"actions_as_endpoints,omitempty"`
+	Confidence          string            `yaml:"confidence,omitempty"`
+	MetadataKey         string            `yaml:"metadata_key,omitempty"`
+	Custom              []CustomExtractor `yaml:"custom,omitempty"`
+}
+
+// EntityMapping maps a JSON field to an entity type.
+type EntityMapping struct {
+	Field       string `yaml:"field"`
+	EntityType  string `yaml:"entity_type,omitempty"`
+	Confidence  string `yaml:"confidence,omitempty"`
+	MetadataKey string `yaml:"metadata_key,omitempty"`
+}
+
+// CustomExtractor is a regex or json_filter based custom rule.
+type CustomExtractor struct {
+	Name        string `yaml:"name"`
+	Pattern     string `yaml:"pattern,omitempty"`
+	JSONFilter  string `yaml:"json_filter,omitempty"`
+	EntityType  string `yaml:"entity_type"`
+	MetadataKey string `yaml:"metadata_key,omitempty"`
+	Confidence  string `yaml:"confidence,omitempty"`
+}
+
+// LLMReviewConfig controls the optional smart-LLM pass over raw output.
+type LLMReviewConfig struct {
+	Enabled        bool   `yaml:"enabled"`
+	Trigger        string `yaml:"trigger"`         // "always" | "on_new_entity_types" | "on_anomaly"
+	SampleStrategy string `yaml:"sample_strategy"` // "head_tail" | "random" | "full"
+	SampleSize     int    `yaml:"sample_size"`     // chars
+	Prompt         string `yaml:"prompt"`
+}
+
+// ── Summary type (lightweight, always available) ───────────────────────────
+
+// ToolSummary is the lightweight view used for LLM context and gap filtering.
+type ToolSummary struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Produces    []string `json:"produces"`
+	Requires    []string `json:"requires,omitempty"`
+	Replaces    []string `json:"replaces,omitempty"`
+	IsCompound  bool     `json:"is_compound"`
+	Installed   bool     `json:"installed"` // populated lazily
+}
+
+// ── Registry ───────────────────────────────────────────────────────────────
+
+// Registry discovers and loads tool manifests from a directory.
+// Manifests are lazy-loaded: summaries are always available, full manifests
+// are parsed only on GetTool().
+type Registry struct {
+	dir string
+
+	mu        sync.RWMutex
+	summaries map[string]*ToolSummary  // always populated on scan
+	manifests map[string]*ToolManifest // lazily populated
+	files     map[string]string        // name → file path
+
+	// compound tool tracking: replaced tool → compound tool name
+	replacements map[string]string
+}
+
+// NewRegistry creates a registry and scans the given directory for YAML manifests.
+func NewRegistry(dir string) (*Registry, error) {
+	r := &Registry{
+		dir:          dir,
+		summaries:    make(map[string]*ToolSummary),
+		manifests:    make(map[string]*ToolManifest),
+		files:        make(map[string]string),
+		replacements: make(map[string]string),
+	}
+	if err := r.scan(); err != nil {
+		return nil, fmt.Errorf("registry scan: %w", err)
+	}
+	return r, nil
+}
+
+// scan reads all .yaml files in the tools directory, parsing only the
+// lightweight header fields needed for summaries.
+func (r *Registry) scan() error {
+	entries, err := os.ReadDir(r.dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil // empty registry is fine
+		}
+		return fmt.Errorf("read tools dir %s: %w", r.dir, err)
+	}
+
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".yaml") && !strings.HasSuffix(name, ".yml") {
+			continue
+		}
+		path := filepath.Join(r.dir, name)
+		if err := r.loadSummary(path); err != nil {
+			return fmt.Errorf("load %s: %w", path, err)
+		}
+	}
+
+	// Build replacement map: for each compound tool, record what it replaces.
+	for _, s := range r.summaries {
+		if len(s.Replaces) > 0 {
+			for _, replaced := range s.Replaces {
+				r.replacements[replaced] = s.Name
+			}
+		}
+	}
+
+	return nil
+}
+
+// loadSummary parses just enough of a YAML manifest to build a ToolSummary.
+func (r *Registry) loadSummary(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+
+	// Parse only the lightweight fields.
+	var header struct {
+		Name        string   `yaml:"name"`
+		Description string   `yaml:"description"`
+		Produces    []string `yaml:"produces"`
+		Requires    []string `yaml:"requires"`
+		Replaces    []string `yaml:"replaces"`
+	}
+	if err := yaml.Unmarshal(data, &header); err != nil {
+		return fmt.Errorf("parse %s: %w", path, err)
+	}
+	if header.Name == "" {
+		return fmt.Errorf("manifest %s missing 'name' field", path)
+	}
+
+	r.summaries[header.Name] = &ToolSummary{
+		Name:        header.Name,
+		Description: header.Description,
+		Produces:    header.Produces,
+		Requires:    header.Requires,
+		Replaces:    header.Replaces,
+		IsCompound:  len(header.Replaces) > 0,
+	}
+	r.files[header.Name] = path
+	return nil
+}
+
+// ListTools returns summaries for all discovered tools.
+func (r *Registry) ListTools() []ToolSummary {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	result := make([]ToolSummary, 0, len(r.summaries))
+	for _, s := range r.summaries {
+		result = append(result, *s)
+	}
+	return result
+}
+
+// GetTool returns the full manifest for a tool, loading it lazily.
+func (r *Registry) GetTool(name string) (*ToolManifest, error) {
+	r.mu.RLock()
+	if m, ok := r.manifests[name]; ok {
+		r.mu.RUnlock()
+		return m, nil
+	}
+	r.mu.RUnlock()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	// Double-check after acquiring write lock.
+	if m, ok := r.manifests[name]; ok {
+		return m, nil
+	}
+
+	path, ok := r.files[name]
+	if !ok {
+		return nil, fmt.Errorf("unknown tool: %s", name)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read manifest %s: %w", path, err)
+	}
+
+	var manifest ToolManifest
+	if err := yaml.Unmarshal(data, &manifest); err != nil {
+		return nil, fmt.Errorf("parse manifest %s: %w", path, err)
+	}
+
+	r.manifests[name] = &manifest
+	return &manifest, nil
+}
+
+// ToolsForGap returns tools that produce the given entity type.
+// Compound tools appear first; tools that are replaced by an available
+// compound tool are deprioritized (placed at the end).
+func (r *Registry) ToolsForGap(entityType string) []ToolSummary {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	var primary []ToolSummary
+	var fallback []ToolSummary
+
+	for _, s := range r.summaries {
+		if !produces(s.Produces, entityType) {
+			continue
+		}
+
+		// Is this tool replaced by a compound tool that's also in the registry?
+		if compoundName, replaced := r.replacements[s.Name]; replaced {
+			if _, compoundExists := r.summaries[compoundName]; compoundExists {
+				fallback = append(fallback, *s)
+				continue
+			}
+		}
+
+		// Compound tools first, then others.
+		if s.IsCompound {
+			primary = append([]ToolSummary{*s}, primary...)
+		} else {
+			primary = append(primary, *s)
+		}
+	}
+
+	return append(primary, fallback...)
+}
+
+// ToolCount returns the number of discovered tools.
+func (r *Registry) ToolCount() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.summaries)
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+func produces(list []string, entityType string) bool {
+	for _, p := range list {
+		if strings.EqualFold(p, entityType) {
+			return true
+		}
+	}
+	return false
+}

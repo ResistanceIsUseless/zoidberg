@@ -1,0 +1,159 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/ResistanceIsUseless/zoidberg/internal/config"
+)
+
+// OpenAIClient implements LLMClient for OpenAI-compatible APIs.
+// Covers: OpenAI, OpenRouter, Ollama, LM Studio, Groq, DeepSeek.
+type OpenAIClient struct {
+	name    string
+	apiKey  string
+	baseURL string
+	http    *http.Client
+}
+
+// NewOpenAIClient creates an OpenAI-compatible provider client.
+func NewOpenAIClient(name string, cfg config.ProviderConfig) *OpenAIClient {
+	baseURL := cfg.BaseURL
+	if baseURL == "" {
+		baseURL = "https://api.openai.com/v1"
+	}
+	return &OpenAIClient{
+		name:    name,
+		apiKey:  cfg.APIKey,
+		baseURL: baseURL,
+		http: &http.Client{
+			Timeout: 120 * time.Second,
+		},
+	}
+}
+
+func (c *OpenAIClient) Name() string          { return c.name }
+func (c *OpenAIClient) SupportsToolUse() bool { return true }
+
+// openAIRequest is the request body for /v1/chat/completions.
+type openAIRequest struct {
+	Model       string          `json:"model"`
+	Messages    []openAIMessage `json:"messages"`
+	MaxTokens   int             `json:"max_tokens,omitempty"`
+	Temperature float64         `json:"temperature"`
+	Tools       []ToolDef       `json:"tools,omitempty"`
+}
+
+type openAIMessage struct {
+	Role       string     `json:"role"`
+	Content    string     `json:"content"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+}
+
+// openAIResponse is the response from /v1/chat/completions.
+type openAIResponse struct {
+	ID      string `json:"id"`
+	Choices []struct {
+		Index        int           `json:"index"`
+		Message      openAIMessage `json:"message"`
+		FinishReason string        `json:"finish_reason"`
+	} `json:"choices"`
+	Usage struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+		TotalTokens      int `json:"total_tokens"`
+	} `json:"usage"`
+	Model string `json:"model"`
+	Error *struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+	} `json:"error,omitempty"`
+}
+
+// Complete sends a chat completion request to the OpenAI-compatible API.
+func (c *OpenAIClient) Complete(ctx context.Context, req CompletionRequest) (*CompletionResponse, error) {
+	// Convert messages to OpenAI format.
+	msgs := make([]openAIMessage, len(req.Messages))
+	for i, m := range req.Messages {
+		msgs[i] = openAIMessage{
+			Role:       m.Role,
+			Content:    m.Content,
+			ToolCalls:  m.ToolCalls,
+			ToolCallID: m.ToolCallID,
+		}
+	}
+
+	body := openAIRequest{
+		Model:       req.Model,
+		Messages:    msgs,
+		MaxTokens:   req.MaxTokens,
+		Temperature: req.Temperature,
+		Tools:       req.Tools,
+	}
+
+	jsonBody, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
+
+	url := c.baseURL + "/chat/completions"
+	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(jsonBody))
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+
+	httpReq.Header.Set("Content-Type", "application/json")
+	if c.apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+
+	httpResp, err := c.http.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("http request: %w", err)
+	}
+	defer httpResp.Body.Close()
+
+	respBody, err := io.ReadAll(httpResp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+
+	if httpResp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
+	}
+
+	var oaiResp openAIResponse
+	if err := json.Unmarshal(respBody, &oaiResp); err != nil {
+		return nil, fmt.Errorf("unmarshal response: %w", err)
+	}
+
+	if oaiResp.Error != nil {
+		return nil, fmt.Errorf("API error: %s (%s)", oaiResp.Error.Message, oaiResp.Error.Type)
+	}
+
+	if len(oaiResp.Choices) == 0 {
+		return nil, fmt.Errorf("no choices in response")
+	}
+
+	choice := oaiResp.Choices[0]
+	cost := estimateCost(req.Model, oaiResp.Usage.PromptTokens, oaiResp.Usage.CompletionTokens)
+
+	return &CompletionResponse{
+		Content:      choice.Message.Content,
+		ToolCalls:    choice.Message.ToolCalls,
+		Model:        oaiResp.Model,
+		FinishReason: choice.FinishReason,
+		Usage: Usage{
+			PromptTokens:     oaiResp.Usage.PromptTokens,
+			CompletionTokens: oaiResp.Usage.CompletionTokens,
+			TotalTokens:      oaiResp.Usage.TotalTokens,
+			EstimatedCost:    cost,
+		},
+	}, nil
+}

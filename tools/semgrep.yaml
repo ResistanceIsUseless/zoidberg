@@ -1,0 +1,115 @@
+# tools/semgrep.yaml
+name: semgrep
+description: "Static analysis — scans source code for security vulnerabilities, bugs, and anti-patterns using semantic rules"
+install: "pip3 install semgrep"
+command: "semgrep --config {config:auto} {target} --json --quiet {flags}"
+timeout: 600
+
+requires:
+  - source_file
+
+produces:
+  - vulnerability
+  - secret
+
+tags: [code_review, static, security, sast]
+
+presets:
+  auto:
+    config: "auto"
+    flags: ""
+    description: "Auto-detect language and use recommended rules"
+  security:
+    config: "p/security-audit"
+    flags: ""
+    description: "Security-focused rules only"
+  owasp:
+    config: "p/owasp-top-ten"
+    flags: ""
+    description: "OWASP Top 10 vulnerability patterns"
+  secrets:
+    config: "p/secrets"
+    flags: ""
+    description: "Hardcoded secrets and credentials"
+  ci:
+    config: "p/ci"
+    flags: "--error"
+    description: "CI-friendly rules with exit code on findings"
+  python:
+    config: "p/python"
+    flags: ""
+    description: "Python-specific rules"
+  javascript:
+    config: "p/javascript"
+    flags: ""
+    description: "JavaScript/TypeScript-specific rules"
+  go:
+    config: "p/golang"
+    flags: ""
+    description: "Go-specific rules"
+
+parsing:
+  format: "json"
+
+  extractors:
+    findings:
+      enabled: true
+      json_path: ".results[].check_id"
+      entity_type: "vulnerability"
+      deduplicate: true
+
+    severity:
+      enabled: true
+      json_path: ".results[].extra.severity"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    file_paths:
+      enabled: true
+      json_path: ".results[].path"
+      entity_type: "source_file"
+      deduplicate: true
+
+    messages:
+      enabled: true
+      json_path: ".results[].extra.message"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    lines:
+      enabled: true
+      json_path: ".results[].extra.lines"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    custom:
+      enabled: true
+      custom:
+        - name: "cwe_ids"
+          pattern: '(CWE-\d+)'
+          entity_type: "vulnerability"
+          metadata_key: "cwe_id"
+
+        - name: "owasp_categories"
+          pattern: '(?i)(A0[1-9]|A10):(\d{4})'
+          entity_type: "raw"
+          metadata_key: "owasp_category"
+
+        - name: "hardcoded_secrets"
+          pattern: '(?i)(password|secret|token|api[_-]?key|private[_-]?key)\s*[=:]\s*["\x27]([^"\x27]{8,})'
+          entity_type: "secret"
+          metadata_key: "hardcoded_secret"
+
+  llm_review:
+    enabled: true
+    trigger: "always"
+    sample_strategy: "head_tail"
+    sample_size: 3000
+    prompt: |
+      Review this Semgrep static analysis output for security context:
+      identify the highest-risk findings based on exploitability (not just
+      severity rating), note patterns suggesting systemic issues (e.g.,
+      the same vulnerability class across multiple files), identify
+      potential false positives, and highlight findings that could be
+      chained together for compound exploits. Consider the code context
+      provided in the findings.

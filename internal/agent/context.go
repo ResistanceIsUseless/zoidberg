@@ -1,0 +1,317 @@
+// Package agent implements the autonomous tool-chaining loop.
+// context.go assembles minimal LLM prompts from SQLite data.
+package agent
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/ResistanceIsUseless/zoidberg/internal/store"
+	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
+)
+
+// ── Context types ──────────────────────────────────────────────────────────
+
+// AgentContext holds the assembled data for a single iteration's prompts.
+// Nothing here is sent to an LLM directly — prompt builders use these
+// fields to compose messages within their token budgets.
+type AgentContext struct {
+	Target    string
+	Mode      string
+	Objective string
+	Iteration int
+	MaxIter   int
+
+	EntityCounts  map[string]int           // entity_type → count
+	NotableItems  map[string][]NotableItem // entity_type → top N items
+	ToolsRun      []string                 // distinct tool names already executed
+	ToolIndex     []ToolEntry              // all available tools (name + one-liner)
+	LastToolRun   *LastToolSummary         // compressed summary of the most recent run
+	Stagnation    bool                     // true if no new findings for N runs
+	StagnationRun int                      // how many runs with zero new findings
+}
+
+// NotableItem is a single "interesting" finding surfaced in context.
+type NotableItem struct {
+	Value      string
+	SourceTool string
+	Confidence string
+	Note       string // human-readable annotation (e.g. "403 on admin panel")
+}
+
+// ToolEntry is the minimal tool representation for LLM context.
+type ToolEntry struct {
+	Name        string
+	Description string
+}
+
+// LastToolSummary is a compressed recap of the most recent tool run.
+type LastToolSummary struct {
+	Tool        string
+	NewFindings int
+	EntityTypes map[string]int // entity_type → count from this run
+	DurationMs  int64
+	ExitCode    int
+}
+
+// ── Context builder ────────────────────────────────────────────────────────
+
+// ContextBuilder assembles AgentContext from store data.
+type ContextBuilder struct {
+	store    *store.Store
+	registry *tools.Registry
+
+	// Configurable limits.
+	NotablePerType int // max notable items per entity type (default 5)
+	StagnationRuns int // runs-back to check for stagnation (default 3)
+}
+
+// NewContextBuilder creates a context builder.
+func NewContextBuilder(s *store.Store, reg *tools.Registry) *ContextBuilder {
+	return &ContextBuilder{
+		store:          s,
+		registry:       reg,
+		NotablePerType: 5,
+		StagnationRuns: 3,
+	}
+}
+
+// Build assembles the full AgentContext for the current iteration.
+func (cb *ContextBuilder) Build(session *store.Session) (*AgentContext, error) {
+	ctx := &AgentContext{
+		Target:       session.Target,
+		Mode:         session.Mode,
+		Objective:    session.Objective,
+		Iteration:    session.Iteration,
+		EntityCounts: make(map[string]int),
+		NotableItems: make(map[string][]NotableItem),
+	}
+
+	// 1. Entity counts.
+	counts, err := cb.store.GetEntityCounts(session.ID)
+	if err != nil {
+		return nil, fmt.Errorf("get entity counts: %w", err)
+	}
+	for _, ec := range counts {
+		ctx.EntityCounts[ec.EntityType] = ec.Count
+	}
+
+	// 2. Notable items — top N per entity type.
+	for entityType := range ctx.EntityCounts {
+		findings, err := cb.store.GetNotableFindings(session.ID, entityType, cb.NotablePerType)
+		if err != nil {
+			return nil, fmt.Errorf("get notable %s: %w", entityType, err)
+		}
+		items := make([]NotableItem, 0, len(findings))
+		for _, f := range findings {
+			items = append(items, NotableItem{
+				Value:      f.Value,
+				SourceTool: f.SourceTool,
+				Confidence: f.Confidence,
+				Note:       annotate(f),
+			})
+		}
+		ctx.NotableItems[entityType] = items
+	}
+
+	// 3. Tools already run.
+	toolsRun, err := cb.store.GetToolsRun(session.ID)
+	if err != nil {
+		return nil, fmt.Errorf("get tools run: %w", err)
+	}
+	ctx.ToolsRun = toolsRun
+
+	// 4. Tool index (names + one-liners from registry).
+	allTools := cb.registry.ListTools()
+	ctx.ToolIndex = make([]ToolEntry, 0, len(allTools))
+	for _, t := range allTools {
+		ctx.ToolIndex = append(ctx.ToolIndex, ToolEntry{
+			Name:        t.Name,
+			Description: t.Description,
+		})
+	}
+	sort.Slice(ctx.ToolIndex, func(i, j int) bool {
+		return ctx.ToolIndex[i].Name < ctx.ToolIndex[j].Name
+	})
+
+	// 5. Last tool run summary.
+	runs, err := cb.store.GetToolRuns(session.ID)
+	if err != nil {
+		return nil, fmt.Errorf("get tool runs: %w", err)
+	}
+	if len(runs) > 0 {
+		last := runs[len(runs)-1]
+		ctx.LastToolRun = &LastToolSummary{
+			Tool:        last.Tool,
+			NewFindings: last.FindingsCount,
+			DurationMs:  last.DurationMs,
+			ExitCode:    last.ExitCode,
+		}
+	}
+
+	// 6. Stagnation detection.
+	if len(runs) >= cb.StagnationRuns {
+		newCount, err := cb.store.CountNewFindingsSince(session.ID, cb.StagnationRuns)
+		if err == nil && newCount == 0 {
+			ctx.Stagnation = true
+			ctx.StagnationRun = cb.StagnationRuns
+		}
+	}
+
+	return ctx, nil
+}
+
+// ── Prompt formatters ──────────────────────────────────────────────────────
+
+// FormatToolSelect renders the context for the cheap LLM tool selection
+// prompt. Budget: ~200 tokens.
+func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tools.ToolSummary) string {
+	var b strings.Builder
+
+	fmt.Fprintf(&b, "Target: %s\n", ac.Target)
+	fmt.Fprintf(&b, "Mode: %s\n", ac.Mode)
+	fmt.Fprintf(&b, "Objective: %s\n\n", ac.Objective)
+
+	// Entity counts.
+	b.WriteString("Current findings:\n")
+	if len(ac.EntityCounts) == 0 {
+		b.WriteString("- (none yet)\n")
+	} else {
+		types := sortedKeys(ac.EntityCounts)
+		for _, t := range types {
+			fmt.Fprintf(&b, "- %s: %d\n", t, ac.EntityCounts[t])
+		}
+	}
+
+	// Gap hint.
+	if gap != nil {
+		fmt.Fprintf(&b, "\nGap: %s — %s\n", gap.GapType, gap.Reason)
+	}
+
+	// Available tools for this gap.
+	b.WriteString("\nAvailable tools for this gap:\n")
+	for _, t := range availableTools {
+		fmt.Fprintf(&b, "- %s: %s\n", t.Name, t.Description)
+	}
+
+	// Last tool summary.
+	if ac.LastToolRun != nil {
+		fmt.Fprintf(&b, "\nLast tool run: %s found %d new finding(s)\n",
+			ac.LastToolRun.Tool, ac.LastToolRun.NewFindings)
+	}
+
+	b.WriteString("\nSelect the next tool and arguments. Respond as JSON:\n")
+	b.WriteString(`{"tool": "...", "args": {"target": "..."}, "reason": "..."}`)
+	b.WriteString("\n")
+
+	return b.String()
+}
+
+// FormatAnalysis renders the context for the smart LLM analysis/done
+// evaluation prompt. Budget: ~500-900 tokens.
+func (ac *AgentContext) FormatAnalysis(isDoneEval bool) string {
+	var b strings.Builder
+
+	fmt.Fprintf(&b, "Target: %s\n", ac.Target)
+	fmt.Fprintf(&b, "Mode: %s\n", ac.Mode)
+	fmt.Fprintf(&b, "Objective: %s\n", ac.Objective)
+	fmt.Fprintf(&b, "Iteration: %d", ac.Iteration)
+	if ac.MaxIter > 0 {
+		fmt.Fprintf(&b, " of %d", ac.MaxIter)
+	}
+	b.WriteString("\n\n")
+
+	// Findings summary with notable items.
+	b.WriteString("Findings summary:\n")
+	if len(ac.EntityCounts) == 0 {
+		b.WriteString("- (none yet)\n")
+	} else {
+		types := sortedKeys(ac.EntityCounts)
+		for _, t := range types {
+			notable := ac.NotableItems[t]
+			if len(notable) == 0 {
+				fmt.Fprintf(&b, "- %d %s\n", ac.EntityCounts[t], t)
+				continue
+			}
+			notes := make([]string, 0, len(notable))
+			for _, n := range notable {
+				if n.Note != "" {
+					notes = append(notes, n.Note)
+				} else {
+					notes = append(notes, n.Value)
+				}
+			}
+			// Show count + notable items inline.
+			fmt.Fprintf(&b, "- %d %s — notable: %s\n",
+				ac.EntityCounts[t], t, strings.Join(notes, ", "))
+		}
+	}
+
+	// Tools executed.
+	if len(ac.ToolsRun) > 0 {
+		fmt.Fprintf(&b, "\nTools executed: %s\n", strings.Join(ac.ToolsRun, ", "))
+	}
+
+	// Stagnation.
+	if ac.Stagnation {
+		fmt.Fprintf(&b, "Stagnation: last %d tools found 0 new entities\n", ac.StagnationRun)
+	}
+
+	b.WriteString("\nEvaluate:\n")
+	b.WriteString("1. Is the objective met? Should we stop?\n")
+	b.WriteString("2. Are there unexplored attack surfaces worth pursuing?\n")
+	b.WriteString("3. Should we pivot to a different approach?\n\n")
+
+	b.WriteString("Respond as JSON:\n")
+	if isDoneEval {
+		b.WriteString(`{"done": true/false, "reason": "...", "next_suggestion": "..." or null}`)
+	} else {
+		b.WriteString(`{"done": true/false, "reason": "...", "next_suggestion": "..." or null}`)
+	}
+	b.WriteString("\n")
+
+	return b.String()
+}
+
+// FormatRawReview renders the context for smart LLM raw output review.
+// Budget: ~2000-2500 tokens. The raw sample is provided separately.
+func FormatRawReview(toolName, prompt, rawSample string) string {
+	var b strings.Builder
+
+	fmt.Fprintf(&b, "Tool: %s\n\n", toolName)
+	b.WriteString("Raw output sample:\n```\n")
+	b.WriteString(rawSample)
+	b.WriteString("\n```\n\n")
+	b.WriteString(prompt)
+	b.WriteString("\n\nReport findings as JSON array:\n")
+	b.WriteString(`[{"entity_type": "...", "value": "...", "confidence": "high|medium|low", "note": "..."}]`)
+	b.WriteString("\n")
+
+	return b.String()
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+// annotate produces a short human-readable note for a finding based on
+// its metadata. Returns "" if nothing notable.
+func annotate(f store.Finding) string {
+	if f.Metadata == "" {
+		return ""
+	}
+	// Keep it simple: if metadata is short enough, use it as the note.
+	if len(f.Metadata) < 100 {
+		return f.Value + " (" + f.Metadata + ")"
+	}
+	return f.Value
+}
+
+// sortedKeys returns map keys in sorted order.
+func sortedKeys(m map[string]int) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}

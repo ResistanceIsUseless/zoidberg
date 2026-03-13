@@ -1,0 +1,587 @@
+// Package store provides SQLite-backed persistence for sessions,
+// findings, tool runs, raw output, and LLM call tracking.
+package store
+
+import (
+	"bytes"
+	"compress/zlib"
+	"database/sql"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
+)
+
+// Store wraps a SQLite database with typed CRUD methods.
+type Store struct {
+	db *sql.DB
+}
+
+// Session represents a single agent run.
+type Session struct {
+	ID          string    `json:"id"`
+	Target      string    `json:"target"`
+	Mode        string    `json:"mode"`
+	Objective   string    `json:"objective"`
+	Status      string    `json:"status"`
+	Iteration   int       `json:"iteration"`
+	TotalCost   float64   `json:"total_cost"`
+	TotalTokens int       `json:"total_tokens"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// Finding is a compressed piece of intelligence extracted from tool output.
+type Finding struct {
+	ID         int64     `json:"id"`
+	SessionID  string    `json:"session_id"`
+	EntityType string    `json:"entity_type"`
+	Value      string    `json:"value"`
+	SourceTool string    `json:"source_tool"`
+	Confidence string    `json:"confidence"`
+	Metadata   string    `json:"metadata,omitempty"` // JSON blob
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+// ToolRun records a single tool execution.
+type ToolRun struct {
+	ID            int64     `json:"id"`
+	SessionID     string    `json:"session_id"`
+	Tool          string    `json:"tool"`
+	Command       string    `json:"command"`
+	Args          string    `json:"args,omitempty"` // JSON array
+	ExitCode      int       `json:"exit_code"`
+	DurationMs    int64     `json:"duration_ms"`
+	FindingsCount int       `json:"findings_count"`
+	Cost          float64   `json:"cost"`
+	Tokens        int       `json:"tokens"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// LLMCall records a single call to an LLM provider.
+type LLMCall struct {
+	ID               int64     `json:"id"`
+	SessionID        string    `json:"session_id"`
+	Tier             string    `json:"tier"`
+	Provider         string    `json:"provider"`
+	Model            string    `json:"model"`
+	PromptTokens     int       `json:"prompt_tokens"`
+	CompletionTokens int       `json:"completion_tokens"`
+	Cost             float64   `json:"cost"`
+	Purpose          string    `json:"purpose"`
+	CreatedAt        time.Time `json:"created_at"`
+}
+
+// EntityCount holds entity type to count mappings.
+type EntityCount struct {
+	EntityType string `json:"entity_type"`
+	Count      int    `json:"count"`
+}
+
+// New opens (or creates) a SQLite database at path and runs migrations.
+func New(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("open database %s: %w", path, err)
+	}
+
+	// Enable WAL mode for better concurrency.
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("set WAL mode: %w", err)
+	}
+
+	s := &Store{db: db}
+	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+
+	return s, nil
+}
+
+// Close closes the underlying database connection.
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+// migrate creates all tables if they don't exist.
+func (s *Store) migrate() error {
+	schema := `
+	CREATE TABLE IF NOT EXISTS sessions (
+		id          TEXT PRIMARY KEY,
+		target      TEXT NOT NULL,
+		mode        TEXT NOT NULL,
+		objective   TEXT NOT NULL,
+		status      TEXT DEFAULT 'running',
+		iteration   INTEGER DEFAULT 0,
+		total_cost  REAL DEFAULT 0,
+		total_tokens INTEGER DEFAULT 0,
+		created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+		updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS findings (
+		id          INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id  TEXT NOT NULL REFERENCES sessions(id),
+		entity_type TEXT NOT NULL,
+		value       TEXT NOT NULL,
+		source_tool TEXT NOT NULL,
+		confidence  TEXT DEFAULT 'medium',
+		metadata    TEXT,
+		created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+		UNIQUE(session_id, entity_type, value)
+	);
+	CREATE INDEX IF NOT EXISTS idx_findings_session_type ON findings(session_id, entity_type);
+	CREATE INDEX IF NOT EXISTS idx_findings_session_tool ON findings(session_id, source_tool);
+
+	CREATE TABLE IF NOT EXISTS tool_runs (
+		id          INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id  TEXT NOT NULL REFERENCES sessions(id),
+		tool        TEXT NOT NULL,
+		command     TEXT NOT NULL,
+		args        TEXT,
+		exit_code   INTEGER,
+		duration_ms INTEGER,
+		findings_count INTEGER DEFAULT 0,
+		cost        REAL DEFAULT 0,
+		tokens      INTEGER DEFAULT 0,
+		created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS raw_output (
+		id          INTEGER PRIMARY KEY AUTOINCREMENT,
+		run_id      INTEGER NOT NULL REFERENCES tool_runs(id),
+		stdout      BLOB,
+		stderr      BLOB,
+		created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS llm_calls (
+		id                INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id        TEXT NOT NULL REFERENCES sessions(id),
+		tier              TEXT NOT NULL,
+		provider          TEXT NOT NULL,
+		model             TEXT NOT NULL,
+		prompt_tokens     INTEGER,
+		completion_tokens INTEGER,
+		cost              REAL,
+		purpose           TEXT,
+		created_at        DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+	`
+	_, err := s.db.Exec(schema)
+	return err
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+// CreateSession inserts a new session and returns its generated ID.
+func (s *Store) CreateSession(target, mode, objective string) (string, error) {
+	id := uuid.New().String()
+	_, err := s.db.Exec(
+		`INSERT INTO sessions (id, target, mode, objective) VALUES (?, ?, ?, ?)`,
+		id, target, mode, objective,
+	)
+	if err != nil {
+		return "", fmt.Errorf("create session: %w", err)
+	}
+	return id, nil
+}
+
+// GetSession retrieves a session by ID.
+func (s *Store) GetSession(id string) (*Session, error) {
+	row := s.db.QueryRow(
+		`SELECT id, target, mode, objective, status, iteration,
+		        total_cost, total_tokens, created_at, updated_at
+		 FROM sessions WHERE id = ?`, id,
+	)
+	var sess Session
+	err := row.Scan(
+		&sess.ID, &sess.Target, &sess.Mode, &sess.Objective,
+		&sess.Status, &sess.Iteration, &sess.TotalCost,
+		&sess.TotalTokens, &sess.CreatedAt, &sess.UpdatedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get session %s: %w", id, err)
+	}
+	return &sess, nil
+}
+
+// ListSessions returns recent sessions, optionally filtered by status.
+// If status is empty, all sessions are returned. Results are ordered by
+// updated_at descending. The limit parameter caps the number of rows.
+func (s *Store) ListSessions(status string, limit int) ([]Session, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+
+	var rows *sql.Rows
+	var err error
+
+	if status != "" {
+		rows, err = s.db.Query(
+			`SELECT id, target, mode, objective, status, iteration,
+			        total_cost, total_tokens, created_at, updated_at
+			 FROM sessions WHERE status = ?
+			 ORDER BY updated_at DESC LIMIT ?`, status, limit,
+		)
+	} else {
+		rows, err = s.db.Query(
+			`SELECT id, target, mode, objective, status, iteration,
+			        total_cost, total_tokens, created_at, updated_at
+			 FROM sessions
+			 ORDER BY updated_at DESC LIMIT ?`, limit,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list sessions: %w", err)
+	}
+	defer rows.Close()
+
+	var sessions []Session
+	for rows.Next() {
+		var sess Session
+		if err := rows.Scan(
+			&sess.ID, &sess.Target, &sess.Mode, &sess.Objective,
+			&sess.Status, &sess.Iteration, &sess.TotalCost,
+			&sess.TotalTokens, &sess.CreatedAt, &sess.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan session: %w", err)
+		}
+		sessions = append(sessions, sess)
+	}
+	return sessions, rows.Err()
+}
+
+// UpdateSessionStatus sets the session status and updated_at timestamp.
+func (s *Store) UpdateSessionStatus(id, status string) error {
+	_, err := s.db.Exec(
+		`UPDATE sessions SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		status, id,
+	)
+	return err
+}
+
+// IncrementIteration bumps the iteration counter for a session.
+func (s *Store) IncrementIteration(id string) error {
+	_, err := s.db.Exec(
+		`UPDATE sessions SET iteration = iteration + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		id,
+	)
+	return err
+}
+
+// UpdateSessionCost adds cost and token counts to the session totals.
+func (s *Store) UpdateSessionCost(id string, cost float64, tokens int) error {
+	_, err := s.db.Exec(
+		`UPDATE sessions SET total_cost = total_cost + ?, total_tokens = total_tokens + ?,
+		 updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		cost, tokens, id,
+	)
+	return err
+}
+
+// ---------------------------------------------------------------------------
+// Findings
+// ---------------------------------------------------------------------------
+
+// SaveFindings inserts a batch of findings, ignoring duplicates (UNIQUE constraint).
+func (s *Store) SaveFindings(sessionID string, findings []Finding) (int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.Prepare(
+		`INSERT OR IGNORE INTO findings (session_id, entity_type, value, source_tool, confidence, metadata)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("prepare insert: %w", err)
+	}
+	defer stmt.Close()
+
+	inserted := 0
+	for _, f := range findings {
+		res, err := stmt.Exec(sessionID, f.EntityType, f.Value, f.SourceTool, f.Confidence, f.Metadata)
+		if err != nil {
+			return inserted, fmt.Errorf("insert finding: %w", err)
+		}
+		n, _ := res.RowsAffected()
+		inserted += int(n)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit: %w", err)
+	}
+	return inserted, nil
+}
+
+// GetEntityCounts returns finding counts grouped by entity type for a session.
+func (s *Store) GetEntityCounts(sessionID string) ([]EntityCount, error) {
+	rows, err := s.db.Query(
+		`SELECT entity_type, COUNT(*) as count FROM findings
+		 WHERE session_id = ? GROUP BY entity_type`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var counts []EntityCount
+	for rows.Next() {
+		var ec EntityCount
+		if err := rows.Scan(&ec.EntityType, &ec.Count); err != nil {
+			return nil, err
+		}
+		counts = append(counts, ec)
+	}
+	return counts, rows.Err()
+}
+
+// GetNotableFindings returns the most recent N findings for a given entity type.
+func (s *Store) GetNotableFindings(sessionID, entityType string, limit int) ([]Finding, error) {
+	rows, err := s.db.Query(
+		`SELECT id, session_id, entity_type, value, source_tool, confidence, metadata, created_at
+		 FROM findings WHERE session_id = ? AND entity_type = ?
+		 ORDER BY created_at DESC LIMIT ?`,
+		sessionID, entityType, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var findings []Finding
+	for rows.Next() {
+		var f Finding
+		var meta sql.NullString
+		if err := rows.Scan(&f.ID, &f.SessionID, &f.EntityType, &f.Value,
+			&f.SourceTool, &f.Confidence, &meta, &f.CreatedAt); err != nil {
+			return nil, err
+		}
+		if meta.Valid {
+			f.Metadata = meta.String
+		}
+		findings = append(findings, f)
+	}
+	return findings, rows.Err()
+}
+
+// CountNewFindingsSince counts findings created after the Nth-most-recent tool run.
+// Used for stagnation detection.
+func (s *Store) CountNewFindingsSince(sessionID string, runsBack int) (int, error) {
+	var count int
+	err := s.db.QueryRow(
+		`SELECT COUNT(*) FROM findings WHERE session_id = ? AND created_at > (
+			SELECT created_at FROM tool_runs WHERE session_id = ?
+			ORDER BY created_at DESC LIMIT 1 OFFSET ?
+		)`,
+		sessionID, sessionID, runsBack,
+	).Scan(&count)
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+// ---------------------------------------------------------------------------
+// Tool Runs
+// ---------------------------------------------------------------------------
+
+// SaveToolRun records a tool execution and returns the generated run ID.
+func (s *Store) SaveToolRun(sessionID string, run ToolRun) (int64, error) {
+	res, err := s.db.Exec(
+		`INSERT INTO tool_runs (session_id, tool, command, args, exit_code, duration_ms, findings_count, cost, tokens)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sessionID, run.Tool, run.Command, run.Args, run.ExitCode,
+		run.DurationMs, run.FindingsCount, run.Cost, run.Tokens,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("save tool run: %w", err)
+	}
+	return res.LastInsertId()
+}
+
+// GetToolsRun returns the distinct tool names that have been executed in a session.
+func (s *Store) GetToolsRun(sessionID string) ([]string, error) {
+	rows, err := s.db.Query(
+		`SELECT DISTINCT tool FROM tool_runs WHERE session_id = ?`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var tools []string
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err != nil {
+			return nil, err
+		}
+		tools = append(tools, t)
+	}
+	return tools, rows.Err()
+}
+
+// GetToolRuns returns all tool runs for a session ordered by time.
+func (s *Store) GetToolRuns(sessionID string) ([]ToolRun, error) {
+	rows, err := s.db.Query(
+		`SELECT id, session_id, tool, command, args, exit_code, duration_ms,
+		        findings_count, cost, tokens, created_at
+		 FROM tool_runs WHERE session_id = ? ORDER BY created_at ASC`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var runs []ToolRun
+	for rows.Next() {
+		var r ToolRun
+		var args sql.NullString
+		if err := rows.Scan(&r.ID, &r.SessionID, &r.Tool, &r.Command, &args,
+			&r.ExitCode, &r.DurationMs, &r.FindingsCount, &r.Cost, &r.Tokens,
+			&r.CreatedAt); err != nil {
+			return nil, err
+		}
+		if args.Valid {
+			r.Args = args.String
+		}
+		runs = append(runs, r)
+	}
+	return runs, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// Raw Output (compressed)
+// ---------------------------------------------------------------------------
+
+// SaveRawOutput stores zlib-compressed stdout/stderr for a tool run.
+func (s *Store) SaveRawOutput(runID int64, stdout, stderr []byte) error {
+	compStdout, err := compressBytes(stdout)
+	if err != nil {
+		return fmt.Errorf("compress stdout: %w", err)
+	}
+	compStderr, err := compressBytes(stderr)
+	if err != nil {
+		return fmt.Errorf("compress stderr: %w", err)
+	}
+	_, err = s.db.Exec(
+		`INSERT INTO raw_output (run_id, stdout, stderr) VALUES (?, ?, ?)`,
+		runID, compStdout, compStderr,
+	)
+	return err
+}
+
+// GetRawOutput retrieves and decompresses raw output for a tool run.
+func (s *Store) GetRawOutput(runID int64) (stdout, stderr []byte, err error) {
+	var compStdout, compStderr []byte
+	err = s.db.QueryRow(
+		`SELECT stdout, stderr FROM raw_output WHERE run_id = ?`, runID,
+	).Scan(&compStdout, &compStderr)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	stdout, err = decompressBytes(compStdout)
+	if err != nil {
+		return nil, nil, fmt.Errorf("decompress stdout: %w", err)
+	}
+	stderr, err = decompressBytes(compStderr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("decompress stderr: %w", err)
+	}
+	return stdout, stderr, nil
+}
+
+// ---------------------------------------------------------------------------
+// LLM Calls
+// ---------------------------------------------------------------------------
+
+// SaveLLMCall records an LLM invocation for cost tracking.
+func (s *Store) SaveLLMCall(sessionID string, call LLMCall) error {
+	_, err := s.db.Exec(
+		`INSERT INTO llm_calls (session_id, tier, provider, model, prompt_tokens, completion_tokens, cost, purpose)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		sessionID, call.Tier, call.Provider, call.Model,
+		call.PromptTokens, call.CompletionTokens, call.Cost, call.Purpose,
+	)
+	return err
+}
+
+// GetSessionCost returns the total cost and token count for a session.
+func (s *Store) GetSessionCost(sessionID string) (cost float64, tokens int, err error) {
+	err = s.db.QueryRow(
+		`SELECT COALESCE(SUM(cost), 0), COALESCE(SUM(prompt_tokens + completion_tokens), 0)
+		 FROM llm_calls WHERE session_id = ?`,
+		sessionID,
+	).Scan(&cost, &tokens)
+	return
+}
+
+// GetLLMCalls returns all LLM calls for a session.
+func (s *Store) GetLLMCalls(sessionID string) ([]LLMCall, error) {
+	rows, err := s.db.Query(
+		`SELECT id, session_id, tier, provider, model, prompt_tokens,
+		        completion_tokens, cost, purpose, created_at
+		 FROM llm_calls WHERE session_id = ? ORDER BY created_at ASC`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var calls []LLMCall
+	for rows.Next() {
+		var c LLMCall
+		if err := rows.Scan(&c.ID, &c.SessionID, &c.Tier, &c.Provider, &c.Model,
+			&c.PromptTokens, &c.CompletionTokens, &c.Cost, &c.Purpose,
+			&c.CreatedAt); err != nil {
+			return nil, err
+		}
+		calls = append(calls, c)
+	}
+	return calls, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+func compressBytes(data []byte) ([]byte, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	var buf bytes.Buffer
+	w := zlib.NewWriter(&buf)
+	if _, err := w.Write(data); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func decompressBytes(data []byte) ([]byte, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	r, err := zlib.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	return io.ReadAll(r)
+}

@@ -1,0 +1,53 @@
+# Zoidberg Configuration
+# Environment variables are expanded: ${VAR_NAME}
+
+llm:
+  providers:
+    openai:
+      api_key: "${OPENAI_API_KEY}"
+      base_url: "https://api.openai.com/v1"
+    anthropic:
+      api_key: "${ANTHROPIC_API_KEY}"
+    # Uncomment for local models:
+    # ollama:
+    #   base_url: "http://localhost:11434/v1"
+
+  tiers:
+    cheap:
+      provider: openai
+      model: gpt-4o-mini
+      max_tokens: 1024
+      temperature: 0.3
+    smart:
+      provider: anthropic
+      model: claude-sonnet-4-20250514
+      max_tokens: 4096
+      temperature: 0.7
+    parse:
+      provider: openai
+      model: gpt-4o-mini
+      max_tokens: 512
+      temperature: 0.1
+
+  fallbacks:
+    - from: openai
+      to: anthropic
+
+  cost_tracking: true
+
+agent:
+  max_iterations: 30
+  stagnation_threshold: 3    # trigger smart eval after N iterations with no new findings
+  smart_eval_interval: 5     # periodic smart model evaluation every N iterations
+  default_mode: recon        # bounty | ctf | pentest | recon | code_review
+
+webui:
+  enabled: false
+  listen: ":8080"
+
+tools:
+  dir: "tools"               # directory containing YAML tool manifests
+  auto_install: false         # automatically install missing tools
+
+prompts:
+  dir: "prompts"              # directory containing prompt templates

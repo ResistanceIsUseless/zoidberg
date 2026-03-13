@@ -1,0 +1,100 @@
+# tools/httpx.yaml
+name: httpx
+description: "HTTP toolkit — probes URLs for status codes, titles, technologies, content types, and response headers"
+install: "go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest"
+command: "httpx -u {target} -silent -json -title -status-code -tech-detect -follow-redirects {flags}"
+timeout: 300
+
+requires:
+  - domain
+  - endpoint
+  - ip
+
+produces:
+  - endpoint
+  - technology
+  - header_pattern
+  - ip
+
+tags: [recon, web, http, probing]
+
+presets:
+  quick:
+    flags: "-status-code -title"
+    description: "Status codes and titles only"
+  full:
+    flags: "-title -status-code -tech-detect -follow-redirects -cdn -content-type -web-server"
+    description: "Full HTTP analysis with CDN and tech detection"
+  headers:
+    flags: "-title -status-code -response-header -follow-redirects"
+    description: "Include full response headers"
+
+parsing:
+  format: "jsonl"
+
+  extractors:
+    urls:
+      enabled: true
+      json_path: ".url"
+      entity_type: "endpoint"
+      deduplicate: true
+      normalize: "strip_trailing_slash"
+
+    technologies:
+      enabled: true
+      json_path: ".tech"
+      entity_type: "technology"
+      deduplicate: true
+
+    resolved_ips:
+      enabled: true
+      json_path: ".a"
+      entity_type: "ip"
+      deduplicate: true
+
+    response_headers:
+      enabled: true
+      json_path: ".header"
+      interesting:
+        - "x-powered-by"
+        - "server"
+        - "x-forwarded-*"
+        - "x-backend-*"
+        - "x-amz-*"
+        - "cf-*"
+        - "x-debug-*"
+        - "x-request-id"
+        - "x-aspnet-*"
+        - "x-runtime"
+      detect_routing_splits: true
+
+    titles:
+      enabled: true
+      json_path: ".title"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    custom:
+      enabled: true
+      custom:
+        - name: "cdn_detection"
+          pattern: '(?i)(cloudflare|cloudfront|akamai|fastly|incapsula|sucuri|stackpath)'
+          entity_type: "technology"
+          metadata_key: "cdn_provider"
+
+        - name: "redirect_chains"
+          pattern: '"chain_status_codes":\[([^\]]+)\]'
+          entity_type: "raw"
+          metadata_key: "redirect_chain"
+
+  llm_review:
+    enabled: true
+    trigger: "on_new_entity_types"
+    sample_strategy: "head_tail"
+    sample_size: 2000
+    prompt: |
+      Review this httpx JSON output for patterns the structural parsers
+      might miss: unusual response header combinations indicating load
+      balancers or WAFs, interesting redirect patterns, status code
+      anomalies suggesting access control issues, technology fingerprints
+      from response bodies, and any indicators of misconfiguration.

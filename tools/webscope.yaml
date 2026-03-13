@@ -1,0 +1,128 @@
+# tools/webscope.yaml
+name: webscope
+description: "Compound web analysis — progressive discovery flows with built-in crawling, JS analysis (jsluice), GraphQL/WebSocket detection, pattern matching, and structured JSONL output. Preferred over individual web tools."
+install: "go install github.com/resistanceisuseless/webscope@latest"
+command: "webscope -target {target} -flow {flow:in-depth} -of jsonl {flags}"
+timeout: 600  # longer timeout — runs full discovery pipeline internally
+
+# WebScope replaces multiple individual web analysis tools
+replaces:
+  - katana       # built-in crawling via katana Go library
+  - waybackurls  # historical endpoint discovery covered by in-depth/intense flows
+  - httpx        # for web content analysis (not subdomain-level HTTP probing)
+
+requires:
+  - domain    # needs a live domain or URL to analyze
+  - endpoint  # or existing endpoints to start from
+
+produces:
+  - endpoint
+  - javascript_source
+  - hidden_field
+  - header_pattern
+  - technology
+  - form
+  - secret
+  - graphql_endpoint
+  - websocket_endpoint
+  - vulnerability
+
+# Flow presets for the agent to select from
+presets:
+  quick:
+    flags: "-flow quick"
+    description: "robots.txt + sitemap + basic paths (~30 requests)"
+  in-depth:
+    flags: "-flow in-depth"
+    description: "Default: + crawling + jsluice + deeper analysis (~100 requests)"
+  intense:
+    flags: "-flow intense -depth 3 -max-requests 1000"
+    description: "Maximum coverage: + large wordlists + deep crawling + GraphQL + WebSocket + patterns (~500+ requests)"
+  stealth:
+    flags: "-flow in-depth -rate 2 -timeout 30"
+    description: "Low rate limit, longer timeouts for stealth"
+
+parsing:
+  # WebScope outputs JSONL by default — each line is a self-contained JSON record
+  format: "jsonl"
+
+  extractors:
+    paths:
+      enabled: true
+      json_path: ".discovery.paths[]"
+      entity_mappings:
+        - field: ".url"
+          entity_type: "endpoint"
+        - field: ".source"
+          metadata_key: "discovery_source"
+        - field: ".status"
+          metadata_key: "status_code"
+        - field: ".content_type"
+          metadata_key: "content_type"
+        - field: ".title"
+          metadata_key: "page_title"
+      deduplicate: true
+      normalize: "strip_param_values"
+
+    endpoints:
+      enabled: true
+      json_path: ".discovery.endpoints[]"
+      entity_mappings:
+        - field: ".path"
+          entity_type: "endpoint"
+        - field: ".type"
+          metadata_key: "endpoint_type"
+        - field: ".method"
+          metadata_key: "http_method"
+        - field: ".source"
+          metadata_key: "discovery_source"
+      deduplicate: true
+
+    secrets:
+      enabled: true
+      json_path: ".discovery.secrets[]"
+      entity_mappings:
+        - field: ".value"
+          entity_type: "secret"
+          confidence: "high"
+        - field: ".type"
+          metadata_key: "secret_type"
+        - field: ".context"
+          metadata_key: "context"
+        - field: ".source"
+          metadata_key: "discovery_source"
+
+    findings:
+      enabled: true
+      json_path: ".discovery.findings[]"
+      entity_mappings:
+        - field: ".url"
+          entity_type: "vulnerability"
+        - field: ".type"
+          metadata_key: "finding_type"
+        - field: ".severity"
+          metadata_key: "severity"
+        - field: ".details"
+          metadata_key: "details"
+
+    statistics:
+      enabled: true
+      # Summary record (type: "summary") appears as last JSONL line
+      json_filter: 'select(.type == "summary")'
+      json_path: ".statistics"
+      store_as: "metadata"
+
+  llm_review:
+    enabled: true
+    trigger: "always"
+    sample_strategy: "head_tail"
+    sample_size: 3000
+    prompt: |
+      Review this webscope JSONL output for findings the structural parsers
+      might miss: unusual response patterns indicating backend routing or
+      WAF behavior, interesting JavaScript variable names or API calls found
+      by jsluice, hidden form fields suggesting debug or admin functionality,
+      GraphQL introspection results revealing sensitive types, WebSocket
+      endpoints with authentication gaps, authentication patterns, secret
+      patterns not caught by built-in detectors, and information disclosure
+      in error pages or headers.

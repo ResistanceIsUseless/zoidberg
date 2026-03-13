@@ -1,0 +1,196 @@
+package agent
+
+import (
+	"fmt"
+	"net"
+	"regexp"
+	"strings"
+
+	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
+)
+
+// ── Target type detection ──────────────────────────────────────────────────
+
+// TargetType classifies the user-provided target.
+type TargetType string
+
+const (
+	TargetDomain TargetType = "domain"
+	TargetIP     TargetType = "ip"
+	TargetURL    TargetType = "url"
+	TargetRepo   TargetType = "repo"
+)
+
+var (
+	cidrPattern = regexp.MustCompile(`^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(/\d{1,2})?$`)
+	repoPattern = regexp.MustCompile(`(?i)(github|gitlab|bitbucket)\.(com|org)/`)
+)
+
+// DetectTargetType classifies a target string via simple pattern matching.
+func DetectTargetType(target string) TargetType {
+	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+		// Check if it's a repo URL.
+		if repoPattern.MatchString(target) {
+			return TargetRepo
+		}
+		return TargetURL
+	}
+	if repoPattern.MatchString(target) {
+		return TargetRepo
+	}
+	if cidrPattern.MatchString(target) {
+		return TargetIP
+	}
+	if ip := net.ParseIP(target); ip != nil {
+		return TargetIP
+	}
+	return TargetDomain
+}
+
+// ── Priority chains ────────────────────────────────────────────────────────
+
+// priorityChains defines the default entity type priority order per target type.
+// Earlier entries represent bigger gaps (should be filled first).
+var priorityChains = map[TargetType][]string{
+	TargetDomain: {"domain", "ip", "port", "service", "endpoint", "technology", "vulnerability"},
+	TargetIP:     {"host", "port", "service", "endpoint", "technology", "vulnerability"},
+	TargetURL:    {"endpoint", "javascript_source", "form", "technology", "vulnerability"},
+	TargetRepo:   {"source_file", "dependency", "secret", "vulnerability"},
+}
+
+// ── Gap analysis ───────────────────────────────────────────────────────────
+
+// GapAnalysis identifies the entity type with the biggest coverage gap.
+type GapAnalysis struct {
+	GapType      string         // entity type with biggest gap
+	Reason       string         // human-readable explanation
+	Available    []string       // tool names that produce this entity type
+	EntityCounts map[string]int // current counts per entity type
+}
+
+// IdentifyGap examines entity counts against the priority chain for the
+// target type and returns the most important missing entity type.
+func IdentifyGap(ctx *AgentContext, registry *tools.Registry) *GapAnalysis {
+	targetType := DetectTargetType(ctx.Target)
+	chain := priorityChains[targetType]
+
+	gap := &GapAnalysis{
+		EntityCounts: ctx.EntityCounts,
+	}
+
+	// Walk the priority chain. The first entity type with zero count
+	// (or significantly under-explored) is the gap.
+	for _, entityType := range chain {
+		count := ctx.EntityCounts[entityType]
+
+		// Check if any tool that produces this type has been run.
+		available := registry.ToolsForGap(entityType)
+		if len(available) == 0 {
+			continue // no tools for this type, skip
+		}
+
+		toolNames := make([]string, len(available))
+		for i, t := range available {
+			toolNames[i] = t.Name
+		}
+
+		if count == 0 {
+			gap.GapType = entityType
+			gap.Reason = fmt.Sprintf("have not discovered any %s yet", entityType)
+			gap.Available = toolNames
+			return gap
+		}
+
+		// Check for ratio gaps: e.g., have 47 domains but only 5 ports.
+		// A 10:1 ratio or greater suggests under-exploration.
+		for _, priorType := range chain {
+			if priorType == entityType {
+				break
+			}
+			priorCount := ctx.EntityCounts[priorType]
+			if priorCount > 0 && count > 0 && priorCount/count >= 10 {
+				gap.GapType = entityType
+				gap.Reason = fmt.Sprintf("have %d %s but only %d %s",
+					priorCount, priorType, count, entityType)
+				gap.Available = toolNames
+				return gap
+			}
+		}
+	}
+
+	// No clear gap — find the deepest entity type in the chain that has
+	// available tools and might benefit from more exploration.
+	for i := len(chain) - 1; i >= 0; i-- {
+		entityType := chain[i]
+		available := registry.ToolsForGap(entityType)
+		if len(available) == 0 {
+			continue
+		}
+		toolNames := make([]string, len(available))
+		for j, t := range available {
+			toolNames[j] = t.Name
+		}
+		gap.GapType = entityType
+		gap.Reason = fmt.Sprintf("deepening %s coverage (currently %d)",
+			entityType, ctx.EntityCounts[entityType])
+		gap.Available = toolNames
+		return gap
+	}
+
+	// Fallback — nothing available.
+	gap.GapType = "unknown"
+	gap.Reason = "no tools available for any entity type in the priority chain"
+	return gap
+}
+
+// ── Done evaluation ────────────────────────────────────────────────────────
+
+// ShouldEvaluateDone returns true if conditions warrant a smart LLM done check.
+// Triggers: stagnation, periodic interval, or max iteration reached.
+func ShouldEvaluateDone(ctx *AgentContext, periodicInterval int) bool {
+	// Always check at iteration 1 (sanity check on first findings).
+	if ctx.Iteration > 0 && ctx.Iteration == 1 {
+		return false // too early
+	}
+
+	// Stagnation triggers early evaluation.
+	if ctx.Stagnation {
+		return true
+	}
+
+	// Periodic evaluation every N iterations.
+	if periodicInterval > 0 && ctx.Iteration > 0 && ctx.Iteration%periodicInterval == 0 {
+		return true
+	}
+
+	// Max iteration reached.
+	if ctx.MaxIter > 0 && ctx.Iteration >= ctx.MaxIter {
+		return true
+	}
+
+	return false
+}
+
+// ── Tool decision ──────────────────────────────────────────────────────────
+
+// ToolDecision is the cheap LLM's response for which tool to run next.
+type ToolDecision struct {
+	Tool   string            `json:"tool"`
+	Args   map[string]string `json:"args"`
+	Reason string            `json:"reason"`
+}
+
+// AnalysisResult is the smart LLM's evaluation of the current session state.
+type AnalysisResult struct {
+	Done           bool   `json:"done"`
+	Reason         string `json:"reason"`
+	NextSuggestion string `json:"next_suggestion"`
+}
+
+// RawReviewFinding is a single finding from the smart LLM raw output review.
+type RawReviewFinding struct {
+	EntityType string `json:"entity_type"`
+	Value      string `json:"value"`
+	Confidence string `json:"confidence"`
+	Note       string `json:"note"`
+}

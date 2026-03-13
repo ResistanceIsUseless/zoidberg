@@ -1,0 +1,229 @@
+// Package config handles loading, validation, and environment variable
+// expansion for zoidberg's YAML configuration.
+package config
+
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config is the top-level configuration structure.
+type Config struct {
+	LLM     LLMConfig     `yaml:"llm"`
+	Agent   AgentConfig   `yaml:"agent"`
+	WebUI   WebUIConfig   `yaml:"webui"`
+	Tools   ToolsConfig   `yaml:"tools"`
+	Prompts PromptsConfig `yaml:"prompts"`
+}
+
+// LLMConfig configures LLM providers and tier routing.
+type LLMConfig struct {
+	Providers    map[string]ProviderConfig `yaml:"providers"`
+	Tiers        map[string]TierConfig     `yaml:"tiers"`
+	Fallbacks    []FallbackConfig          `yaml:"fallbacks"`
+	CostTracking bool                      `yaml:"cost_tracking"`
+}
+
+// ProviderConfig configures a single LLM provider.
+type ProviderConfig struct {
+	APIKey  string `yaml:"api_key"`
+	BaseURL string `yaml:"base_url"`
+}
+
+// TierConfig maps a tier name (cheap/smart/parse) to a provider+model.
+type TierConfig struct {
+	Provider    string  `yaml:"provider"`
+	Model       string  `yaml:"model"`
+	MaxTokens   int     `yaml:"max_tokens"`
+	Temperature float64 `yaml:"temperature"`
+}
+
+// FallbackConfig defines provider fallback chains.
+type FallbackConfig struct {
+	From string `yaml:"from"`
+	To   string `yaml:"to"`
+}
+
+// AgentConfig controls the agent loop behavior.
+type AgentConfig struct {
+	MaxIterations       int    `yaml:"max_iterations"`
+	StagnationThreshold int    `yaml:"stagnation_threshold"`
+	SmartEvalInterval   int    `yaml:"smart_eval_interval"`
+	DefaultMode         string `yaml:"default_mode"`
+}
+
+// WebUIConfig controls the embedded web dashboard.
+type WebUIConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	Listen  string `yaml:"listen"`
+}
+
+// ToolsConfig controls tool manifest discovery.
+type ToolsConfig struct {
+	Dir         string `yaml:"dir"`
+	AutoInstall bool   `yaml:"auto_install"`
+}
+
+// PromptsConfig controls prompt template discovery.
+type PromptsConfig struct {
+	Dir string `yaml:"dir"`
+}
+
+// envVarRegex matches ${VAR_NAME} patterns.
+var envVarRegex = regexp.MustCompile(`\$\{([^}]+)\}`)
+
+// Load reads a YAML config file, expands environment variables, and
+// validates the result.
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+
+	// Expand ${VAR} references before parsing YAML.
+	expanded := expandEnvVars(string(data))
+
+	var cfg Config
+	if err := yaml.Unmarshal([]byte(expanded), &cfg); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+
+	if err := cfg.validate(); err != nil {
+		return nil, fmt.Errorf("validate config: %w", err)
+	}
+
+	cfg.applyDefaults()
+	return &cfg, nil
+}
+
+// expandEnvVars replaces ${VAR} with os.Getenv(VAR).
+func expandEnvVars(s string) string {
+	return envVarRegex.ReplaceAllStringFunc(s, func(match string) string {
+		key := match[2 : len(match)-1] // strip ${ and }
+		if val, ok := os.LookupEnv(key); ok {
+			return val
+		}
+		return match // leave unresolved if env var not set
+	})
+}
+
+// validate checks that the config is internally consistent.
+func (c *Config) validate() error {
+	// Must have at least one provider.
+	if len(c.LLM.Providers) == 0 {
+		return fmt.Errorf("llm.providers: at least one provider required")
+	}
+
+	// Each tier must reference a known provider.
+	for tierName, tier := range c.LLM.Tiers {
+		if _, ok := c.LLM.Providers[tier.Provider]; !ok {
+			return fmt.Errorf("llm.tiers.%s: provider %q not defined in providers", tierName, tier.Provider)
+		}
+		if tier.Model == "" {
+			return fmt.Errorf("llm.tiers.%s: model is required", tierName)
+		}
+	}
+
+	// Fallback references must be valid provider names.
+	for _, fb := range c.LLM.Fallbacks {
+		if _, ok := c.LLM.Providers[fb.From]; !ok {
+			return fmt.Errorf("llm.fallbacks: from provider %q not defined", fb.From)
+		}
+		if _, ok := c.LLM.Providers[fb.To]; !ok {
+			return fmt.Errorf("llm.fallbacks: to provider %q not defined", fb.To)
+		}
+	}
+
+	// Detect unresolved ${VAR} in API keys — these indicate missing env vars
+	// and would cause silent auth failures at runtime.
+	for name, p := range c.LLM.Providers {
+		if envVarRegex.MatchString(p.APIKey) {
+			unresolved := envVarRegex.FindString(p.APIKey)
+			return fmt.Errorf("llm.providers.%s.api_key: environment variable %s is not set", name, unresolved)
+		}
+	}
+
+	// Validate mode if set.
+	if c.Agent.DefaultMode != "" {
+		validModes := map[string]bool{
+			"bounty": true, "ctf": true, "pentest": true,
+			"recon": true, "code_review": true,
+		}
+		if !validModes[c.Agent.DefaultMode] {
+			return fmt.Errorf("agent.default_mode: %q is not valid (bounty|ctf|pentest|recon|code_review)", c.Agent.DefaultMode)
+		}
+	}
+
+	return nil
+}
+
+// applyDefaults fills in zero-valued fields with sensible defaults.
+func (c *Config) applyDefaults() {
+	if c.Agent.MaxIterations == 0 {
+		c.Agent.MaxIterations = 30
+	}
+	if c.Agent.StagnationThreshold == 0 {
+		c.Agent.StagnationThreshold = 3
+	}
+	if c.Agent.SmartEvalInterval == 0 {
+		c.Agent.SmartEvalInterval = 5
+	}
+	if c.Agent.DefaultMode == "" {
+		c.Agent.DefaultMode = "recon"
+	}
+	if c.WebUI.Listen == "" {
+		c.WebUI.Listen = ":8080"
+	}
+	if c.Tools.Dir == "" {
+		c.Tools.Dir = "tools"
+	}
+	if c.Prompts.Dir == "" {
+		c.Prompts.Dir = "prompts"
+	}
+
+	// Default base URLs for known providers.
+	for name, p := range c.LLM.Providers {
+		if p.BaseURL == "" {
+			switch name {
+			case "openai":
+				p.BaseURL = "https://api.openai.com/v1"
+			case "anthropic":
+				p.BaseURL = "https://api.anthropic.com/v1"
+			}
+			c.LLM.Providers[name] = p
+		}
+	}
+}
+
+// GetTier returns the TierConfig for a named tier, or an error.
+func (c *Config) GetTier(name string) (TierConfig, error) {
+	tier, ok := c.LLM.Tiers[name]
+	if !ok {
+		return TierConfig{}, fmt.Errorf("tier %q not configured", name)
+	}
+	return tier, nil
+}
+
+// GetProvider returns the ProviderConfig for a named provider, or an error.
+func (c *Config) GetProvider(name string) (ProviderConfig, error) {
+	p, ok := c.LLM.Providers[name]
+	if !ok {
+		return ProviderConfig{}, fmt.Errorf("provider %q not configured", name)
+	}
+	return p, nil
+}
+
+// GetFallbackProvider returns the fallback provider name for a given
+// provider, or empty string if none configured.
+func (c *Config) GetFallbackProvider(providerName string) string {
+	for _, fb := range c.LLM.Fallbacks {
+		if strings.EqualFold(fb.From, providerName) {
+			return fb.To
+		}
+	}
+	return ""
+}

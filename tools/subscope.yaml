@@ -1,0 +1,97 @@
+# tools/subscope.yaml
+name: subscope
+description: "Compound subdomain enumeration — wraps subfinder+httpx+shuffledns+alterx with wildcard filtering, cloud detection, geographic DNS, and structured JSON output. Preferred over individual subdomain tools."
+install: "go install -v github.com/resistanceisuseless/subscope/cmd/subscope@latest"
+command: "subscope -d {target} -o - -f json {flags}"
+timeout: 600  # longer timeout — runs a full pipeline internally
+
+# Subscope replaces multiple tools in a single call
+replaces:
+  - subfinder
+  - dnsx
+  - httpx   # for subdomain-level HTTP probing (not deep crawling)
+  - alterx
+  - shuffledns
+
+requires: []  # domain target only, no prior findings needed
+produces:
+  - domain
+  - ip
+  - technology
+  - cloud_service
+  - dns_record
+  - organization
+
+# Flag presets based on scan profile
+presets:
+  quick:
+    flags: ""  # default pipeline: passive + zone-transfer + http + rdns
+  full:
+    flags: "-a --progress"  # all phases including brute force + geodns
+  stealth:
+    flags: "--profile stealth"
+  aggressive:
+    flags: "-a --profile aggressive"
+  geodns:
+    flags: "-g"  # geographic DNS only
+
+parsing:
+  # Subscope outputs structured JSON — parse directly, no regex needed
+  format: "json"
+
+  extractors:
+    resolved_domains:
+      enabled: true
+      json_path: ".resolved_domains[]"
+      entity_mappings:
+        - field: ".domain"
+          entity_type: "domain"
+        - field: ".dns_records.A"
+          entity_type: "ip"
+        - field: ".dns_records.CNAME"
+          entity_type: "dns_record"
+          metadata_key: "cname"
+        - field: ".dns_records.CLOUD_SERVICE"
+          entity_type: "cloud_service"
+        - field: ".dns_records.CLOUD_DNS"
+          entity_type: "technology"
+          metadata_key: "dns_provider"
+        - field: ".dns_records.SOA"
+          entity_type: "dns_record"
+          metadata_key: "soa"
+
+    discovered_unresolved:
+      enabled: true
+      json_path: ".discovered_domains[]"
+      entity_mappings:
+        - field: ".domain"
+          entity_type: "domain"
+          confidence: "low"  # discovered but failed to resolve
+
+    statistics:
+      enabled: true
+      json_path: ".statistics"
+      # Store execution stats as session metadata, not as findings
+      store_as: "metadata"
+
+    custom:
+      enabled: true
+      custom:
+        - name: "cloud_provider_filter"
+          # Extract cloud-hosted domains as high-priority targets
+          json_filter: '.resolved_domains[] | select(.dns_records.CLOUD_SERVICE != null)'
+          entity_type: "domain"
+          metadata_key: "cloud_hosted"
+          confidence: "high"
+
+  llm_review:
+    enabled: true
+    trigger: "on_new_entity_types"  # only if subscope found entity types we haven't seen
+    sample_strategy: "head_tail"
+    sample_size: 3000
+    prompt: |
+      Review this subscope JSON output for patterns the structural
+      parsers might miss: unusual cloud service combinations suggesting
+      shadow IT, domains resolving to internal IPs, geographic DNS
+      anomalies, interesting CNAME chains, or domain naming patterns
+      suggesting additional attack surface not yet enumerated.

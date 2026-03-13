@@ -1,0 +1,95 @@
+# tools/pip-audit.yaml
+name: pip-audit
+description: "Python dependency auditor — checks installed packages or requirements files for known vulnerabilities"
+install: "pip3 install pip-audit"
+command: "pip-audit -r {target} --format json --progress-spinner off {flags}"
+timeout: 300
+
+requires:
+  - source_file
+  - dependency
+
+produces:
+  - vulnerability
+  - dependency
+
+tags: [code_review, dependencies, python, sca]
+
+presets:
+  requirements:
+    flags: "-r {target}"
+    description: "Audit a requirements.txt file"
+  installed:
+    flags: ""
+    description: "Audit currently installed packages"
+  strict:
+    flags: "-r {target} --strict"
+    description: "Strict mode — treat warnings as errors"
+  fix:
+    flags: "-r {target} --fix --dry-run"
+    description: "Show available fixes (dry-run)"
+
+parsing:
+  format: "json"
+
+  extractors:
+    vulnerabilities:
+      enabled: true
+      json_path: ".dependencies[].vulns[].id"
+      entity_type: "vulnerability"
+      deduplicate: true
+
+    packages:
+      enabled: true
+      json_path: ".dependencies[].name"
+      entity_type: "dependency"
+      deduplicate: true
+
+    versions:
+      enabled: true
+      json_path: ".dependencies[].version"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    fix_versions:
+      enabled: true
+      json_path: ".dependencies[].vulns[].fix_versions"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    descriptions:
+      enabled: true
+      json_path: ".dependencies[].vulns[].description"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    custom:
+      enabled: true
+      custom:
+        - name: "cve_ids"
+          pattern: '(CVE-\d{4}-\d{4,})'
+          entity_type: "vulnerability"
+          metadata_key: "cve_id"
+
+        - name: "pysec_ids"
+          pattern: '(PYSEC-\d{4}-\d+)'
+          entity_type: "vulnerability"
+          metadata_key: "pysec_id"
+
+        - name: "ghsa_ids"
+          pattern: '(GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})'
+          entity_type: "vulnerability"
+          metadata_key: "ghsa_id"
+
+  llm_review:
+    enabled: true
+    trigger: "always"
+    sample_strategy: "full"
+    sample_size: 2000
+    prompt: |
+      Review this pip-audit dependency scan for risk assessment:
+      prioritize vulnerabilities by exploitability in a web application
+      context (RCE > SSRF > XSS > DoS), identify transitive dependency
+      risks, note packages where the fix version requires a major upgrade
+      (potential breaking changes), and flag any packages that are
+      unmaintained or have a history of security issues.

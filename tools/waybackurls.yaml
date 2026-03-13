@@ -1,0 +1,73 @@
+# tools/waybackurls.yaml
+name: waybackurls
+description: "Historical URL discovery — fetches known URLs from the Wayback Machine and other passive sources"
+install: "go install github.com/tomnomnom/waybackurls@latest"
+command: "waybackurls {target}"
+timeout: 300
+
+requires:
+  - domain
+
+produces:
+  - endpoint
+  - javascript_source
+  - form
+
+tags: [recon, passive, web, historical]
+
+parsing:
+  format: "lines"
+
+  extractors:
+    urls:
+      enabled: true
+      entity_type: "endpoint"
+      deduplicate: true
+      normalize: "strip_trailing_slash"
+
+    custom:
+      enabled: true
+      custom:
+        - name: "js_files"
+          pattern: '(https?://[^\s]+\.js(?:\?[^\s]*)?)'
+          entity_type: "javascript_source"
+          deduplicate: true
+
+        - name: "api_endpoints"
+          pattern: '(https?://[^\s]*/api/[^\s]*)'
+          entity_type: "endpoint"
+          metadata_key: "api_endpoint"
+
+        - name: "parameters"
+          pattern: '(https?://[^\s]+\?[^\s]+)'
+          entity_type: "endpoint"
+          metadata_key: "parameterized_url"
+
+        - name: "config_files"
+          pattern: '(https?://[^\s]+(?:\.json|\.xml|\.yaml|\.yml|\.env|\.config|\.ini|\.conf)(?:\?[^\s]*)?)'
+          entity_type: "endpoint"
+          metadata_key: "config_file"
+
+        - name: "backup_files"
+          pattern: '(https?://[^\s]+(?:\.bak|\.old|\.orig|\.backup|\.swp|\.sav|~))'
+          entity_type: "endpoint"
+          metadata_key: "backup_file"
+
+        - name: "form_pages"
+          pattern: '(https?://[^\s]+(?:login|register|signup|contact|search|upload|submit|form)[^\s]*)'
+          entity_type: "form"
+          metadata_key: "form_url"
+
+  llm_review:
+    enabled: true
+    trigger: "on_new_entity_types"
+    sample_strategy: "head_tail"
+    sample_size: 3000
+    prompt: |
+      Review these historical Wayback Machine URLs for patterns:
+      deprecated API versions that might still be accessible, old
+      admin panels, exposed configuration files, parameter patterns
+      suggesting injection points, interesting directory structures
+      that reveal application architecture, and URLs suggesting
+      functionality that may have been removed but not properly
+      secured. Group related URLs into attack surface categories.
