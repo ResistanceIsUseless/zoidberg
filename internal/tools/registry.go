@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -27,10 +28,11 @@ type ToolManifest struct {
 	Parsing     ParsingConfig     `yaml:"parsing"`
 }
 
-// Preset is a named set of flags for a tool.
+// Preset is a named set of flags and optional parameters for a tool.
 type Preset struct {
-	Flags       string `yaml:"flags"`
-	Description string `yaml:"description,omitempty"`
+	Flags       string            `yaml:"flags"`
+	Description string            `yaml:"description,omitempty"`
+	Params      map[string]string `yaml:"params,omitempty"` // tool-specific overrides
 }
 
 // ParsingConfig describes how to extract findings from tool output.
@@ -136,6 +138,8 @@ func NewRegistry(dir string) (*Registry, error) {
 
 // scan reads all .yaml files in the tools directory, parsing only the
 // lightweight header fields needed for summaries.
+// NOTE: scan() writes to maps without holding r.mu because it is only called
+// from NewRegistry() before the Registry is shared with other goroutines.
 func (r *Registry) scan() error {
 	entries, err := os.ReadDir(r.dir)
 	if err != nil {
@@ -256,10 +260,12 @@ func (r *Registry) GetTool(name string) (*ToolManifest, error) {
 // ToolsForGap returns tools that produce the given entity type.
 // Compound tools appear first; tools that are replaced by an available
 // compound tool are deprioritized (placed at the end).
+// Results are sorted alphabetically within each tier for determinism.
 func (r *Registry) ToolsForGap(entityType string) []ToolSummary {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
+	var compound []ToolSummary
 	var primary []ToolSummary
 	var fallback []ToolSummary
 
@@ -276,15 +282,24 @@ func (r *Registry) ToolsForGap(entityType string) []ToolSummary {
 			}
 		}
 
-		// Compound tools first, then others.
+		// Separate compound tools from regular ones.
 		if s.IsCompound {
-			primary = append([]ToolSummary{*s}, primary...)
+			compound = append(compound, *s)
 		} else {
 			primary = append(primary, *s)
 		}
 	}
 
-	return append(primary, fallback...)
+	// Sort each tier alphabetically for deterministic ordering.
+	sort.Slice(compound, func(i, j int) bool { return compound[i].Name < compound[j].Name })
+	sort.Slice(primary, func(i, j int) bool { return primary[i].Name < primary[j].Name })
+	sort.Slice(fallback, func(i, j int) bool { return fallback[i].Name < fallback[j].Name })
+
+	result := make([]ToolSummary, 0, len(compound)+len(primary)+len(fallback))
+	result = append(result, compound...)
+	result = append(result, primary...)
+	result = append(result, fallback...)
+	return result
 }
 
 // ToolCount returns the number of discovered tools.

@@ -2,8 +2,10 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -17,11 +19,12 @@ type concurrentResult struct {
 	manifest *tools.ToolManifest
 	result   *tools.RunResult
 	findings []store.Finding
+	inserted int // post-dedup count actually saved to store
 }
 
 // runConcurrent executes multiple tool decisions in parallel and returns
-// all results. Each tool runs in its own goroutine. Failures are recorded
-// but don't stop other tools from completing.
+// all results. Each tool runs in its own goroutine with panic recovery.
+// Failures are recorded but don't stop other tools from completing.
 func (a *Agent) runConcurrent(
 	ctx context.Context,
 	sessionID string,
@@ -50,7 +53,19 @@ func (a *Agent) runConcurrent(
 
 	for _, dec := range decisions {
 		dec := dec // capture loop variable
-		g.Go(func() error {
+		g.Go(func() (err error) {
+			// Panic recovery — a panicking tool must not crash the process.
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[agent] PANIC in concurrent tool %s: %v", dec.Tool, r)
+					a.emit("error", EventError{
+						Tool:    dec.Tool,
+						Message: fmt.Sprintf("panic: %v", r),
+					})
+					a.failTracker.RecordFailure(dec.Tool, fmt.Sprintf("panic: %v", r))
+				}
+			}()
+
 			cr := a.executeSingleTool(gctx, sessionID, dec, agentCtx)
 			if cr != nil {
 				mu.Lock()
@@ -93,7 +108,7 @@ func (a *Agent) executeSingleTool(
 		decision.Args["target"] = agentCtx.Target
 	}
 
-	// Run with retry.
+	// Run with retry (with delay between attempts).
 	var result *tools.RunResult
 	maxAttempts := a.failTracker.MaxRetries() + 1
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -102,8 +117,13 @@ func (a *Agent) executeSingleTool(
 			break
 		}
 		if attempt < maxAttempts {
-			log.Printf("[agent] Tool %s failed (attempt %d/%d): %v — retrying",
+			log.Printf("[agent] Tool %s failed (attempt %d/%d): %v — retrying in 2s",
 				decision.Tool, attempt, maxAttempts, result.Error)
+			select {
+			case <-time.After(2 * time.Second):
+			case <-ctx.Done():
+				return nil
+			}
 		}
 	}
 
@@ -158,12 +178,14 @@ func (a *Agent) executeSingleTool(
 		manifest: manifest,
 		result:   result,
 		findings: findings,
+		inserted: inserted,
 	}
 }
 
 // identifyConcurrentGaps finds multiple independent gaps that could be
 // explored simultaneously. Returns up to maxConcurrent gap types that
-// have no data dependency on each other.
+// have no data dependency on each other. Skips gaps whose tools require
+// entity types that haven't been gathered yet.
 func identifyConcurrentGaps(agentCtx *AgentContext, registry *tools.Registry, maxConcurrent int) []*GapAnalysis {
 	targetType := DetectTargetType(agentCtx.Target)
 	chain := priorityChains[targetType]
@@ -185,8 +207,26 @@ func identifyConcurrentGaps(agentCtx *AgentContext, registry *tools.Registry, ma
 			continue
 		}
 
-		toolNames := make([]string, len(available))
-		for i, t := range available {
+		// Filter out tools whose `requires` dependencies aren't satisfied.
+		var eligible []tools.ToolSummary
+		for _, t := range available {
+			satisfied := true
+			for _, req := range t.Requires {
+				if agentCtx.EntityCounts[req] == 0 {
+					satisfied = false
+					break
+				}
+			}
+			if satisfied {
+				eligible = append(eligible, t)
+			}
+		}
+		if len(eligible) == 0 {
+			continue // all tools need unsatisfied prerequisites
+		}
+
+		toolNames := make([]string, len(eligible))
+		for i, t := range eligible {
 			toolNames[i] = t.Name
 		}
 

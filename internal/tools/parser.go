@@ -2,14 +2,51 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // ── Extracted finding ──────────────────────────────────────────────────────
+
+// regexCache provides thread-safe caching for compiled regex patterns.
+var regexCache = struct {
+	sync.RWMutex
+	m map[string]*regexp.Regexp
+}{m: make(map[string]*regexp.Regexp)}
+
+// cachedCompile returns a compiled regex, caching it for future calls.
+func cachedCompile(pattern string) (*regexp.Regexp, error) {
+	regexCache.RLock()
+	if re, ok := regexCache.m[pattern]; ok {
+		regexCache.RUnlock()
+		return re, nil
+	}
+	regexCache.RUnlock()
+
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+
+	regexCache.Lock()
+	regexCache.m[pattern] = re
+	regexCache.Unlock()
+	return re, nil
+}
+
+// Pre-compiled regexes for frequently-used patterns.
+var (
+	jsURLPattern  = regexp.MustCompile(`(?i)(?:src|href)\s*=\s*["']([^"']*\.js(?:\?[^"']*)?)["']`)
+	hiddenFieldRe = regexp.MustCompile(`(?i)<input[^>]*type\s*=\s*["']hidden["'][^>]*>`)
+	nameAttrRe    = regexp.MustCompile(`(?i)name\s*=\s*["']([^"']*)["']`)
+	valueAttrRe   = regexp.MustCompile(`(?i)value\s*=\s*["']([^"']*)["']`)
+	formActionRe  = regexp.MustCompile(`(?i)<form[^>]*action\s*=\s*["']([^"']*)["'][^>]*>`)
+)
 
 // ParsedFinding is a single piece of intelligence extracted from tool output.
 type ParsedFinding struct {
@@ -32,94 +69,91 @@ func NewParserEngine() *ParserEngine {
 }
 
 // Extract runs all enabled extractors from the manifest against the run result
-// and returns deduplicated findings.
+// and returns deduplicated findings. Processes both stdout and stderr.
 func (p *ParserEngine) Extract(manifest *ToolManifest, result *RunResult) []ParsedFinding {
-	if len(result.Stdout) == 0 {
+	if manifest == nil {
+		return nil
+	}
+	if len(result.Stdout) == 0 && len(result.Stderr) == 0 {
 		return nil
 	}
 
 	var findings []ParsedFinding
 
-	raw := result.Stdout
-	format := manifest.Parsing.Format
-
-	for name, ext := range manifest.Parsing.Extractors {
-		if !ext.Enabled {
-			continue
-		}
-
-		// Skip the special "custom" key — handled below.
-		if name == "custom" {
-			continue
-		}
-
-		var extracted []ParsedFinding
-
-		switch {
-		case len(ext.EntityMappings) > 0:
-			// Entity mapping extractor (subscope, webscope style).
-			extracted = p.extractEntityMappings(raw, format, &ext, manifest.Name)
-
-		case ext.JSONPath != "" && ext.EntityType != "":
-			// Simple json_path → single entity type.
-			extracted = p.extractJSONPath(raw, format, &ext, manifest.Name)
-
-		case ext.JSONPath != "" && ext.StoreAs == "metadata":
-			// JSON path that stores as session metadata.
-			extracted = p.extractMetadata(raw, format, &ext, manifest.Name)
-
-		case ext.JSONFilter != "" && ext.StoreAs == "metadata":
-			// JSON filter for metadata (e.g., statistics).
-			extracted = p.extractFilterMetadata(raw, format, &ext, manifest.Name)
-
-		case len(ext.Interesting) > 0:
-			// Header filter extractor.
-			extracted = p.extractHeaders(raw, format, &ext, manifest.Name)
-
-		case ext.ExtractJSURLs:
-			// JS URL extractor.
-			extracted = p.extractJSURLs(raw, format, manifest.Name)
-
-		case len(ext.InlinePatterns) > 0:
-			// Inline pattern search.
-			extracted = p.extractInlinePatterns(raw, format, &ext, manifest.Name)
-
-		case ext.HiddenFields:
-			// Form/hidden field extractor.
-			extracted = p.extractForms(raw, format, &ext, manifest.Name)
-
-		case ext.JSONPath != "":
-			// Generic json_path extraction without entity type — just collect values.
-			extracted = p.extractJSONPathGeneric(raw, format, &ext, manifest.Name)
-		}
-
-		// Apply per-extractor post-processing.
-		if ext.Deduplicate {
-			extracted = deduplicate(extracted)
-		}
-		if ext.Normalize != "" {
-			extracted = normalize(extracted, ext.Normalize)
-		}
-
-		findings = append(findings, extracted...)
+	// Process both stdout and stderr — many tools output findings to stderr.
+	sources := [][]byte{result.Stdout}
+	if len(result.Stderr) > 0 {
+		sources = append(sources, result.Stderr)
 	}
 
-	// Process custom extractors.
-	for _, ext := range manifest.Parsing.Extractors {
-		if !ext.Enabled {
+	for _, raw := range sources {
+		if len(raw) == 0 {
 			continue
 		}
-		for _, custom := range ext.Custom {
-			extracted := p.extractCustom(raw, format, &custom, manifest.Name)
+
+		format := manifest.Parsing.Format
+
+		for name, ext := range manifest.Parsing.Extractors {
+			if !ext.Enabled {
+				continue
+			}
+
+			// Skip the special "custom" key — handled below.
+			if name == "custom" {
+				continue
+			}
+
+			var extracted []ParsedFinding
+
+			switch {
+			case len(ext.EntityMappings) > 0:
+				extracted = p.extractEntityMappings(raw, format, &ext, manifest.Name)
+			case ext.JSONPath != "" && ext.EntityType != "":
+				extracted = p.extractJSONPath(raw, format, &ext, manifest.Name)
+			case ext.JSONPath != "" && ext.StoreAs == "metadata":
+				extracted = p.extractMetadata(raw, format, &ext, manifest.Name)
+			case ext.JSONFilter != "" && ext.StoreAs == "metadata":
+				extracted = p.extractFilterMetadata(raw, format, &ext, manifest.Name)
+			case len(ext.Interesting) > 0:
+				extracted = p.extractHeaders(raw, format, &ext, manifest.Name)
+			case ext.ExtractJSURLs:
+				extracted = p.extractJSURLs(raw, format, manifest.Name)
+			case len(ext.InlinePatterns) > 0:
+				extracted = p.extractInlinePatterns(raw, format, &ext, manifest.Name)
+			case ext.HiddenFields:
+				extracted = p.extractForms(raw, format, &ext, manifest.Name)
+			case ext.JSONPath != "":
+				extracted = p.extractJSONPathGeneric(raw, format, &ext, manifest.Name)
+			}
+
+			if ext.Deduplicate {
+				extracted = deduplicate(extracted)
+			}
+			if ext.Normalize != "" {
+				extracted = normalize(extracted, ext.Normalize)
+			}
+
 			findings = append(findings, extracted...)
 		}
-	}
 
-	// Also check top-level custom extractors (some manifests put custom at root of extractors).
-	if customExt, ok := manifest.Parsing.Extractors["custom"]; ok && customExt.Enabled {
-		for _, custom := range customExt.Custom {
-			extracted := p.extractCustom(raw, format, &custom, manifest.Name)
-			findings = append(findings, extracted...)
+		// Process custom extractors — only from extractors that have
+		// Custom entries, but skip the "custom" key which is handled separately.
+		for name, ext := range manifest.Parsing.Extractors {
+			if !ext.Enabled || name == "custom" {
+				continue
+			}
+			for _, custom := range ext.Custom {
+				extracted := p.extractCustom(raw, format, &custom, manifest.Name)
+				findings = append(findings, extracted...)
+			}
+		}
+
+		// Also check top-level custom extractors (some manifests put custom at root of extractors).
+		if customExt, ok := manifest.Parsing.Extractors["custom"]; ok && customExt.Enabled {
+			for _, custom := range customExt.Custom {
+				extracted := p.extractCustom(raw, format, &custom, manifest.Name)
+				findings = append(findings, extracted...)
+			}
 		}
 	}
 
@@ -132,35 +166,53 @@ func (p *ParserEngine) Extract(manifest *ToolManifest, result *RunResult) []Pars
 // ── Extractor implementations ──────────────────────────────────────────────
 
 // extractEntityMappings handles extractors with entity_mappings (subscope/webscope style).
+// Metadata-only mappings (no entity_type) are aggregated onto sibling entity findings
+// from the same record, rather than being dropped.
 func (p *ParserEngine) extractEntityMappings(raw []byte, format string, ext *ExtractorConfig, tool string) []ParsedFinding {
 	var findings []ParsedFinding
 	records := p.resolveJSONRecords(raw, format, ext.JSONPath)
 
 	for _, rec := range records {
+		// First pass: collect metadata-only entries for this record.
+		extraMeta := make(map[string]string)
 		for _, mapping := range ext.EntityMappings {
+			if mapping.EntityType == "" && mapping.MetadataKey != "" {
+				val := jsonGet(rec, mapping.Field)
+				if val != "" {
+					extraMeta[mapping.MetadataKey] = val
+				}
+			}
+		}
+
+		// Second pass: create findings for entity mappings, attaching extra metadata.
+		for _, mapping := range ext.EntityMappings {
+			if mapping.EntityType == "" {
+				continue // metadata-only, handled above
+			}
+
 			val := jsonGet(rec, mapping.Field)
 			if val == "" {
 				continue
 			}
 
 			f := ParsedFinding{
+				EntityType: mapping.EntityType,
 				Value:      val,
 				SourceTool: tool,
 				Confidence: mapping.Confidence,
 				StoreAs:    ext.StoreAs,
 			}
 
-			if mapping.EntityType != "" {
-				f.EntityType = mapping.EntityType
-			}
-			if mapping.MetadataKey != "" {
-				if f.Metadata == nil {
-					f.Metadata = make(map[string]string)
+			// Build metadata from mapping's own key + sibling metadata.
+			if mapping.MetadataKey != "" || len(extraMeta) > 0 {
+				f.Metadata = make(map[string]string)
+				// Attach sibling metadata.
+				for k, v := range extraMeta {
+					f.Metadata[k] = v
 				}
-				f.Metadata[mapping.MetadataKey] = val
-				// If no entity type, this is metadata-only — skip unless there's a parent entity.
-				if f.EntityType == "" {
-					continue
+				// Attach own metadata key if present.
+				if mapping.MetadataKey != "" {
+					f.Metadata[mapping.MetadataKey] = val
 				}
 			}
 
@@ -309,7 +361,6 @@ func (p *ParserEngine) extractHeaders(raw []byte, format string, ext *ExtractorC
 // extractJSURLs pulls JavaScript file URLs from response bodies.
 func (p *ParserEngine) extractJSURLs(raw []byte, format string, tool string) []ParsedFinding {
 	var findings []ParsedFinding
-	jsPattern := regexp.MustCompile(`(?i)(?:src|href)\s*=\s*["']([^"']*\.js(?:\?[^"']*)?)["']`)
 
 	lines := splitLines(raw, format)
 	for _, line := range lines {
@@ -321,7 +372,7 @@ func (p *ParserEngine) extractJSURLs(raw []byte, format string, tool string) []P
 		if body == "" {
 			continue
 		}
-		matches := jsPattern.FindAllStringSubmatch(body, -1)
+		matches := jsURLPattern.FindAllStringSubmatch(body, -1)
 		for _, m := range matches {
 			if len(m) > 1 && m[1] != "" {
 				findings = append(findings, ParsedFinding{
@@ -399,11 +450,6 @@ func (p *ParserEngine) extractInlinePatterns(raw []byte, format string, ext *Ext
 func (p *ParserEngine) extractForms(raw []byte, format string, ext *ExtractorConfig, tool string) []ParsedFinding {
 	var findings []ParsedFinding
 
-	hiddenFieldRe := regexp.MustCompile(`(?i)<input[^>]*type\s*=\s*["']hidden["'][^>]*>`)
-	nameRe := regexp.MustCompile(`(?i)name\s*=\s*["']([^"']*)["']`)
-	valueRe := regexp.MustCompile(`(?i)value\s*=\s*["']([^"']*)["']`)
-	formActionRe := regexp.MustCompile(`(?i)<form[^>]*action\s*=\s*["']([^"']*)["'][^>]*>`)
-
 	lines := splitLines(raw, format)
 	for _, line := range lines {
 		var obj map[string]interface{}
@@ -422,8 +468,8 @@ func (p *ParserEngine) extractForms(raw []byte, format string, ext *ExtractorCon
 		if ext.HiddenFields {
 			hiddenMatches := hiddenFieldRe.FindAllString(body, -1)
 			for _, hf := range hiddenMatches {
-				nameMatch := nameRe.FindStringSubmatch(hf)
-				valueMatch := valueRe.FindStringSubmatch(hf)
+				nameMatch := nameAttrRe.FindStringSubmatch(hf)
+				valueMatch := valueAttrRe.FindStringSubmatch(hf)
 				name := ""
 				value := ""
 				if len(nameMatch) > 1 {
@@ -683,11 +729,11 @@ func splitLines(raw []byte, format string) [][]byte {
 	case "jsonl", "":
 		// Default: each line is a separate JSON record.
 		var lines [][]byte
-		scanner := bufio.NewScanner(strings.NewReader(string(raw)))
+		scanner := bufio.NewScanner(bytes.NewReader(raw))
 		scanner.Buffer(make([]byte, 1024*1024), 10*1024*1024) // 10MB max line
 		for scanner.Scan() {
 			line := scanner.Bytes()
-			if len(strings.TrimSpace(string(line))) == 0 {
+			if len(bytes.TrimSpace(line)) == 0 {
 				continue
 			}
 			lineCopy := make([]byte, len(line))
@@ -699,6 +745,23 @@ func splitLines(raw []byte, format string) [][]byte {
 	case "json":
 		// Whole output is one JSON blob.
 		return [][]byte{raw}
+
+	case "lines":
+		// Plain text, one value per line (e.g. waybackurls output).
+		var lines [][]byte
+		scanner := bufio.NewScanner(bytes.NewReader(raw))
+		scanner.Buffer(make([]byte, 1024*1024), 10*1024*1024)
+		for scanner.Scan() {
+			line := scanner.Bytes()
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) == 0 {
+				continue
+			}
+			lineCopy := make([]byte, len(trimmed))
+			copy(lineCopy, trimmed)
+			lines = append(lines, lineCopy)
+		}
+		return lines
 
 	default:
 		return [][]byte{raw}
@@ -757,6 +820,7 @@ func stripParamValues(s string) string {
 }
 
 // matchGlob does simple glob matching (only supports * wildcards).
+// Uses the regex cache to avoid recompilation in hot loops.
 func matchGlob(s, pattern string) bool {
 	if pattern == "*" {
 		return true
@@ -764,9 +828,9 @@ func matchGlob(s, pattern string) bool {
 	if !strings.Contains(pattern, "*") {
 		return s == pattern
 	}
-	// Convert glob to regex.
+	// Convert glob to regex and use cache.
 	reStr := "^" + strings.ReplaceAll(regexp.QuoteMeta(pattern), `\*`, `.*`) + "$"
-	re, err := regexp.Compile(reStr)
+	re, err := cachedCompile(reStr)
 	if err != nil {
 		return s == pattern
 	}
@@ -775,6 +839,7 @@ func matchGlob(s, pattern string) bool {
 
 // matchesFilter implements a simplified jq-style select filter.
 // Supports: select(.field == "value") and select(.field != null)
+// Checks == before != to avoid misparsing values containing "!=".
 func matchesFilter(obj map[string]interface{}, filter string) bool {
 	filter = strings.TrimSpace(filter)
 
@@ -791,20 +856,7 @@ func matchesFilter(obj map[string]interface{}, filter string) bool {
 	inner = strings.TrimSuffix(inner, ")")
 	inner = strings.TrimSpace(inner)
 
-	if strings.Contains(inner, "!=") {
-		parts := strings.SplitN(inner, "!=", 2)
-		field := strings.TrimSpace(parts[0])
-		expected := strings.TrimSpace(parts[1])
-
-		val := jsonGetInterface(obj, field)
-
-		if expected == "null" {
-			return val != nil
-		}
-		expected = strings.Trim(expected, `"`)
-		return fmt.Sprintf("%v", val) != expected
-	}
-
+	// Check == first (before !=) so that "!=" inside a value doesn't confuse the parser.
 	if strings.Contains(inner, "==") {
 		parts := strings.SplitN(inner, "==", 2)
 		field := strings.TrimSpace(parts[0])
@@ -820,6 +872,20 @@ func matchesFilter(obj map[string]interface{}, filter string) bool {
 			return false
 		}
 		return fmt.Sprintf("%v", val) == expected
+	}
+
+	if strings.Contains(inner, "!=") {
+		parts := strings.SplitN(inner, "!=", 2)
+		field := strings.TrimSpace(parts[0])
+		expected := strings.TrimSpace(parts[1])
+
+		val := jsonGetInterface(obj, field)
+
+		if expected == "null" {
+			return val != nil
+		}
+		expected = strings.Trim(expected, `"`)
+		return fmt.Sprintf("%v", val) != expected
 	}
 
 	return true

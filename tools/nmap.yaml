@@ -43,11 +43,11 @@ parsing:
       entity_type: "port"
       custom:
         - name: "open_ports"
-          pattern: 'portid="(\d+)"[^>]*protocol="([^"]+)"[^>]*>.*?state="open"'
+          pattern: 'protocol="([^"]+)"[^>]*portid="(\d+)"[^>]*>.*?state="open"'
           entity_type: "port"
 
         - name: "services"
-          pattern: 'portid="(\d+)".*?<service name="([^"]+)"'
+          pattern: 'protocol="[^"]*"[^>]*portid="(\d+)".*?<service name="([^"]+)"'
           entity_type: "service"
 
         - name: "service_versions"

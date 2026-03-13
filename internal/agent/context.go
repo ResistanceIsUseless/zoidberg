@@ -150,12 +150,20 @@ func (cb *ContextBuilder) Build(session *store.Session) (*AgentContext, error) {
 		}
 	}
 
-	// 6. Stagnation detection.
+	// 6. Stagnation detection — count actual consecutive zero-finding runs
+	// from the end of the run list.
 	if len(runs) >= cb.StagnationRuns {
-		newCount, err := cb.store.CountNewFindingsSince(session.ID, cb.StagnationRuns)
-		if err == nil && newCount == 0 {
+		stagnantCount := 0
+		for i := len(runs) - 1; i >= 0; i-- {
+			if runs[i].FindingsCount == 0 {
+				stagnantCount++
+			} else {
+				break
+			}
+		}
+		if stagnantCount >= cb.StagnationRuns {
 			ctx.Stagnation = true
-			ctx.StagnationRun = cb.StagnationRuns
+			ctx.StagnationRun = stagnantCount
 		}
 	}
 
@@ -259,15 +267,18 @@ func (ac *AgentContext) FormatAnalysis(isDoneEval bool) string {
 	}
 
 	b.WriteString("\nEvaluate:\n")
-	b.WriteString("1. Is the objective met? Should we stop?\n")
-	b.WriteString("2. Are there unexplored attack surfaces worth pursuing?\n")
-	b.WriteString("3. Should we pivot to a different approach?\n\n")
-
-	b.WriteString("Respond as JSON:\n")
 	if isDoneEval {
+		b.WriteString("1. Is the objective met? Should we stop?\n")
+		b.WriteString("2. Are there unexplored attack surfaces worth pursuing?\n")
+		b.WriteString("3. Is continuing likely to yield diminishing returns?\n\n")
+		b.WriteString("Respond as JSON:\n")
 		b.WriteString(`{"done": true/false, "reason": "...", "next_suggestion": "..." or null}`)
 	} else {
-		b.WriteString(`{"done": true/false, "reason": "...", "next_suggestion": "..." or null}`)
+		b.WriteString("1. What progress has been made toward the objective?\n")
+		b.WriteString("2. What gaps remain in coverage?\n")
+		b.WriteString("3. What should we prioritize next?\n\n")
+		b.WriteString("Respond as JSON:\n")
+		b.WriteString(`{"done": false, "reason": "progress summary", "next_suggestion": "recommended next step"}`)
 	}
 	b.WriteString("\n")
 
@@ -299,11 +310,12 @@ func annotate(f store.Finding) string {
 	if f.Metadata == "" {
 		return ""
 	}
-	// Keep it simple: if metadata is short enough, use it as the note.
+	// If metadata is short enough, include it in full.
 	if len(f.Metadata) < 100 {
 		return f.Value + " (" + f.Metadata + ")"
 	}
-	return f.Value
+	// Truncate long metadata rather than dropping it entirely.
+	return f.Value + " (" + f.Metadata[:97] + "...)"
 }
 
 // sortedKeys returns map keys in sorted order.

@@ -12,6 +12,13 @@ import (
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 )
 
+const (
+	// maxResponseBytes limits API response body reads to 10MB.
+	maxResponseBytes = 10 * 1024 * 1024
+	// maxRetries is the number of retry attempts for transient failures.
+	maxRetries = 3
+)
+
 // OpenAIClient implements LLMClient for OpenAI-compatible APIs.
 // Covers: OpenAI, OpenRouter, Ollama, LM Studio, Groq, DeepSeek.
 type OpenAIClient struct {
@@ -77,6 +84,7 @@ type openAIResponse struct {
 }
 
 // Complete sends a chat completion request to the OpenAI-compatible API.
+// Retries up to maxRetries times on transient errors (429, 5xx) with exponential backoff.
 func (c *OpenAIClient) Complete(ctx context.Context, req CompletionRequest) (*CompletionResponse, error) {
 	// Convert messages to OpenAI format.
 	msgs := make([]openAIMessage, len(req.Messages))
@@ -103,57 +111,81 @@ func (c *OpenAIClient) Complete(ctx context.Context, req CompletionRequest) (*Co
 	}
 
 	url := c.baseURL + "/chat/completions"
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(jsonBody))
-	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+
+	var lastErr error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if attempt > 0 {
+			// Exponential backoff: 1s, 2s, 4s.
+			backoff := time.Duration(1<<(attempt-1)) * time.Second
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
+
+		httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(jsonBody))
+		if err != nil {
+			return nil, fmt.Errorf("create request: %w", err)
+		}
+
+		httpReq.Header.Set("Content-Type", "application/json")
+		if c.apiKey != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+		}
+
+		httpResp, err := c.http.Do(httpReq)
+		if err != nil {
+			lastErr = fmt.Errorf("http request: %w", err)
+			continue
+		}
+
+		respBody, err := io.ReadAll(io.LimitReader(httpResp.Body, maxResponseBytes))
+		httpResp.Body.Close()
+		if err != nil {
+			lastErr = fmt.Errorf("read response: %w", err)
+			continue
+		}
+
+		// Retry on transient errors (429 rate limit, 5xx server errors).
+		if httpResp.StatusCode == 429 || httpResp.StatusCode >= 500 {
+			lastErr = fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
+			continue
+		}
+
+		if httpResp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
+		}
+
+		var oaiResp openAIResponse
+		if err := json.Unmarshal(respBody, &oaiResp); err != nil {
+			return nil, fmt.Errorf("unmarshal response: %w", err)
+		}
+
+		if oaiResp.Error != nil {
+			return nil, fmt.Errorf("API error: %s (%s)", oaiResp.Error.Message, oaiResp.Error.Type)
+		}
+
+		if len(oaiResp.Choices) == 0 {
+			return nil, fmt.Errorf("no choices in response")
+		}
+
+		choice := oaiResp.Choices[0]
+		cost := estimateCost(req.Model, oaiResp.Usage.PromptTokens, oaiResp.Usage.CompletionTokens)
+
+		return &CompletionResponse{
+			Content:      choice.Message.Content,
+			ToolCalls:    choice.Message.ToolCalls,
+			Model:        oaiResp.Model,
+			FinishReason: choice.FinishReason,
+			Usage: Usage{
+				PromptTokens:     oaiResp.Usage.PromptTokens,
+				CompletionTokens: oaiResp.Usage.CompletionTokens,
+				TotalTokens:      oaiResp.Usage.TotalTokens,
+				EstimatedCost:    cost,
+			},
+		}, nil
 	}
 
-	httpReq.Header.Set("Content-Type", "application/json")
-	if c.apiKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
-	}
-
-	httpResp, err := c.http.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("http request: %w", err)
-	}
-	defer httpResp.Body.Close()
-
-	respBody, err := io.ReadAll(httpResp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
-	}
-
-	if httpResp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
-	}
-
-	var oaiResp openAIResponse
-	if err := json.Unmarshal(respBody, &oaiResp); err != nil {
-		return nil, fmt.Errorf("unmarshal response: %w", err)
-	}
-
-	if oaiResp.Error != nil {
-		return nil, fmt.Errorf("API error: %s (%s)", oaiResp.Error.Message, oaiResp.Error.Type)
-	}
-
-	if len(oaiResp.Choices) == 0 {
-		return nil, fmt.Errorf("no choices in response")
-	}
-
-	choice := oaiResp.Choices[0]
-	cost := estimateCost(req.Model, oaiResp.Usage.PromptTokens, oaiResp.Usage.CompletionTokens)
-
-	return &CompletionResponse{
-		Content:      choice.Message.Content,
-		ToolCalls:    choice.Message.ToolCalls,
-		Model:        oaiResp.Model,
-		FinishReason: choice.FinishReason,
-		Usage: Usage{
-			PromptTokens:     oaiResp.Usage.PromptTokens,
-			CompletionTokens: oaiResp.Usage.CompletionTokens,
-			TotalTokens:      oaiResp.Usage.TotalTokens,
-			EstimatedCost:    cost,
-		},
-	}, nil
+	return nil, fmt.Errorf("request failed after %d retries: %w", maxRetries, lastErr)
 }

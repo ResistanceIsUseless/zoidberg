@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
@@ -12,7 +13,7 @@ import (
 // CompleteStructured sends a completion request and unmarshals the
 // response into the type T. It uses function calling when the provider
 // supports it, otherwise falls back to JSON-in-prompt with schema
-// injection and retry.
+// injection and retry. All calls route through the Router for cost tracking.
 func CompleteStructured[T any](ctx context.Context, router *Router, tier string, messages []Message) (T, error) {
 	var zero T
 
@@ -24,17 +25,17 @@ func CompleteStructured[T any](ctx context.Context, router *Router, tier string,
 	tc := router.tiers[tier]
 
 	if client.SupportsToolUse() {
-		return completeViaFunctionCall[T](ctx, client, tc, model, messages)
+		return completeViaFunctionCall[T](ctx, router, client, tc, tier, model, messages)
 	}
-	return completeViaJSONFallback[T](ctx, client, tc, model, messages)
+	return completeViaJSONFallback[T](ctx, router, client, tc, tier, model, messages)
 }
 
 // completeViaFunctionCall uses the provider's tool/function calling
 // to get structured output.
-func completeViaFunctionCall[T any](ctx context.Context, client LLMClient, tc config.TierConfig, model string, messages []Message) (T, error) {
+func completeViaFunctionCall[T any](ctx context.Context, router *Router, client LLMClient, tc config.TierConfig, tier, model string, messages []Message) (T, error) {
 	var zero T
 
-	// Generate a schema from the zero value of T.
+	// Generate a schema from the type T using reflection.
 	schema := schemaFor[T]()
 
 	toolDef := ToolDef{
@@ -59,6 +60,11 @@ func completeViaFunctionCall[T any](ctx context.Context, client LLMClient, tc co
 		return zero, fmt.Errorf("function call: %w", err)
 	}
 
+	// Track cost through Router.
+	if router.cfg.LLM.CostTracking {
+		router.trackCost(tier, resp.Usage)
+	}
+
 	// Look for the tool call in the response.
 	if len(resp.ToolCalls) == 0 {
 		// Some models return the JSON in content instead.
@@ -74,7 +80,8 @@ func completeViaFunctionCall[T any](ctx context.Context, client LLMClient, tc co
 
 // completeViaJSONFallback injects a JSON schema into the system prompt
 // and parses the response. Retries up to 3 times on parse failure.
-func completeViaJSONFallback[T any](ctx context.Context, client LLMClient, tc config.TierConfig, model string, messages []Message) (T, error) {
+// Each retry creates a fresh message slice to avoid mutating the caller's data.
+func completeViaJSONFallback[T any](ctx context.Context, router *Router, client LLMClient, tc config.TierConfig, tier, model string, messages []Message) (T, error) {
 	var zero T
 
 	schema := schemaFor[T]()
@@ -89,20 +96,31 @@ func completeViaJSONFallback[T any](ctx context.Context, client LLMClient, tc co
 		),
 	}
 
-	augmented := append([]Message{schemaMsg}, messages...)
+	// Build a working copy of messages to avoid mutating the caller's slice.
+	augmented := make([]Message, 0, len(messages)+4)
+	augmented = append(augmented, schemaMsg)
+	augmented = append(augmented, messages...)
 
 	req := CompletionRequest{
 		Model:       model,
-		Messages:    augmented,
 		MaxTokens:   tc.MaxTokens,
 		Temperature: tc.Temperature,
 	}
 
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
+		// Copy augmented into request so each retry doesn't alias.
+		req.Messages = make([]Message, len(augmented))
+		copy(req.Messages, augmented)
+
 		resp, err := client.Complete(ctx, req)
 		if err != nil {
 			return zero, fmt.Errorf("json fallback attempt %d: %w", attempt+1, err)
+		}
+
+		// Track cost through Router.
+		if router.cfg.LLM.CostTracking {
+			router.trackCost(tier, resp.Usage)
 		}
 
 		result, err := parseJSONContent[T](resp.Content)
@@ -111,8 +129,8 @@ func completeViaJSONFallback[T any](ctx context.Context, client LLMClient, tc co
 		}
 		lastErr = err
 
-		// Add retry context.
-		req.Messages = append(req.Messages,
+		// Add retry context to the working copy.
+		augmented = append(augmented,
 			Message{Role: "assistant", Content: resp.Content},
 			Message{Role: "user", Content: fmt.Sprintf("Invalid JSON: %v. Please try again with valid JSON matching the schema.", err)},
 		)
@@ -147,34 +165,100 @@ func parseJSONContent[T any](content string) (T, error) {
 	return result, nil
 }
 
-// schemaFor generates a JSON Schema from the zero value of type T.
-// This is a simplified generator — it handles struct fields with json
-// tags and basic types. For production use, consider a schema generation
-// library.
+// schemaFor generates a JSON Schema from the type T using reflection.
+// This correctly handles omitempty fields, pointer types, slices, and
+// nested structs — unlike the old zero-value approach which lost fields.
 func schemaFor[T any]() Schema {
 	var zero T
-	return schemaFromValue(zero)
+	t := reflect.TypeOf(zero)
+	// If T is a pointer, dereference to the underlying type.
+	if t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	return schemaFromType(t)
 }
 
-// schemaFromValue builds a Schema from a Go value using reflection-free
-// JSON round-trip. We marshal the zero value and infer structure.
-func schemaFromValue(v interface{}) Schema {
-	data, err := json.Marshal(v)
-	if err != nil {
+// schemaFromType builds a Schema by walking a reflect.Type.
+func schemaFromType(t reflect.Type) Schema {
+	// Dereference pointers.
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+
+	switch t.Kind() {
+	case reflect.Struct:
+		return schemaFromStruct(t)
+	case reflect.Slice, reflect.Array:
+		items := schemaFromType(t.Elem())
+		return Schema{Type: "array", Items: &items}
+	case reflect.Map:
+		valSchema := schemaFromType(t.Elem())
+		return Schema{Type: "object", AdditionalProperties: &valSchema}
+	case reflect.String:
+		return Schema{Type: "string"}
+	case reflect.Bool:
+		return Schema{Type: "boolean"}
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return Schema{Type: "integer"}
+	case reflect.Float32, reflect.Float64:
+		return Schema{Type: "number"}
+	case reflect.Interface:
+		// interface{} / any — can be anything
 		return Schema{Type: "object"}
+	default:
+		return Schema{Type: "string"}
 	}
+}
 
-	var raw map[string]interface{}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		// Not an object — probably a primitive.
-		return inferType(v)
-	}
-
+// schemaFromStruct builds a Schema from a struct type, respecting json tags.
+func schemaFromStruct(t reflect.Type) Schema {
 	props := make(map[string]Schema)
 	var required []string
-	for key, val := range raw {
-		props[key] = inferType(val)
-		required = append(required, key)
+
+	for i := 0; i < t.NumField(); i++ {
+		field := t.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+
+		// Handle embedded structs.
+		if field.Anonymous {
+			embedded := schemaFromType(field.Type)
+			if embedded.Type == "object" && embedded.Properties != nil {
+				for k, v := range embedded.Properties {
+					props[k] = v
+				}
+				required = append(required, embedded.Required...)
+			}
+			continue
+		}
+
+		tag := field.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+
+		name, opts := parseJSONTag(tag)
+		if name == "" {
+			name = field.Name
+		}
+
+		fieldSchema := schemaFromType(field.Type)
+
+		// Add description from a "description" struct tag if present.
+		if desc := field.Tag.Get("description"); desc != "" {
+			fieldSchema.Description = desc
+		}
+
+		props[name] = fieldSchema
+
+		// Field is required unless it has omitempty or is a pointer type.
+		isOmitempty := strings.Contains(opts, "omitempty")
+		isPointer := field.Type.Kind() == reflect.Ptr
+		if !isOmitempty && !isPointer {
+			required = append(required, name)
+		}
 	}
 
 	return Schema{
@@ -184,21 +268,10 @@ func schemaFromValue(v interface{}) Schema {
 	}
 }
 
-func inferType(v interface{}) Schema {
-	switch v.(type) {
-	case float64:
-		return Schema{Type: "number"}
-	case bool:
-		return Schema{Type: "boolean"}
-	case string:
-		return Schema{Type: "string"}
-	case []interface{}:
-		return Schema{Type: "array", Items: &Schema{Type: "string"}}
-	case map[string]interface{}:
-		return schemaFromValue(v)
-	case nil:
-		return Schema{Type: "string"}
-	default:
-		return Schema{Type: "string"}
+// parseJSONTag splits a json struct tag into the field name and remaining options.
+func parseJSONTag(tag string) (string, string) {
+	if idx := strings.Index(tag, ","); idx != -1 {
+		return tag[:idx], tag[idx+1:]
 	}
+	return tag, ""
 }

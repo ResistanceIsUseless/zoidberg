@@ -86,6 +86,7 @@ type anthropicResponse struct {
 }
 
 // Complete sends a completion request to the Anthropic Messages API.
+// Retries up to maxRetries times on transient errors (429, 5xx) with exponential backoff.
 func (c *AnthropicClient) Complete(ctx context.Context, req CompletionRequest) (*CompletionResponse, error) {
 	// Convert messages to Anthropic format.
 	// Separate system message from the rest.
@@ -158,74 +159,98 @@ func (c *AnthropicClient) Complete(ctx context.Context, req CompletionRequest) (
 	}
 
 	url := c.baseURL + "/messages"
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(jsonBody))
-	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
-	}
 
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("x-api-key", c.apiKey)
-	httpReq.Header.Set("anthropic-version", "2023-06-01")
-
-	httpResp, err := c.http.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("http request: %w", err)
-	}
-	defer httpResp.Body.Close()
-
-	respBody, err := io.ReadAll(httpResp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
-	}
-
-	if httpResp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
-	}
-
-	var antResp anthropicResponse
-	if err := json.Unmarshal(respBody, &antResp); err != nil {
-		return nil, fmt.Errorf("unmarshal response: %w", err)
-	}
-
-	if antResp.Error != nil {
-		return nil, fmt.Errorf("API error: %s (%s)", antResp.Error.Message, antResp.Error.Type)
-	}
-
-	// Convert response back to our format.
-	var contentText string
-	var toolCalls []ToolCall
-
-	for _, block := range antResp.Content {
-		switch block.Type {
-		case "text":
-			contentText += block.Text
-		case "tool_use":
-			toolCalls = append(toolCalls, ToolCall{
-				ID:   block.ID,
-				Type: "function",
-				Function: struct {
-					Name      string `json:"name"`
-					Arguments string `json:"arguments"`
-				}{
-					Name:      block.Name,
-					Arguments: string(block.Input),
-				},
-			})
+	var lastErr error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if attempt > 0 {
+			// Exponential backoff: 1s, 2s, 4s.
+			backoff := time.Duration(1<<(attempt-1)) * time.Second
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(backoff):
+			}
 		}
+
+		httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(jsonBody))
+		if err != nil {
+			return nil, fmt.Errorf("create request: %w", err)
+		}
+
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("x-api-key", c.apiKey)
+		httpReq.Header.Set("anthropic-version", "2023-06-01")
+
+		httpResp, err := c.http.Do(httpReq)
+		if err != nil {
+			lastErr = fmt.Errorf("http request: %w", err)
+			continue
+		}
+
+		respBody, err := io.ReadAll(io.LimitReader(httpResp.Body, maxResponseBytes))
+		httpResp.Body.Close()
+		if err != nil {
+			lastErr = fmt.Errorf("read response: %w", err)
+			continue
+		}
+
+		// Retry on transient errors (429 rate limit, 5xx server errors).
+		if httpResp.StatusCode == 429 || httpResp.StatusCode >= 500 {
+			lastErr = fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
+			continue
+		}
+
+		if httpResp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
+		}
+
+		var antResp anthropicResponse
+		if err := json.Unmarshal(respBody, &antResp); err != nil {
+			return nil, fmt.Errorf("unmarshal response: %w", err)
+		}
+
+		if antResp.Error != nil {
+			return nil, fmt.Errorf("API error: %s (%s)", antResp.Error.Message, antResp.Error.Type)
+		}
+
+		// Convert response back to our format.
+		var contentText string
+		var toolCalls []ToolCall
+
+		for _, block := range antResp.Content {
+			switch block.Type {
+			case "text":
+				contentText += block.Text
+			case "tool_use":
+				toolCalls = append(toolCalls, ToolCall{
+					ID:   block.ID,
+					Type: "function",
+					Function: struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					}{
+						Name:      block.Name,
+						Arguments: string(block.Input),
+					},
+				})
+			}
+		}
+
+		cost := estimateCost(req.Model, antResp.Usage.InputTokens, antResp.Usage.OutputTokens)
+
+		return &CompletionResponse{
+			Content:      contentText,
+			ToolCalls:    toolCalls,
+			Model:        antResp.Model,
+			FinishReason: antResp.StopReason,
+			Usage: Usage{
+				PromptTokens:     antResp.Usage.InputTokens,
+				CompletionTokens: antResp.Usage.OutputTokens,
+				TotalTokens:      antResp.Usage.InputTokens + antResp.Usage.OutputTokens,
+				EstimatedCost:    cost,
+			},
+		}, nil
 	}
 
-	cost := estimateCost(req.Model, antResp.Usage.InputTokens, antResp.Usage.OutputTokens)
-
-	return &CompletionResponse{
-		Content:      contentText,
-		ToolCalls:    toolCalls,
-		Model:        antResp.Model,
-		FinishReason: antResp.StopReason,
-		Usage: Usage{
-			PromptTokens:     antResp.Usage.InputTokens,
-			CompletionTokens: antResp.Usage.OutputTokens,
-			TotalTokens:      antResp.Usage.InputTokens + antResp.Usage.OutputTokens,
-			EstimatedCost:    cost,
-		},
-	}, nil
+	return nil, fmt.Errorf("request failed after %d retries: %w", maxRetries, lastErr)
 }

@@ -137,7 +137,11 @@ func NewRouter(cfg *config.Config) (*Router, error) {
 }
 
 // getOrCreateClient returns an existing client or creates one.
+// Thread-safe: acquires r.mu before reading/writing the clients map.
 func (r *Router) getOrCreateClient(providerName string) (LLMClient, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	if c, ok := r.clients[providerName]; ok {
 		return c, nil
 	}
@@ -209,6 +213,14 @@ func (r *Router) Complete(ctx context.Context, tier string, messages []Message) 
 		if fbErr != nil {
 			return nil, err // return original error
 		}
+		// Look up the correct model for the fallback provider.
+		// Find a tier that uses this fallback provider to get its model name.
+		fbModel := r.findModelForProvider(fbProvider)
+		if fbModel == "" {
+			// Last resort: send the same model name (may work for compatible APIs).
+			fbModel = model
+		}
+		req.Model = fbModel
 		resp, err = fbClient.Complete(ctx, req)
 		if err != nil {
 			return nil, err
@@ -263,8 +275,21 @@ func (r *Router) GetCostSession() CostSession {
 	return cs
 }
 
+// findModelForProvider searches configured tiers for one that uses the
+// given provider and returns its model name. Returns "" if not found.
+func (r *Router) findModelForProvider(provider string) string {
+	for _, tc := range r.tiers {
+		if tc.Provider == provider {
+			return tc.Model
+		}
+	}
+	return ""
+}
+
 // estimateCost returns a rough cost estimate based on model name and token counts.
-// Rates are approximate and hardcoded for common models.
+// Rates are approximate and hardcoded for common models. For unknown models,
+// returns 0 to avoid misleading cost data — callers should use provider-reported
+// costs when available.
 func estimateCost(model string, promptTokens, completionTokens int) float64 {
 	type rate struct {
 		input  float64 // per 1M tokens
@@ -282,8 +307,8 @@ func estimateCost(model string, promptTokens, completionTokens int) float64 {
 
 	r, ok := rates[model]
 	if !ok {
-		// Default to cheap rates for unknown models.
-		r = rate{0.15, 0.60}
+		// Unknown model — return 0 to avoid misleading cost data.
+		return 0
 	}
 
 	return (float64(promptTokens)*r.input + float64(completionTokens)*r.output) / 1_000_000

@@ -17,24 +17,29 @@ tags: [secrets, code_review, passive, credentials]
 
 presets:
   git:
-    source_type: "git"
     flags: "--only-verified"
+    params:
+      source_type: "git"
     description: "Scan git repo for verified secrets"
   git_all:
-    source_type: "git"
     flags: ""
+    params:
+      source_type: "git"
     description: "Scan git repo for all secrets (including unverified)"
   filesystem:
-    source_type: "filesystem"
     flags: "--only-verified"
+    params:
+      source_type: "filesystem"
     description: "Scan filesystem path for verified secrets"
   github_org:
-    source_type: "github"
     flags: "--org={target} --only-verified"
+    params:
+      source_type: "github"
     description: "Scan entire GitHub organization"
   s3:
-    source_type: "s3"
     flags: "--bucket={target} --only-verified"
+    params:
+      source_type: "s3"
     description: "Scan S3 bucket for secrets"
 
 parsing:

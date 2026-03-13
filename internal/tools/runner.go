@@ -27,18 +27,63 @@ type RunResult struct {
 
 // ── Runner ─────────────────────────────────────────────────────────────────
 
+// safeEnvKeys are environment variable prefixes that are safe to pass to tool subprocesses.
+// Other env vars (API keys, tokens, etc.) are NOT forwarded.
+var safeEnvKeys = []string{
+	"PATH", "HOME", "USER", "SHELL", "TERM", "LANG", "LC_",
+	"TMPDIR", "TMP", "TEMP",
+	"GOPATH", "GOROOT", "GOBIN",
+	"XDG_", "DISPLAY", "WAYLAND_DISPLAY",
+}
+
 // Runner executes tools as subprocesses based on their manifests.
 type Runner struct {
 	autoInstall    bool
-	envPassthrough []string // additional env vars to forward
+	envPassthrough []string // additional env var names/prefixes to forward
 }
 
 // NewRunner creates a runner. If autoInstall is true, missing tool binaries
 // are installed using the manifest's install command before execution.
-func NewRunner(autoInstall bool) *Runner {
+// envPassthrough specifies additional environment variable names to forward
+// to tool subprocesses (beyond the safe defaults like PATH, HOME, etc.).
+func NewRunner(autoInstall bool, envPassthrough ...string) *Runner {
 	return &Runner{
-		autoInstall: autoInstall,
+		autoInstall:    autoInstall,
+		envPassthrough: envPassthrough,
 	}
+}
+
+// buildSafeEnv constructs a minimal environment for tool subprocesses.
+// Only safe system vars + explicitly allowed vars are forwarded.
+func (r *Runner) buildSafeEnv() []string {
+	var env []string
+	allKeys := append(safeEnvKeys, r.envPassthrough...)
+
+	for _, kv := range os.Environ() {
+		eqIdx := strings.IndexByte(kv, '=')
+		if eqIdx < 0 {
+			continue
+		}
+		key := kv[:eqIdx]
+		for _, prefix := range allKeys {
+			if key == prefix || strings.HasPrefix(key, prefix) {
+				env = append(env, kv)
+				break
+			}
+		}
+	}
+	return env
+}
+
+// sanitizeVarValue validates a variable value is safe for shell interpolation.
+// Rejects values containing shell metacharacters.
+var unsafeChars = regexp.MustCompile(`[;&|$` + "`" + `(){}!<>\\]`)
+
+func sanitizeVarValue(val string) (string, error) {
+	if unsafeChars.MatchString(val) {
+		return "", fmt.Errorf("variable value contains unsafe characters: %.50s", val)
+	}
+	return val, nil
 }
 
 // Run executes a tool with the given variables substituted into the command template.
@@ -48,12 +93,23 @@ func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[strin
 	result := &RunResult{Tool: manifest.Name}
 	start := time.Now()
 
+	// Validate variable values to prevent injection.
+	for key, val := range vars {
+		if _, err := sanitizeVarValue(val); err != nil {
+			result.Error = fmt.Errorf("unsafe variable %q: %w", key, err)
+			result.Duration = time.Since(start)
+			return result
+		}
+	}
+
 	// Build the command string from template.
 	cmdStr := expandTemplate(manifest.Command, vars)
 	result.Command = cmdStr
 
 	// Apply timeout from manifest (or context deadline, whichever is sooner).
+	var timeoutSec int
 	if manifest.Timeout > 0 {
+		timeoutSec = manifest.Timeout
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(manifest.Timeout)*time.Second)
 		defer cancel()
@@ -84,16 +140,13 @@ func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[strin
 		log.Printf("[runner] %s installed successfully", binary)
 	}
 
-	// Execute the command.
-	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
+	// Execute the command — use direct exec with args parsed from template
+	// instead of sh -c to prevent injection.
+	args := shellSplit(cmdStr)
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 
-	// Forward environment: inherit current env + any extras.
-	cmd.Env = os.Environ()
-	for _, key := range r.envPassthrough {
-		if val, ok := os.LookupEnv(key); ok {
-			cmd.Env = append(cmd.Env, key+"="+val)
-		}
-	}
+	// Only forward safe environment variables.
+	cmd.Env = r.buildSafeEnv()
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -106,7 +159,11 @@ func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[strin
 
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			result.Error = fmt.Errorf("timeout after %ds", manifest.Timeout)
+			if timeoutSec > 0 {
+				result.Error = fmt.Errorf("timeout after %ds (manifest limit)", timeoutSec)
+			} else {
+				result.Error = fmt.Errorf("timeout after %s (parent context deadline)", result.Duration.Round(time.Second))
+			}
 			result.ExitCode = -1
 			return result
 		}
@@ -127,10 +184,21 @@ func (r *Runner) RunWithStdin(ctx context.Context, manifest *ToolManifest, vars 
 	result := &RunResult{Tool: manifest.Name}
 	start := time.Now()
 
+	// Validate variable values to prevent injection.
+	for key, val := range vars {
+		if _, err := sanitizeVarValue(val); err != nil {
+			result.Error = fmt.Errorf("unsafe variable %q: %w", key, err)
+			result.Duration = time.Since(start)
+			return result
+		}
+	}
+
 	cmdStr := expandTemplate(manifest.Command, vars)
 	result.Command = cmdStr
 
+	var timeoutSec int
 	if manifest.Timeout > 0 {
+		timeoutSec = manifest.Timeout
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(manifest.Timeout)*time.Second)
 		defer cancel()
@@ -148,10 +216,17 @@ func (r *Runner) RunWithStdin(ctx context.Context, manifest *ToolManifest, vars 
 			result.Duration = time.Since(start)
 			return result
 		}
+		// Verify install worked (was missing in original).
+		if _, err := exec.LookPath(binary); err != nil {
+			result.Error = fmt.Errorf("tool %q still not found after install", binary)
+			result.Duration = time.Since(start)
+			return result
+		}
 	}
 
-	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
-	cmd.Env = os.Environ()
+	args := shellSplit(cmdStr)
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Env = r.buildSafeEnv()
 	cmd.Stdin = bytes.NewReader(stdin)
 
 	var stdout, stderr bytes.Buffer
@@ -165,7 +240,11 @@ func (r *Runner) RunWithStdin(ctx context.Context, manifest *ToolManifest, vars 
 
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			result.Error = fmt.Errorf("timeout after %ds", manifest.Timeout)
+			if timeoutSec > 0 {
+				result.Error = fmt.Errorf("timeout after %ds (manifest limit)", timeoutSec)
+			} else {
+				result.Error = fmt.Errorf("timeout after %s (parent context deadline)", result.Duration.Round(time.Second))
+			}
 			result.ExitCode = -1
 			return result
 		}
@@ -186,7 +265,7 @@ func (r *Runner) install(ctx context.Context, installCmd string) error {
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "sh", "-c", installCmd)
-	cmd.Env = os.Environ()
+	cmd.Env = os.Environ() // install needs full env for package managers
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w: %s", err, string(output))
@@ -228,4 +307,38 @@ func extractBinary(cmdStr string) string {
 		return ""
 	}
 	return fields[0]
+}
+
+// shellSplit splits a command string into binary + args, handling simple quoting.
+// This is NOT a full shell parser — it handles double and single quotes but not
+// escapes, variable expansion, or other shell features.
+func shellSplit(s string) []string {
+	var args []string
+	var current strings.Builder
+	inSingle := false
+	inDouble := false
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\'' && !inDouble:
+			inSingle = !inSingle
+		case c == '"' && !inSingle:
+			inDouble = !inDouble
+		case c == ' ' && !inSingle && !inDouble:
+			if current.Len() > 0 {
+				args = append(args, current.String())
+				current.Reset()
+			}
+		default:
+			current.WriteByte(c)
+		}
+	}
+	if current.Len() > 0 {
+		args = append(args, current.String())
+	}
+	if len(args) == 0 {
+		return []string{""}
+	}
+	return args
 }

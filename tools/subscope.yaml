@@ -1,6 +1,6 @@
 # tools/subscope.yaml
 name: subscope
-description: "Compound subdomain enumeration — wraps subfinder+httpx+shuffledns+alterx with wildcard filtering, cloud detection, geographic DNS, and structured JSON output. Preferred over individual subdomain tools."
+description: "Compound subdomain enumeration — wraps subfinder+httpx+shuffledns+alterx with wildcard filtering, cloud detection, geographic DNS, and structured JSON output. Includes HTTP probing for domain validation. Preferred over individual subdomain tools."
 install: "go install -v github.com/resistanceisuseless/subscope/cmd/subscope@latest"
 command: "subscope -d {target} -o - -f json {flags}"
 timeout: 600  # longer timeout — runs a full pipeline internally
@@ -9,7 +9,6 @@ timeout: 600  # longer timeout — runs a full pipeline internally
 replaces:
   - subfinder
   - dnsx
-  - httpx   # for subdomain-level HTTP probing (not deep crawling)
   - alterx
   - shuffledns
 

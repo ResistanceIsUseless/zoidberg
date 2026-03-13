@@ -186,7 +186,7 @@ func TestAnnotate(t *testing.T) {
 	}{
 		{"empty metadata", "", "test.com", ""},
 		{"short metadata", `{"status":403}`, "admin.example.com", `admin.example.com ({"status":403})`},
-		{"long metadata (>100 chars)", strings.Repeat("x", 101), "test.com", "test.com"},
+		{"long metadata (>100 chars)", strings.Repeat("x", 101), "test.com", "test.com (" + strings.Repeat("x", 97) + "...)"},
 	}
 
 	for _, tt := range tests {

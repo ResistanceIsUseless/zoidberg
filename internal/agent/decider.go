@@ -101,19 +101,24 @@ func IdentifyGap(ctx *AgentContext, registry *tools.Registry) *GapAnalysis {
 			return gap
 		}
 
-		// Check for ratio gaps: e.g., have 47 domains but only 5 ports.
-		// A 10:1 ratio or greater suggests under-exploration.
-		for _, priorType := range chain {
+		// Check for ratio gaps: compare with the immediately preceding entity
+		// type in the chain. A 10:1 ratio or greater suggests under-exploration.
+		// Use multiplication to avoid integer division truncation.
+		for idx, priorType := range chain {
 			if priorType == entityType {
+				// Only compare with the immediately prior chain item.
+				if idx > 0 {
+					prevType := chain[idx-1]
+					prevCount := ctx.EntityCounts[prevType]
+					if prevCount > 0 && count > 0 && prevCount >= count*10 {
+						gap.GapType = entityType
+						gap.Reason = fmt.Sprintf("have %d %s but only %d %s",
+							prevCount, prevType, count, entityType)
+						gap.Available = toolNames
+						return gap
+					}
+				}
 				break
-			}
-			priorCount := ctx.EntityCounts[priorType]
-			if priorCount > 0 && count > 0 && priorCount/count >= 10 {
-				gap.GapType = entityType
-				gap.Reason = fmt.Sprintf("have %d %s but only %d %s",
-					priorCount, priorType, count, entityType)
-				gap.Available = toolNames
-				return gap
 			}
 		}
 	}
@@ -148,9 +153,9 @@ func IdentifyGap(ctx *AgentContext, registry *tools.Registry) *GapAnalysis {
 // ShouldEvaluateDone returns true if conditions warrant a smart LLM done check.
 // Triggers: stagnation, periodic interval, or max iteration reached.
 func ShouldEvaluateDone(ctx *AgentContext, periodicInterval int) bool {
-	// Always check at iteration 1 (sanity check on first findings).
+	// Skip iteration 1 — too early to evaluate, no meaningful data yet.
 	if ctx.Iteration > 0 && ctx.Iteration == 1 {
-		return false // too early
+		return false
 	}
 
 	// Stagnation triggers early evaluation.

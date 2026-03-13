@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 	"github.com/ResistanceIsUseless/zoidberg/internal/llm"
@@ -84,6 +86,11 @@ type Agent struct {
 	failTracker *failureTracker
 	promptsDir  string     // directory containing prompt templates
 	Events      chan Event // Buffered channel for UI consumers
+
+	// Cost tracking: last known cumulative cost for computing per-run deltas.
+	lastCostTotal  float64
+	lastTokenTotal int
+	droppedEvents  atomic.Int64 // counter for dropped events
 }
 
 // NewAgent creates an agent with all dependencies wired.
@@ -115,10 +122,12 @@ func (a *Agent) loadPrompt(filename, fallback string) string {
 	path := filepath.Join(a.promptsDir, filename)
 	data, err := os.ReadFile(path)
 	if err != nil {
+		log.Printf("[agent] Prompt file %s not found, using built-in default", filename)
 		return fallback
 	}
 	content := strings.TrimSpace(string(data))
 	if content == "" {
+		log.Printf("[agent] Prompt file %s is empty, using built-in default", filename)
 		return fallback
 	}
 	return content
@@ -178,9 +187,16 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 			a.emit("error", EventError{
 				Message: "all tools for gap are blacklisted due to failures",
 			})
-			log.Printf("[agent] All tools for gap %q blacklisted — skipping iteration",
+			log.Printf("[agent] All tools for gap %q blacklisted — backing off 5s before next iteration",
 				gap.GapType)
 			a.store.IncrementIteration(sessionID)
+			// Backoff to prevent tight spinning when all tools are blacklisted.
+			select {
+			case <-time.After(5 * time.Second):
+			case <-ctx.Done():
+				a.store.UpdateSessionStatus(sessionID, "paused")
+				return ctx.Err()
+			}
 			continue
 		}
 
@@ -276,7 +292,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 						for _, f := range cr.findings {
 							allTypes[f.EntityType]++
 						}
-						totalInserted += len(cr.findings)
+						totalInserted += cr.inserted // use post-dedup count
 					}
 
 					a.emit("findings_new", EventFindingsNew{
@@ -440,9 +456,22 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 
 // ── LLM interactions ───────────────────────────────────────────────────────
 
-// selectTool asks the cheap LLM to pick the next tool.
+// selectTool asks the cheap LLM to pick the next tool from the gap's
+// pre-filtered available list (which already excludes blacklisted tools).
 func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *GapAnalysis) (*ToolDecision, error) {
-	available := a.registry.ToolsForGap(gap.GapType)
+	// Get full ToolSummary data from registry, then filter to only include
+	// tools in gap.Available (which has already been blacklist-filtered).
+	allForGap := a.registry.ToolsForGap(gap.GapType)
+	allowedSet := make(map[string]bool, len(gap.Available))
+	for _, name := range gap.Available {
+		allowedSet[strings.ToLower(name)] = true
+	}
+	var available []tools.ToolSummary
+	for _, ts := range allForGap {
+		if allowedSet[strings.ToLower(ts.Name)] {
+			available = append(available, ts)
+		}
+	}
 	if len(available) == 0 {
 		return nil, fmt.Errorf("no tools available for gap %q", gap.GapType)
 	}
@@ -462,7 +491,7 @@ func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *Gap
 		return nil, fmt.Errorf("cheap LLM: %w", err)
 	}
 
-	// Validate the selected tool exists.
+	// Validate the selected tool is in the available (blacklist-filtered) list.
 	found := false
 	for _, t := range available {
 		if strings.EqualFold(t.Name, decision.Tool) {
@@ -472,11 +501,9 @@ func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *Gap
 		}
 	}
 	if !found {
-		// LLM picked a tool not in the available list — use first available.
-		log.Printf("[agent] LLM selected unknown tool %q, falling back to %s",
-			decision.Tool, available[0].Name)
-		decision.Tool = available[0].Name
-		decision.Reason = "fallback: LLM selected unavailable tool"
+		// LLM picked a tool not in the available list — return error instead of
+		// silently falling back, which could mask blacklist bypass issues.
+		return nil, fmt.Errorf("LLM selected tool %q which is not in the available set for gap %q", decision.Tool, gap.GapType)
 	}
 
 	return &decision, nil
@@ -581,6 +608,10 @@ func (a *Agent) emit(eventType string, data interface{}) {
 	case a.Events <- event:
 	default:
 		// Channel full — drop event rather than blocking the loop.
+		dropped := a.droppedEvents.Add(1)
+		if dropped == 1 || dropped%100 == 0 {
+			log.Printf("[agent] Events channel full, dropped %d events total", dropped)
+		}
 	}
 }
 
@@ -607,10 +638,17 @@ func convertFindings(sessionID, toolName string, parsed []tools.ParsedFinding) [
 }
 
 // saveToolRun records a tool execution to the store and returns the run ID.
+// Stores incremental cost (delta since last run), not cumulative session total.
 func (a *Agent) saveToolRun(sessionID string, decision *ToolDecision, result *tools.RunResult, findingsCount int) int64 {
 	argsJSON, _ := json.Marshal(decision.Args)
 
 	costs := a.router.GetCostSession()
+
+	// Compute incremental cost for this run.
+	costDelta := costs.TotalCost - a.lastCostTotal
+	tokenDelta := costs.TotalTokens - a.lastTokenTotal
+	a.lastCostTotal = costs.TotalCost
+	a.lastTokenTotal = costs.TotalTokens
 
 	run := store.ToolRun{
 		Tool:          decision.Tool,
@@ -619,8 +657,8 @@ func (a *Agent) saveToolRun(sessionID string, decision *ToolDecision, result *to
 		ExitCode:      result.ExitCode,
 		DurationMs:    result.Duration.Milliseconds(),
 		FindingsCount: findingsCount,
-		Cost:          costs.TotalCost, // cumulative — could be improved
-		Tokens:        costs.TotalTokens,
+		Cost:          costDelta,
+		Tokens:        tokenDelta,
 	}
 
 	runID, err := a.store.SaveToolRun(sessionID, run)
@@ -641,6 +679,7 @@ func countByType(findings []store.Finding) map[string]int {
 }
 
 // sampleRawOutput extracts a sample from raw output based on strategy.
+// Uses rune-safe slicing to avoid splitting multi-byte UTF-8 characters.
 func sampleRawOutput(raw []byte, strategy string, maxSize int) string {
 	if len(raw) == 0 {
 		return ""
@@ -650,26 +689,51 @@ func sampleRawOutput(raw []byte, strategy string, maxSize int) string {
 	}
 
 	text := string(raw)
+	runeCount := utf8.RuneCountInString(text)
 
 	switch strategy {
 	case "head_tail":
-		if len(text) <= maxSize {
+		if runeCount <= maxSize {
 			return text
 		}
 		half := maxSize / 2
-		return text[:half] + "\n...[truncated]...\n" + text[len(text)-half:]
+		head := truncateRunes(text, half)
+		tail := lastRunes(text, half)
+		return head + "\n...[truncated]...\n" + tail
 
 	case "full":
-		if len(text) <= maxSize {
+		if runeCount <= maxSize {
 			return text
 		}
-		return text[:maxSize] + "\n...[truncated]..."
+		return truncateRunes(text, maxSize) + "\n...[truncated]..."
 
 	default: // "head_tail" is the default
-		if len(text) <= maxSize {
+		if runeCount <= maxSize {
 			return text
 		}
 		half := maxSize / 2
-		return text[:half] + "\n...[truncated]...\n" + text[len(text)-half:]
+		head := truncateRunes(text, half)
+		tail := lastRunes(text, half)
+		return head + "\n...[truncated]...\n" + tail
 	}
+}
+
+// truncateRunes returns the first n runes of s.
+func truncateRunes(s string, n int) string {
+	i := 0
+	for count := 0; count < n && i < len(s); count++ {
+		_, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+	}
+	return s[:i]
+}
+
+// lastRunes returns the last n runes of s.
+func lastRunes(s string, n int) string {
+	i := len(s)
+	for count := 0; count < n && i > 0; count++ {
+		_, size := utf8.DecodeLastRuneInString(s[:i])
+		i -= size
+	}
+	return s[i:]
 }
