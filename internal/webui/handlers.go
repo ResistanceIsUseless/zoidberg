@@ -114,19 +114,21 @@ func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cost, tokens, err := s.store.GetSessionCost(sid)
+	// Read totals from the sessions row (persisted by the agent loop).
+	session, err := s.store.GetSession(sid)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
+	// LLM call breakdown is best-effort (table may be empty if not wired).
 	calls, err := s.store.GetLLMCalls(sid)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	// Breakdown by tier.
+	// Breakdown by tier from llm_calls (if populated).
 	tierCosts := make(map[string]float64)
 	tierTokens := make(map[string]int)
 	for _, c := range calls {
@@ -135,8 +137,8 @@ func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"total_cost":   cost,
-		"total_tokens": tokens,
+		"total_cost":   session.TotalCost,
+		"total_tokens": session.TotalTokens,
 		"call_count":   len(calls),
 		"by_tier": map[string]interface{}{
 			"costs":  tierCosts,

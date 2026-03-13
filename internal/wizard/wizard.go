@@ -103,6 +103,36 @@ var knownProviders = []ProviderDef{
 		NeedsAPIKey: true,
 	},
 	{
+		Name:        "gemini",
+		Display:     "Google Gemini",
+		EnvVar:      "GEMINI_API_KEY",
+		BaseURL:     "https://generativelanguage.googleapis.com/v1beta/openai",
+		TestModel:   "gemini-2.0-flash",
+		CheapModel:  "gemini-2.0-flash",
+		SmartModel:  "gemini-2.5-pro",
+		NeedsAPIKey: true,
+	},
+	{
+		Name:        "mistral",
+		Display:     "Mistral AI",
+		EnvVar:      "MISTRAL_API_KEY",
+		BaseURL:     "https://api.mistral.ai/v1",
+		TestModel:   "mistral-small-latest",
+		CheapModel:  "mistral-small-latest",
+		SmartModel:  "mistral-large-latest",
+		NeedsAPIKey: true,
+	},
+	{
+		Name:        "lmstudio",
+		Display:     "LM Studio (local)",
+		EnvVar:      "LMSTUDIO_API_ENDPOINT",
+		BaseURL:     "http://localhost:1234/v1",
+		TestModel:   "default",
+		CheapModel:  "default",
+		SmartModel:  "default",
+		NeedsAPIKey: false,
+	},
+	{
 		Name:        "ollama",
 		Display:     "Ollama (local)",
 		EnvVar:      "",
@@ -143,7 +173,16 @@ func Run(configPath string) error {
 
 	for _, p := range knownProviders {
 		if !p.NeedsAPIKey {
-			// For local providers (ollama), check connectivity directly.
+			// For local providers (ollama, lmstudio), check if endpoint env var is set
+			// or just list them as available.
+			if p.EnvVar != "" {
+				// LM Studio: uses env var as endpoint override, not API key.
+				if v := os.Getenv(p.EnvVar); v != "" {
+					detected = append(detected, p)
+					fmt.Printf("  %-20s found  endpoint=%s\n", p.Display, v)
+					continue
+				}
+			}
 			detected = append(detected, p)
 			fmt.Printf("  %-20s local (no key needed)\n", p.Display)
 			continue
@@ -362,10 +401,10 @@ func promptChoice(reader *bufio.Reader, prompt string, max int) int {
 
 // recommendTier picks the best provider+model for a tier from the working set.
 func recommendTier(working []ProviderDef, tier string) (ProviderDef, string) {
-	// Priority order for cheap: openai > groq > glm > deepseek > nvidia > openrouter > ollama > anthropic
-	// Priority order for smart: anthropic > openai > glm > deepseek > groq > nvidia > openrouter > ollama
-	cheapPriority := []string{"openai", "groq", "glm", "deepseek", "nvidia", "openrouter", "ollama", "anthropic"}
-	smartPriority := []string{"anthropic", "openai", "glm", "deepseek", "groq", "nvidia", "openrouter", "ollama"}
+	// Priority order for cheap: openai > groq > gemini > glm > mistral > deepseek > nvidia > openrouter > lmstudio > ollama > anthropic
+	// Priority order for smart: anthropic > openai > gemini > glm > mistral > deepseek > groq > nvidia > openrouter > lmstudio > ollama
+	cheapPriority := []string{"openai", "groq", "gemini", "glm", "mistral", "deepseek", "nvidia", "openrouter", "lmstudio", "ollama", "anthropic"}
+	smartPriority := []string{"anthropic", "openai", "gemini", "glm", "mistral", "deepseek", "groq", "nvidia", "openrouter", "lmstudio", "ollama"}
 
 	priority := cheapPriority
 	if tier == "smart" {
@@ -407,6 +446,14 @@ func testProvider(p ProviderDef) TestResult {
 		return testAnthropic(p, apiKey)
 	}
 
+	// For LM Studio, use the env var as base URL override.
+	baseURL := p.BaseURL
+	if p.Name == "lmstudio" {
+		if v := os.Getenv("LMSTUDIO_API_ENDPOINT"); v != "" {
+			baseURL = v + "/v1"
+		}
+	}
+
 	// OpenAI-compatible test.
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -421,7 +468,7 @@ func testProvider(p ProviderDef) TestResult {
 	}
 
 	jsonData, _ := json.Marshal(reqBody)
-	url := p.BaseURL + "/chat/completions"
+	url := baseURL + "/chat/completions"
 
 	start := time.Now()
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(jsonData))
@@ -598,8 +645,11 @@ func generateConfig(working []ProviderDef,
 			envVar := p.EnvVar
 			b.WriteString(fmt.Sprintf("      api_key: \"${%s}\"\n", envVar))
 		}
-		if p.Name != "openai" && p.Name != "anthropic" {
-			// Write explicit base_url for non-standard providers.
+		// Write explicit base_url for non-standard providers.
+		if p.Name == "lmstudio" {
+			// Use env var for LM Studio endpoint.
+			b.WriteString(fmt.Sprintf("      base_url: \"${LMSTUDIO_API_ENDPOINT}/v1\"\n"))
+		} else if p.Name != "openai" && p.Name != "anthropic" {
 			b.WriteString(fmt.Sprintf("      base_url: \"%s\"\n", p.BaseURL))
 		}
 	}

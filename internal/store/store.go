@@ -286,6 +286,17 @@ func (s *Store) UpdateSessionCost(id string, cost float64, tokens int) error {
 	return err
 }
 
+// SetSessionCost sets absolute cost and token totals for the session.
+// Unlike UpdateSessionCost, this replaces (not increments) the values.
+func (s *Store) SetSessionCost(id string, cost float64, tokens int) error {
+	_, err := s.db.Exec(
+		`UPDATE sessions SET total_cost = ?, total_tokens = ?,
+		 updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		cost, tokens, id,
+	)
+	return err
+}
+
 // ---------------------------------------------------------------------------
 // Findings
 // ---------------------------------------------------------------------------
@@ -373,6 +384,31 @@ func (s *Store) GetNotableFindings(sessionID, entityType string, limit int) ([]F
 		findings = append(findings, f)
 	}
 	return findings, rows.Err()
+}
+
+// GetFindingValues returns distinct values for a given entity type in a session.
+// Used to feed discovered entities (e.g. domains) as stdin to downstream tools.
+func (s *Store) GetFindingValues(sessionID, entityType string, limit int) ([]string, error) {
+	rows, err := s.db.Query(
+		`SELECT DISTINCT value FROM findings
+		 WHERE session_id = ? AND entity_type = ?
+		 ORDER BY created_at ASC LIMIT ?`,
+		sessionID, entityType, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var values []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		values = append(values, v)
+	}
+	return values, rows.Err()
 }
 
 // CountNewFindingsSince counts findings created after the Nth-most-recent tool run.

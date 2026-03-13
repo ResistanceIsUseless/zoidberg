@@ -322,6 +322,17 @@ func estimateCost(model string, promptTokens, completionTokens int) float64 {
 		// DeepSeek
 		"deepseek-chat":     {0.14, 0.28},
 		"deepseek-reasoner": {0.55, 2.19},
+		// Google Gemini
+		"gemini-2.5-flash": {0.15, 0.60},
+		"gemini-2.5-pro":   {1.25, 10.0},
+		"gemini-2.0-flash": {0.10, 0.40},
+		"gemini-1.5-flash": {0.075, 0.30},
+		"gemini-1.5-pro":   {1.25, 5.0},
+		// Mistral
+		"mistral-large-latest":  {2.0, 6.0},
+		"mistral-small-latest":  {0.10, 0.30},
+		"codestral-latest":      {0.30, 0.90},
+		"mistral-medium-latest": {2.7, 8.1},
 	}
 
 	r, ok := rates[model]

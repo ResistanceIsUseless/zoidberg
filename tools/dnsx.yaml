@@ -1,9 +1,10 @@
 # tools/dnsx.yaml
 name: dnsx
-description: "DNS toolkit — resolves, brute-forces, and queries multiple record types for domains"
+description: "DNS toolkit — resolves, brute-forces, and queries multiple record types for domains. Accepts domain list via stdin."
 install: "go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@latest"
-command: "dnsx -d {target} -json -silent {flags}"
+command: "dnsx -json -silent {flags}"
 timeout: 300
+accepts_stdin: true  # agent pipes discovered domains to stdin
 
 requires:
   - domain
@@ -16,6 +17,9 @@ produces:
 tags: [recon, active, dns, network]
 
 presets:
+  quick:
+    flags: "-a -resp"
+    description: "Resolve A records only — fast default"
   resolve:
     flags: "-a -aaaa -resp"
     description: "Resolve A and AAAA records"

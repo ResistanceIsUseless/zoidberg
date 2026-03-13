@@ -3,50 +3,58 @@
 
 llm:
   providers:
-    openai:
-      api_key: "${OPENAI_API_KEY}"
-      base_url: "https://api.openai.com/v1"
-    anthropic:
-      api_key: "${ANTHROPIC_API_KEY}"
-    # GLM / Z.AI (OpenAI-compatible) — models: glm-5, glm-4.7, glm-4.6, glm-4.5, glm-4.5-air
-    # glm:
-    #   api_key: "${GLM_API_KEY}"
-    # Groq (OpenAI-compatible) — models: llama-3.3-70b-versatile, llama-3.1-8b-instant, mixtral-8x7b-32768
-    # groq:
-    #   api_key: "${GROQ_API_KEY}"
-    # NVIDIA NIM (OpenAI-compatible, free tier) — models: meta/llama-3.1-405b-instruct, meta/llama-3.1-70b-instruct
-    # nvidia:
-    #   api_key: "${NVIDIA_API_KEY}"
-    # DeepSeek (OpenAI-compatible) — models: deepseek-chat, deepseek-reasoner
+    groq:
+      api_key: "${GROQ_API_KEY}"
+      base_url: "https://api.groq.com/openai/v1"
+    openrouter:
+      api_key: "${OPENROUTER_API_KEY}"
+      base_url: "https://openrouter.ai/api/v1"
+    gemini:
+      api_key: "${GEMINI_API_KEY}"
+      base_url: "https://generativelanguage.googleapis.com/v1beta/openai"
+    mistral:
+      api_key: "${MISTRAL_API_KEY}"
+      base_url: "https://api.mistral.ai/v1"
+    nvidia:
+      api_key: "${NVIDIA_API_KEY}"
+      base_url: "https://integrate.api.nvidia.com/v1"
+    glm:
+      api_key: "${ZAI_API_KEY}"
+      base_url: "https://api.z.ai/api/paas/v4"
+    # lmstudio:
+    #   base_url: "${LMSTUDIO_API_ENDPOINT}/v1"
+    # OpenAI (uncomment if you have a key):
+    # openai:
+    #   api_key: "${OPENAI_API_KEY}"
+    # Anthropic (uncomment if you have a key):
+    # anthropic:
+    #   api_key: "${ANTHROPIC_API_KEY}"
+    # DeepSeek (uncomment if you have a key):
     # deepseek:
     #   api_key: "${DEEPSEEK_API_KEY}"
-    # OpenRouter (OpenAI-compatible) — any model on openrouter.ai
-    # openrouter:
-    #   api_key: "${OPENROUTER_API_KEY}"
-    # Local models via Ollama (no API key needed):
-    # ollama:
-    #   base_url: "http://localhost:11434/v1"
 
   tiers:
     cheap:
-      provider: openai
-      model: gpt-4o-mini
+      provider: groq
+      model: llama-3.3-70b-versatile
       max_tokens: 1024
       temperature: 0.3
     smart:
-      provider: anthropic
-      model: claude-sonnet-4-20250514
+      provider: mistral
+      model: mistral-large-latest
       max_tokens: 4096
       temperature: 0.7
     parse:
-      provider: openai
-      model: gpt-4o-mini
+      provider: groq
+      model: llama-3.1-8b-instant
       max_tokens: 512
       temperature: 0.1
 
   fallbacks:
-    - from: openai
-      to: anthropic
+    - from: groq
+      to: mistral
+    - from: mistral
+      to: gemini
 
   cost_tracking: true
 

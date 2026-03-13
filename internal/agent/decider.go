@@ -148,6 +148,45 @@ func IdentifyGap(ctx *AgentContext, registry *tools.Registry) *GapAnalysis {
 	return gap
 }
 
+// IdentifyGapSkipping finds the next gap in the priority chain where at least
+// one tool is neither blacklisted nor exhausted. Used when all tools for the
+// primary gap are exhausted.
+func IdentifyGapSkipping(ctx *AgentContext, registry *tools.Registry, ft *failureTracker, yt *yieldTracker) *GapAnalysis {
+	targetType := DetectTargetType(ctx.Target)
+	chain := priorityChains[targetType]
+
+	for _, entityType := range chain {
+		available := registry.ToolsForGap(entityType)
+		if len(available) == 0 {
+			continue
+		}
+
+		toolNames := make([]string, len(available))
+		for i, t := range available {
+			toolNames[i] = t.Name
+		}
+
+		// Filter out blacklisted and exhausted tools.
+		toolNames = ft.FilterBlacklisted(toolNames)
+		toolNames = yt.FilterExhausted(toolNames, entityType)
+
+		if len(toolNames) == 0 {
+			continue // all tools for this gap are unavailable
+		}
+
+		count := ctx.EntityCounts[entityType]
+		reason := fmt.Sprintf("skipped to %s (count=%d) — prior gaps exhausted", entityType, count)
+		return &GapAnalysis{
+			GapType:      entityType,
+			Reason:       reason,
+			Available:    toolNames,
+			EntityCounts: ctx.EntityCounts,
+		}
+	}
+
+	return nil // everything exhausted
+}
+
 // ── Done evaluation ────────────────────────────────────────────────────────
 
 // ShouldEvaluateDone returns true if conditions warrant a smart LLM done check.

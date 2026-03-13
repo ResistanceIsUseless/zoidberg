@@ -2,8 +2,9 @@
 name: subscope
 description: "Compound subdomain enumeration — wraps subfinder+httpx+shuffledns+alterx with wildcard filtering, cloud detection, geographic DNS, and structured JSON output. Includes HTTP probing for domain validation. Preferred over individual subdomain tools."
 install: "go install -v github.com/resistanceisuseless/subscope/cmd/subscope@latest"
-command: "subscope -d {target} -o - -f json {flags}"
+command: "subscope -d {target} -o {output_file} -f json {flags}"
 timeout: 600  # longer timeout — runs a full pipeline internally
+output_file: true  # subscope writes to file, not stdout — runner handles temp file
 
 # Subscope replaces multiple tools in a single call
 replaces:
@@ -24,7 +25,9 @@ produces:
 # Flag presets based on scan profile
 presets:
   quick:
-    flags: ""  # default pipeline: passive + zone-transfer + http + rdns
+    flags: "--passive"  # passive only — fast initial enumeration
+  default:
+    flags: ""  # passive + zone-transfer + http + rdns
   full:
     flags: "-a --progress"  # all phases including brute force + geodns
   stealth:

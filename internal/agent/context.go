@@ -28,6 +28,7 @@ type AgentContext struct {
 	ToolsRun      []string                 // distinct tool names already executed
 	ToolIndex     []ToolEntry              // all available tools (name + one-liner)
 	LastToolRun   *LastToolSummary         // compressed summary of the most recent run
+	RecentRuns    []RecentRunEntry         // last N tool runs (tool + findings count)
 	Stagnation    bool                     // true if no new findings for N runs
 	StagnationRun int                      // how many runs with zero new findings
 }
@@ -53,6 +54,13 @@ type LastToolSummary struct {
 	EntityTypes map[string]int // entity_type → count from this run
 	DurationMs  int64
 	ExitCode    int
+}
+
+// RecentRunEntry is a lightweight record of a recent tool run for LLM context.
+type RecentRunEntry struct {
+	Tool     string
+	Findings int
+	ExitCode int
 }
 
 // ── Context builder ────────────────────────────────────────────────────────
@@ -148,6 +156,21 @@ func (cb *ContextBuilder) Build(session *store.Session) (*AgentContext, error) {
 			DurationMs:  last.DurationMs,
 			ExitCode:    last.ExitCode,
 		}
+
+		// Build recent runs list (last 10 for LLM context).
+		recentCount := 10
+		if len(runs) < recentCount {
+			recentCount = len(runs)
+		}
+		ctx.RecentRuns = make([]RecentRunEntry, recentCount)
+		for i := 0; i < recentCount; i++ {
+			r := runs[len(runs)-recentCount+i]
+			ctx.RecentRuns[i] = RecentRunEntry{
+				Tool:     r.Tool,
+				Findings: r.FindingsCount,
+				ExitCode: r.ExitCode,
+			}
+		}
 	}
 
 	// 6. Stagnation detection — count actual consecutive zero-finding runs
@@ -207,6 +230,23 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 	if ac.LastToolRun != nil {
 		fmt.Fprintf(&b, "\nLast tool run: %s found %d new finding(s)\n",
 			ac.LastToolRun.Tool, ac.LastToolRun.NewFindings)
+	}
+
+	// Recent run history (helps LLM avoid repeating zero-yield tools).
+	if len(ac.RecentRuns) > 1 {
+		b.WriteString("\nRecent run history (newest last):\n")
+		for _, r := range ac.RecentRuns {
+			status := "ok"
+			if r.ExitCode != 0 {
+				status = fmt.Sprintf("exit=%d", r.ExitCode)
+			}
+			fmt.Fprintf(&b, "- %s: %d findings (%s)\n", r.Tool, r.Findings, status)
+		}
+	}
+
+	// Stagnation warning.
+	if ac.Stagnation {
+		fmt.Fprintf(&b, "\nWARNING: Last %d tools found 0 new entities. Pick a DIFFERENT tool or approach.\n", ac.StagnationRun)
 	}
 
 	b.WriteString("\nSelect the next tool and arguments. Respond as JSON:\n")

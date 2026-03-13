@@ -76,21 +76,25 @@ type EventError struct {
 
 // Agent orchestrates the autonomous tool-chaining loop.
 type Agent struct {
-	router      *llm.Router
-	registry    *tools.Registry
-	runner      *tools.Runner
-	parser      *tools.ParserEngine
-	store       *store.Store
-	ctxBuild    *ContextBuilder
-	config      *config.Config
-	failTracker *failureTracker
-	promptsDir  string     // directory containing prompt templates
-	Events      chan Event // Buffered channel for UI consumers
+	router       *llm.Router
+	registry     *tools.Registry
+	runner       *tools.Runner
+	parser       *tools.ParserEngine
+	store        *store.Store
+	ctxBuild     *ContextBuilder
+	config       *config.Config
+	failTracker  *failureTracker
+	yieldTracker *yieldTracker
+	promptsDir   string     // directory containing prompt templates
+	Events       chan Event // Buffered channel for UI consumers
 
 	// Cost tracking: last known cumulative cost for computing per-run deltas.
 	lastCostTotal  float64
 	lastTokenTotal int
 	droppedEvents  atomic.Int64 // counter for dropped events
+
+	// Track the current gap type being worked on (for yield tracking).
+	currentGap string
 }
 
 // NewAgent creates an agent with all dependencies wired.
@@ -103,16 +107,17 @@ func NewAgent(
 	cfg *config.Config,
 ) *Agent {
 	return &Agent{
-		router:      router,
-		registry:    registry,
-		runner:      runner,
-		parser:      parser,
-		store:       s,
-		ctxBuild:    NewContextBuilder(s, registry),
-		config:      cfg,
-		failTracker: newFailureTracker(),
-		promptsDir:  cfg.Prompts.Dir,
-		Events:      make(chan Event, 100),
+		router:       router,
+		registry:     registry,
+		runner:       runner,
+		parser:       parser,
+		store:        s,
+		ctxBuild:     NewContextBuilder(s, registry),
+		config:       cfg,
+		failTracker:  newFailureTracker(),
+		yieldTracker: newYieldTracker(),
+		promptsDir:   cfg.Prompts.Dir,
+		Events:       make(chan Event, 100),
 	}
 }
 
@@ -146,6 +151,9 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 
 	log.Printf("[agent] Starting loop for %s (target=%s, mode=%s, max=%d)",
 		sessionID, session.Target, session.Mode, maxIter)
+
+	// Persist session cost to DB on every exit path.
+	defer a.persistSessionCost(sessionID)
 
 	for {
 		// Check context cancellation.
@@ -183,22 +191,35 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 
 		// Filter blacklisted tools from the available set.
 		gap.Available = a.failTracker.FilterBlacklisted(gap.Available)
+
+		// Filter exhausted tools (zero-yield) from the available set.
+		gap.Available = a.yieldTracker.FilterExhausted(gap.Available, gap.GapType)
+
+		// If all tools for this gap are exhausted/blacklisted, try the next gap.
 		if len(gap.Available) == 0 {
-			a.emit("error", EventError{
-				Message: "all tools for gap are blacklisted due to failures",
-			})
-			log.Printf("[agent] All tools for gap %q blacklisted — backing off 5s before next iteration",
-				gap.GapType)
-			a.store.IncrementIteration(sessionID)
-			// Backoff to prevent tight spinning when all tools are blacklisted.
-			select {
-			case <-time.After(5 * time.Second):
-			case <-ctx.Done():
-				a.store.UpdateSessionStatus(sessionID, "paused")
-				return ctx.Err()
+			nextGap := IdentifyGapSkipping(agentCtx, a.registry, a.failTracker, a.yieldTracker)
+			if nextGap != nil && len(nextGap.Available) > 0 {
+				log.Printf("[agent] All tools for gap %q exhausted — switching to gap %q",
+					gap.GapType, nextGap.GapType)
+				gap = nextGap
+			} else {
+				a.emit("error", EventError{
+					Message: "all tools for all gaps are exhausted or blacklisted",
+				})
+				log.Printf("[agent] All tools for gap %q exhausted and no alternative gaps — backing off 5s",
+					gap.GapType)
+				a.store.IncrementIteration(sessionID)
+				select {
+				case <-time.After(5 * time.Second):
+				case <-ctx.Done():
+					a.store.UpdateSessionStatus(sessionID, "paused")
+					return ctx.Err()
+				}
+				continue
 			}
-			continue
 		}
+
+		a.currentGap = gap.GapType
 
 		a.emit("iteration_start", EventIterationStart{
 			Iteration: session.Iteration,
@@ -253,9 +274,14 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 			concGaps := identifyConcurrentGaps(agentCtx, a.registry, 3)
 			if len(concGaps) >= 2 {
 				// Build decisions for each gap using the LLM.
-				var decisions []*ToolDecision
+				type taggedDecision struct {
+					decision *ToolDecision
+					gapType  string
+				}
+				var tagged []taggedDecision
 				for _, cg := range concGaps {
 					cg.Available = a.failTracker.FilterBlacklisted(cg.Available)
+					cg.Available = a.yieldTracker.FilterExhausted(cg.Available, cg.GapType)
 					if len(cg.Available) == 0 {
 						continue
 					}
@@ -266,14 +292,14 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 					}
 					// Deduplicate — don't run the same tool twice.
 					dupe := false
-					for _, existing := range decisions {
-						if existing.Tool == dec.Tool {
+					for _, existing := range tagged {
+						if existing.decision.Tool == dec.Tool {
 							dupe = true
 							break
 						}
 					}
 					if !dupe {
-						decisions = append(decisions, dec)
+						tagged = append(tagged, taggedDecision{decision: dec, gapType: cg.GapType})
 						a.emit("tool_selected", EventToolSelected{
 							Tool:   dec.Tool,
 							Args:   dec.Args,
@@ -282,7 +308,15 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 					}
 				}
 
-				if len(decisions) >= 2 {
+				if len(tagged) >= 2 {
+					// Build decisions slice and gap map for yield tracking.
+					decisions := make([]*ToolDecision, len(tagged))
+					decisionGaps := make(map[string]string, len(tagged)) // tool name → gap type
+					for i, td := range tagged {
+						decisions[i] = td.decision
+						decisionGaps[td.decision.Tool] = td.gapType
+					}
+
 					log.Printf("[agent] Running %d tools concurrently", len(decisions))
 					results := a.runConcurrent(ctx, sessionID, decisions, agentCtx)
 
@@ -293,6 +327,16 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 							allTypes[f.EntityType]++
 						}
 						totalInserted += cr.inserted // use post-dedup count
+
+						// Yield tracking for concurrent results.
+						gapType := decisionGaps[cr.decision.Tool]
+						if cr.inserted == 0 {
+							a.yieldTracker.RecordZeroYield(cr.decision.Tool, gapType)
+							log.Printf("[agent] concurrent: %s produced 0 new findings for gap %q (tracking)",
+								cr.decision.Tool, gapType)
+						} else {
+							a.yieldTracker.RecordYield(cr.decision.Tool, gapType)
+						}
 					}
 
 					a.emit("findings_new", EventFindingsNew{
@@ -307,6 +351,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 					})
 
 					a.store.IncrementIteration(sessionID)
+					a.persistSessionCost(sessionID)
 					log.Printf("[agent] Concurrent iteration complete — %d findings from %d tools",
 						totalInserted, len(results))
 					continue
@@ -355,7 +400,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 		maxAttempts := a.failTracker.MaxRetries() + 1
 	retryLoop:
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
-			result = a.runner.Run(ctx, manifest, decision.Args)
+			result = a.runTool(ctx, sessionID, manifest, decision.Args)
 
 			if result.Error == nil {
 				break
@@ -389,6 +434,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 
 		if result.Error != nil {
 			a.failTracker.RecordFailure(decision.Tool, result.Error.Error())
+			a.yieldTracker.RecordZeroYield(decision.Tool, a.currentGap)
 			a.emit("error", EventError{
 				Tool:    decision.Tool,
 				Message: result.Error.Error(),
@@ -429,6 +475,14 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 			log.Printf("[agent] Failed to save findings: %v", err)
 		}
 
+		// Track yield for stagnation prevention.
+		if inserted == 0 {
+			a.yieldTracker.RecordZeroYield(decision.Tool, a.currentGap)
+			log.Printf("[agent] %s produced 0 new findings for gap %q (tracking)", decision.Tool, a.currentGap)
+		} else {
+			a.yieldTracker.RecordYield(decision.Tool, a.currentGap)
+		}
+
 		runID := a.saveToolRun(sessionID, decision, result, inserted)
 
 		// Store raw output (compressed).
@@ -449,6 +503,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 		})
 
 		a.store.IncrementIteration(sessionID)
+		a.persistSessionCost(sessionID)
 		log.Printf("[agent] Iteration %d complete — %d new findings stored",
 			session.Iteration, inserted)
 	}
@@ -736,4 +791,48 @@ func lastRunes(s string, n int) string {
 		i -= size
 	}
 	return s[i:]
+}
+
+// buildStdinFromFindings gathers prior findings matching the tool's requires
+// list and returns them as newline-delimited bytes for piping to stdin.
+// Returns nil if the tool doesn't accept stdin or no relevant findings exist.
+func (a *Agent) buildStdinFromFindings(sessionID string, manifest *tools.ToolManifest) []byte {
+	if !manifest.AcceptsStdin || len(manifest.Requires) == 0 {
+		return nil
+	}
+
+	var lines []string
+	for _, entityType := range manifest.Requires {
+		values, err := a.store.GetFindingValues(sessionID, entityType, 10000)
+		if err != nil {
+			log.Printf("[agent] Failed to get %s findings for stdin: %v", entityType, err)
+			continue
+		}
+		lines = append(lines, values...)
+	}
+
+	if len(lines) == 0 {
+		return nil
+	}
+
+	log.Printf("[agent] Piping %d findings to %s stdin", len(lines), manifest.Name)
+	return []byte(strings.Join(lines, "\n") + "\n")
+}
+
+// runTool executes a tool using either Run or RunWithStdin based on manifest config.
+func (a *Agent) runTool(ctx context.Context, sessionID string, manifest *tools.ToolManifest, args map[string]string) *tools.RunResult {
+	stdin := a.buildStdinFromFindings(sessionID, manifest)
+	if stdin != nil {
+		return a.runner.RunWithStdin(ctx, manifest, args, stdin)
+	}
+	return a.runner.Run(ctx, manifest, args)
+}
+
+// persistSessionCost writes the Router's in-memory cost totals to the session
+// row in the database. Called after each iteration and before every return.
+func (a *Agent) persistSessionCost(sessionID string) {
+	costs := a.router.GetCostSession()
+	if err := a.store.SetSessionCost(sessionID, costs.TotalCost, costs.TotalTokens); err != nil {
+		log.Printf("[agent] Failed to persist session cost: %v", err)
+	}
 }

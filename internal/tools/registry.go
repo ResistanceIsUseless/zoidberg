@@ -15,17 +15,19 @@ import (
 
 // ToolManifest is the full parsed YAML manifest for a single tool.
 type ToolManifest struct {
-	Name        string            `yaml:"name"`
-	Description string            `yaml:"description"`
-	Install     string            `yaml:"install"`
-	Command     string            `yaml:"command"`
-	Timeout     int               `yaml:"timeout"` // seconds
-	Replaces    []string          `yaml:"replaces,omitempty"`
-	Requires    []string          `yaml:"requires,omitempty"`
-	Produces    []string          `yaml:"produces,omitempty"`
-	Tags        []string          `yaml:"tags,omitempty"`
-	Presets     map[string]Preset `yaml:"presets,omitempty"`
-	Parsing     ParsingConfig     `yaml:"parsing"`
+	Name         string            `yaml:"name"`
+	Description  string            `yaml:"description"`
+	Install      string            `yaml:"install"`
+	Command      string            `yaml:"command"`
+	Timeout      int               `yaml:"timeout"`                 // seconds
+	OutputFile   bool              `yaml:"output_file,omitempty"`   // if true, runner injects {output_file} temp path and reads it as stdout
+	AcceptsStdin bool              `yaml:"accepts_stdin,omitempty"` // if true, agent pipes prior findings to stdin
+	Replaces     []string          `yaml:"replaces,omitempty"`
+	Requires     []string          `yaml:"requires,omitempty"`
+	Produces     []string          `yaml:"produces,omitempty"`
+	Tags         []string          `yaml:"tags,omitempty"`
+	Presets      map[string]Preset `yaml:"presets,omitempty"`
+	Parsing      ParsingConfig     `yaml:"parsing"`
 }
 
 // Preset is a named set of flags and optional parameters for a tool.

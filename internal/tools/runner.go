@@ -102,6 +102,40 @@ func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[strin
 		}
 	}
 
+	// Apply "quick" preset flags when no flags are specified by the caller.
+	// This ensures compound tools like subscope run in fast mode by default
+	// rather than the full (slow) pipeline.
+	if _, hasFlags := vars["flags"]; !hasFlags {
+		if manifest.Presets != nil {
+			if quick, ok := manifest.Presets["quick"]; ok && quick.Flags != "" {
+				if vars == nil {
+					vars = make(map[string]string)
+				}
+				vars["flags"] = quick.Flags
+			}
+		}
+	}
+
+	// If the manifest declares output_file, create a temp file path and inject it.
+	var outputFilePath string
+	if manifest.OutputFile {
+		tmpDir := os.TempDir()
+		f, err := os.CreateTemp(tmpDir, "zoidberg-output-*.json")
+		if err != nil {
+			result.Error = fmt.Errorf("create temp output file: %w", err)
+			result.Duration = time.Since(start)
+			return result
+		}
+		outputFilePath = f.Name()
+		f.Close()
+		os.Remove(outputFilePath) // remove so tool creates it fresh
+		defer os.Remove(outputFilePath)
+		if vars == nil {
+			vars = make(map[string]string)
+		}
+		vars["output_file"] = outputFilePath
+	}
+
 	// Build the command string from template.
 	cmdStr := expandTemplate(manifest.Command, vars)
 	result.Command = cmdStr
@@ -157,6 +191,16 @@ func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[strin
 	result.Stderr = stderr.Bytes()
 	result.Duration = time.Since(start)
 
+	// If output_file was used, read the file contents as stdout for parsing.
+	if outputFilePath != "" {
+		if data, readErr := os.ReadFile(outputFilePath); readErr == nil && len(data) > 0 {
+			log.Printf("[runner] %s: read %d bytes from output file", manifest.Name, len(data))
+			result.Stdout = data
+		} else if readErr != nil && err == nil {
+			log.Printf("[runner] %s: output file not found or unreadable: %v", manifest.Name, readErr)
+		}
+	}
+
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			if timeoutSec > 0 {
@@ -191,6 +235,38 @@ func (r *Runner) RunWithStdin(ctx context.Context, manifest *ToolManifest, vars 
 			result.Duration = time.Since(start)
 			return result
 		}
+	}
+
+	// Apply "quick" preset flags when no flags are specified.
+	if _, hasFlags := vars["flags"]; !hasFlags {
+		if manifest.Presets != nil {
+			if quick, ok := manifest.Presets["quick"]; ok && quick.Flags != "" {
+				if vars == nil {
+					vars = make(map[string]string)
+				}
+				vars["flags"] = quick.Flags
+			}
+		}
+	}
+
+	// If the manifest declares output_file, create a temp file path and inject it.
+	var outputFilePathStdin string
+	if manifest.OutputFile {
+		tmpDir := os.TempDir()
+		f, err := os.CreateTemp(tmpDir, "zoidberg-output-*.json")
+		if err != nil {
+			result.Error = fmt.Errorf("create temp output file: %w", err)
+			result.Duration = time.Since(start)
+			return result
+		}
+		outputFilePathStdin = f.Name()
+		f.Close()
+		os.Remove(outputFilePathStdin) // remove so tool creates it fresh
+		defer os.Remove(outputFilePathStdin)
+		if vars == nil {
+			vars = make(map[string]string)
+		}
+		vars["output_file"] = outputFilePathStdin
 	}
 
 	cmdStr := expandTemplate(manifest.Command, vars)
@@ -237,6 +313,16 @@ func (r *Runner) RunWithStdin(ctx context.Context, manifest *ToolManifest, vars 
 	result.Stdout = stdout.Bytes()
 	result.Stderr = stderr.Bytes()
 	result.Duration = time.Since(start)
+
+	// If output_file was used, read the file contents as stdout for parsing.
+	if outputFilePathStdin != "" {
+		if data, readErr := os.ReadFile(outputFilePathStdin); readErr == nil && len(data) > 0 {
+			log.Printf("[runner] %s: read %d bytes from output file", manifest.Name, len(data))
+			result.Stdout = data
+		} else if readErr != nil && err == nil {
+			log.Printf("[runner] %s: output file not found or unreadable: %v", manifest.Name, readErr)
+		}
+	}
 
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {

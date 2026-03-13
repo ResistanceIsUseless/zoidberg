@@ -19,7 +19,8 @@ type concurrentResult struct {
 	manifest *tools.ToolManifest
 	result   *tools.RunResult
 	findings []store.Finding
-	inserted int // post-dedup count actually saved to store
+	inserted int    // post-dedup count actually saved to store
+	gapType  string // the gap this tool was selected for (for yield tracking)
 }
 
 // runConcurrent executes multiple tool decisions in parallel and returns
@@ -112,7 +113,7 @@ func (a *Agent) executeSingleTool(
 	var result *tools.RunResult
 	maxAttempts := a.failTracker.MaxRetries() + 1
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		result = a.runner.Run(ctx, manifest, decision.Args)
+		result = a.runTool(ctx, sessionID, manifest, decision.Args)
 		if result.Error == nil || ctx.Err() != nil {
 			break
 		}
@@ -135,6 +136,10 @@ func (a *Agent) executeSingleTool(
 
 	if result.Error != nil {
 		a.failTracker.RecordFailure(decision.Tool, result.Error.Error())
+		// Yield tracking for failures — treat as zero-yield for the current gap.
+		if a.currentGap != "" {
+			a.yieldTracker.RecordZeroYield(decision.Tool, a.currentGap)
+		}
 		a.emit("error", EventError{
 			Tool:    decision.Tool,
 			Message: result.Error.Error(),

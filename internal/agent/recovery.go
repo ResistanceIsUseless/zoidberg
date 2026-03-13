@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"fmt"
 	"sync"
 	"time"
 )
@@ -142,4 +143,124 @@ func (ft *failureTracker) Status() map[string]interface{} {
 		"blacklisted_tools":           blacklisted,
 		"consecutive_global_failures": ft.consecutiveGlobalFailures,
 	}
+}
+
+// ── Zero-yield tracking ────────────────────────────────────────────────────
+
+// yieldTracker tracks tools that succeed (exit 0) but produce zero new findings.
+// After maxZeroYield runs on the same (tool, gap) pair, the tool is considered
+// exhausted for that gap and excluded from candidate lists.
+type yieldTracker struct {
+	mu sync.Mutex
+
+	// Key: "tool:gap_type", Value: count of zero-yield runs.
+	zeroYieldCounts map[string]int
+
+	// Key: "gap_type", Value: list of exhausted tools.
+	exhaustedTools map[string]map[string]bool
+
+	maxZeroYield int // threshold before marking tool exhausted for a gap (default: 2)
+}
+
+func newYieldTracker() *yieldTracker {
+	return &yieldTracker{
+		zeroYieldCounts: make(map[string]int),
+		exhaustedTools:  make(map[string]map[string]bool),
+		maxZeroYield:    2,
+	}
+}
+
+// RecordZeroYield records that a tool produced 0 new findings for a gap type.
+func (yt *yieldTracker) RecordZeroYield(toolName, gapType string) {
+	yt.mu.Lock()
+	defer yt.mu.Unlock()
+
+	key := toolName + ":" + gapType
+	yt.zeroYieldCounts[key]++
+
+	if yt.zeroYieldCounts[key] >= yt.maxZeroYield {
+		if yt.exhaustedTools[gapType] == nil {
+			yt.exhaustedTools[gapType] = make(map[string]bool)
+		}
+		yt.exhaustedTools[gapType][toolName] = true
+	}
+}
+
+// RecordYield records that a tool produced findings — resets its zero-yield counter.
+func (yt *yieldTracker) RecordYield(toolName, gapType string) {
+	yt.mu.Lock()
+	defer yt.mu.Unlock()
+
+	key := toolName + ":" + gapType
+	delete(yt.zeroYieldCounts, key)
+
+	if yt.exhaustedTools[gapType] != nil {
+		delete(yt.exhaustedTools[gapType], toolName)
+	}
+}
+
+// IsExhausted returns true if a tool is exhausted for a gap type.
+func (yt *yieldTracker) IsExhausted(toolName, gapType string) bool {
+	yt.mu.Lock()
+	defer yt.mu.Unlock()
+
+	if yt.exhaustedTools[gapType] == nil {
+		return false
+	}
+	return yt.exhaustedTools[gapType][toolName]
+}
+
+// FilterExhausted removes tools that are exhausted for the given gap type.
+func (yt *yieldTracker) FilterExhausted(toolNames []string, gapType string) []string {
+	yt.mu.Lock()
+	defer yt.mu.Unlock()
+
+	exhausted := yt.exhaustedTools[gapType]
+	if len(exhausted) == 0 {
+		return toolNames
+	}
+
+	filtered := make([]string, 0, len(toolNames))
+	for _, name := range toolNames {
+		if !exhausted[name] {
+			filtered = append(filtered, name)
+		}
+	}
+	return filtered
+}
+
+// AllExhausted returns true if ALL tools in the list are exhausted for the gap.
+func (yt *yieldTracker) AllExhausted(toolNames []string, gapType string) bool {
+	yt.mu.Lock()
+	defer yt.mu.Unlock()
+
+	exhausted := yt.exhaustedTools[gapType]
+	if len(exhausted) == 0 {
+		return false
+	}
+
+	for _, name := range toolNames {
+		if !exhausted[name] {
+			return false
+		}
+	}
+	return true
+}
+
+// ExhaustedSummary returns a human-readable summary for logging.
+func (yt *yieldTracker) ExhaustedSummary() string {
+	yt.mu.Lock()
+	defer yt.mu.Unlock()
+
+	if len(yt.exhaustedTools) == 0 {
+		return "none"
+	}
+
+	var parts []string
+	for gap, tools := range yt.exhaustedTools {
+		for tool := range tools {
+			parts = append(parts, fmt.Sprintf("%s(%s)", tool, gap))
+		}
+	}
+	return fmt.Sprintf("%d exhausted: %s", len(parts), fmt.Sprintf("%v", parts))
 }

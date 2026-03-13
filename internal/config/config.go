@@ -203,6 +203,12 @@ func (c *Config) applyDefaults() {
 				p.BaseURL = "https://api.deepseek.com/v1"
 			case "openrouter":
 				p.BaseURL = "https://openrouter.ai/api/v1"
+			case "gemini":
+				p.BaseURL = "https://generativelanguage.googleapis.com/v1beta/openai"
+			case "mistral":
+				p.BaseURL = "https://api.mistral.ai/v1"
+			case "lmstudio":
+				p.BaseURL = "http://localhost:1234/v1"
 			}
 			c.LLM.Providers[name] = p
 		}
