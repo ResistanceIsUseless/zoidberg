@@ -200,3 +200,205 @@ func TestStatus(t *testing.T) {
 		t.Errorf("global failures = %v, want 3", status["consecutive_global_failures"])
 	}
 }
+
+// ── Yield tracker tests ────────────────────────────────────────────────────
+
+func TestNewYieldTracker(t *testing.T) {
+	yt := newYieldTracker()
+	if yt.maxZeroYield != 2 {
+		t.Errorf("maxZeroYield = %d, want 2", yt.maxZeroYield)
+	}
+	if yt.maxLowYield != 3 {
+		t.Errorf("maxLowYield = %d, want 3", yt.maxLowYield)
+	}
+	if yt.lowYieldThreshold != 5 {
+		t.Errorf("lowYieldThreshold = %d, want 5", yt.lowYieldThreshold)
+	}
+}
+
+func TestYieldTracker_ZeroYieldExhaustion(t *testing.T) {
+	yt := newYieldTracker()
+
+	// First zero-yield: not exhausted yet.
+	yt.RecordZeroYield("nmap", "port")
+	if yt.IsExhausted("nmap", "port") {
+		t.Error("nmap should not be exhausted after 1 zero-yield")
+	}
+
+	// Second zero-yield: exhausted.
+	yt.RecordZeroYield("nmap", "port")
+	if !yt.IsExhausted("nmap", "port") {
+		t.Error("nmap should be exhausted after 2 zero-yield runs")
+	}
+}
+
+func TestYieldTracker_DiminishingReturns(t *testing.T) {
+	yt := newYieldTracker()
+
+	// Simulate subscope pattern: high first run, then declining.
+	yt.RecordYield("subscope", "domain", 214) // high yield — resets counter
+	if yt.IsExhausted("subscope", "domain") {
+		t.Error("subscope should not be exhausted after high-yield run")
+	}
+
+	// Three consecutive low-yield runs (below threshold of 5).
+	yt.RecordYield("subscope", "domain", 4)
+	if yt.IsExhausted("subscope", "domain") {
+		t.Error("subscope should not be exhausted after 1 low-yield run")
+	}
+
+	yt.RecordYield("subscope", "domain", 3)
+	if yt.IsExhausted("subscope", "domain") {
+		t.Error("subscope should not be exhausted after 2 low-yield runs")
+	}
+
+	yt.RecordYield("subscope", "domain", 1)
+	if !yt.IsExhausted("subscope", "domain") {
+		t.Error("subscope should be exhausted after 3 consecutive low-yield runs")
+	}
+}
+
+func TestYieldTracker_HighYieldResetsCounter(t *testing.T) {
+	yt := newYieldTracker()
+
+	// Two low-yield runs.
+	yt.RecordYield("subscope", "domain", 3)
+	yt.RecordYield("subscope", "domain", 2)
+
+	// Then a high yield — should reset the counter.
+	yt.RecordYield("subscope", "domain", 50)
+	if yt.IsExhausted("subscope", "domain") {
+		t.Error("subscope should not be exhausted after high-yield run")
+	}
+
+	// Need 3 more consecutive low-yield runs to exhaust again.
+	yt.RecordYield("subscope", "domain", 1)
+	yt.RecordYield("subscope", "domain", 2)
+	if yt.IsExhausted("subscope", "domain") {
+		t.Error("subscope should not be exhausted after 2 low-yield runs")
+	}
+
+	yt.RecordYield("subscope", "domain", 1)
+	if !yt.IsExhausted("subscope", "domain") {
+		t.Error("subscope should be exhausted after 3 low-yield runs")
+	}
+}
+
+func TestYieldTracker_HighYieldUnExhausts(t *testing.T) {
+	yt := newYieldTracker()
+
+	// Exhaust via low yields.
+	yt.RecordYield("subscope", "domain", 2)
+	yt.RecordYield("subscope", "domain", 1)
+	yt.RecordYield("subscope", "domain", 3)
+	if !yt.IsExhausted("subscope", "domain") {
+		t.Fatal("expected exhausted after 3 low-yield runs")
+	}
+
+	// High yield should un-exhaust.
+	yt.RecordYield("subscope", "domain", 20)
+	if yt.IsExhausted("subscope", "domain") {
+		t.Error("subscope should be un-exhausted after high-yield run")
+	}
+}
+
+func TestYieldTracker_FilterExhausted(t *testing.T) {
+	yt := newYieldTracker()
+
+	yt.RecordZeroYield("nmap", "port")
+	yt.RecordZeroYield("nmap", "port")
+
+	tools := []string{"subfinder", "nmap", "httpx"}
+	filtered := yt.FilterExhausted(tools, "port")
+
+	if len(filtered) != 2 {
+		t.Fatalf("filtered = %d, want 2", len(filtered))
+	}
+	for _, name := range filtered {
+		if name == "nmap" {
+			t.Error("nmap should have been filtered out")
+		}
+	}
+}
+
+func TestYieldTracker_AllExhausted(t *testing.T) {
+	yt := newYieldTracker()
+
+	yt.RecordZeroYield("nmap", "port")
+	yt.RecordZeroYield("nmap", "port")
+	yt.RecordZeroYield("masscan", "port")
+	yt.RecordZeroYield("masscan", "port")
+
+	if !yt.AllExhausted([]string{"nmap", "masscan"}, "port") {
+		t.Error("all tools should be exhausted")
+	}
+	if yt.AllExhausted([]string{"nmap", "httpx"}, "port") {
+		t.Error("not all tools should be exhausted (httpx is fresh)")
+	}
+}
+
+func TestYieldTracker_SeparateGapTypes(t *testing.T) {
+	yt := newYieldTracker()
+
+	// Exhaust nmap for port gap.
+	yt.RecordZeroYield("nmap", "port")
+	yt.RecordZeroYield("nmap", "port")
+
+	if !yt.IsExhausted("nmap", "port") {
+		t.Error("nmap should be exhausted for port gap")
+	}
+	if yt.IsExhausted("nmap", "domain") {
+		t.Error("nmap should NOT be exhausted for domain gap")
+	}
+}
+
+func TestYieldTracker_YieldSummary(t *testing.T) {
+	yt := newYieldTracker()
+
+	yt.RecordYield("subscope", "domain", 100)
+	yt.RecordYield("subscope", "domain", 8)
+	yt.RecordYield("subscope", "domain", 4)
+
+	summary := yt.YieldSummary()
+	if summary == "" {
+		t.Error("expected non-empty yield summary")
+	}
+	if !contains(summary, "subscope:domain") {
+		t.Errorf("summary should contain tool:gap key, got: %s", summary)
+	}
+}
+
+func TestClassifyTrend(t *testing.T) {
+	tests := []struct {
+		name    string
+		history []int
+		want    string
+	}{
+		{"declining", []int{200, 100, 8, 4}, "declining"},
+		{"stable", []int{10, 12, 11, 10}, "stable"},
+		{"growing", []int{1, 2, 10, 20}, "growing"},
+		{"single", []int{5}, "unknown"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := classifyTrend(tt.history)
+			if got != tt.want {
+				t.Errorf("classifyTrend(%v) = %q, want %q", tt.history, got, tt.want)
+			}
+		})
+	}
+}
+
+func contains(s, substr string) bool {
+	return len(s) >= len(substr) && (s == substr || len(s) > 0 && containsHelper(s, substr))
+}
+
+func containsHelper(s, substr string) bool {
+	for i := 0; i <= len(s)-len(substr); i++ {
+		if s[i:i+len(substr)] == substr {
+			return true
+		}
+	}
+	return false
+}

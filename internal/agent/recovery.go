@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -145,28 +146,45 @@ func (ft *failureTracker) Status() map[string]interface{} {
 	}
 }
 
-// ── Zero-yield tracking ────────────────────────────────────────────────────
+// ── Zero-yield and diminishing-returns tracking ────────────────────────────
 
-// yieldTracker tracks tools that succeed (exit 0) but produce zero new findings.
-// After maxZeroYield runs on the same (tool, gap) pair, the tool is considered
-// exhausted for that gap and excluded from candidate lists.
+// yieldTracker tracks tools that succeed (exit 0) but produce few or zero new
+// findings. It uses a two-tier exhaustion model:
+//
+//  1. Zero-yield: After maxZeroYield consecutive runs with 0 new findings,
+//     the tool is exhausted for that gap.
+//  2. Diminishing returns: After maxLowYield consecutive runs with fewer than
+//     lowYieldThreshold new findings, the tool is soft-exhausted for that gap.
+//
+// This prevents tools like subscope from being selected repeatedly when they
+// keep finding 1-3 items per run (technically non-zero, but not productive).
 type yieldTracker struct {
 	mu sync.Mutex
 
-	// Key: "tool:gap_type", Value: count of zero-yield runs.
-	zeroYieldCounts map[string]int
+	// Key: "tool:gap_type", Value: consecutive low-yield run count.
+	lowYieldCounts map[string]int
 
-	// Key: "gap_type", Value: list of exhausted tools.
+	// Key: "tool:gap_type", Value: list of recent yield values (ring buffer, last N).
+	yieldHistory map[string][]int
+
+	// Key: "gap_type", Value: set of exhausted tools.
 	exhaustedTools map[string]map[string]bool
 
-	maxZeroYield int // threshold before marking tool exhausted for a gap (default: 2)
+	maxZeroYield      int // consecutive zero-yield runs before exhaustion (default: 2)
+	maxLowYield       int // consecutive low-yield runs before soft-exhaustion (default: 3)
+	lowYieldThreshold int // findings count at or below which a run is "low yield" (default: 5)
+	historySize       int // how many recent yields to track per (tool,gap) (default: 6)
 }
 
 func newYieldTracker() *yieldTracker {
 	return &yieldTracker{
-		zeroYieldCounts: make(map[string]int),
-		exhaustedTools:  make(map[string]map[string]bool),
-		maxZeroYield:    2,
+		lowYieldCounts:    make(map[string]int),
+		yieldHistory:      make(map[string][]int),
+		exhaustedTools:    make(map[string]map[string]bool),
+		maxZeroYield:      2,
+		maxLowYield:       3,
+		lowYieldThreshold: 5,
+		historySize:       6,
 	}
 }
 
@@ -176,27 +194,55 @@ func (yt *yieldTracker) RecordZeroYield(toolName, gapType string) {
 	defer yt.mu.Unlock()
 
 	key := toolName + ":" + gapType
-	yt.zeroYieldCounts[key]++
+	yt.lowYieldCounts[key]++
+	yt.appendHistory(key, 0)
 
-	if yt.zeroYieldCounts[key] >= yt.maxZeroYield {
-		if yt.exhaustedTools[gapType] == nil {
-			yt.exhaustedTools[gapType] = make(map[string]bool)
-		}
-		yt.exhaustedTools[gapType][toolName] = true
+	if yt.lowYieldCounts[key] >= yt.maxZeroYield {
+		yt.markExhausted(toolName, gapType)
 	}
 }
 
-// RecordYield records that a tool produced findings — resets its zero-yield counter.
-func (yt *yieldTracker) RecordYield(toolName, gapType string) {
+// RecordYield records the number of new findings a tool produced.
+// Zero is handled by RecordZeroYield; this method is for positive counts.
+// Low-yield runs (count <= lowYieldThreshold) increment the diminishing-returns
+// counter. High-yield runs reset it.
+func (yt *yieldTracker) RecordYield(toolName, gapType string, count int) {
 	yt.mu.Lock()
 	defer yt.mu.Unlock()
 
 	key := toolName + ":" + gapType
-	delete(yt.zeroYieldCounts, key)
+	yt.appendHistory(key, count)
 
-	if yt.exhaustedTools[gapType] != nil {
-		delete(yt.exhaustedTools[gapType], toolName)
+	if count <= yt.lowYieldThreshold {
+		yt.lowYieldCounts[key]++
+		if yt.lowYieldCounts[key] >= yt.maxLowYield {
+			yt.markExhausted(toolName, gapType)
+		}
+	} else {
+		// Significant yield — reset the counter entirely.
+		yt.lowYieldCounts[key] = 0
+		// Un-exhaust if it was soft-exhausted.
+		if yt.exhaustedTools[gapType] != nil {
+			delete(yt.exhaustedTools[gapType], toolName)
+		}
 	}
+}
+
+// appendHistory adds a yield count to the ring buffer for (tool, gap).
+func (yt *yieldTracker) appendHistory(key string, count int) {
+	h := yt.yieldHistory[key]
+	if len(h) >= yt.historySize {
+		h = h[1:] // drop oldest
+	}
+	yt.yieldHistory[key] = append(h, count)
+}
+
+// markExhausted marks a tool as exhausted for a gap type.
+func (yt *yieldTracker) markExhausted(toolName, gapType string) {
+	if yt.exhaustedTools[gapType] == nil {
+		yt.exhaustedTools[gapType] = make(map[string]bool)
+	}
+	yt.exhaustedTools[gapType][toolName] = true
 }
 
 // IsExhausted returns true if a tool is exhausted for a gap type.
@@ -247,6 +293,30 @@ func (yt *yieldTracker) AllExhausted(toolNames []string, gapType string) bool {
 	return true
 }
 
+// YieldSummary returns a per-tool yield history string for inclusion in LLM prompts.
+// Format: "subscope(domain): [214, 8, 6, 4, 4, 5] — declining"
+func (yt *yieldTracker) YieldSummary() string {
+	yt.mu.Lock()
+	defer yt.mu.Unlock()
+
+	if len(yt.yieldHistory) == 0 {
+		return ""
+	}
+
+	var parts []string
+	for key, history := range yt.yieldHistory {
+		if len(history) < 2 {
+			continue // not enough data to summarize
+		}
+		trend := classifyTrend(history)
+		parts = append(parts, fmt.Sprintf("%s: %v — %s", key, history, trend))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Yield history: %s", strings.Join(parts, "; "))
+}
+
 // ExhaustedSummary returns a human-readable summary for logging.
 func (yt *yieldTracker) ExhaustedSummary() string {
 	yt.mu.Lock()
@@ -263,4 +333,30 @@ func (yt *yieldTracker) ExhaustedSummary() string {
 		}
 	}
 	return fmt.Sprintf("%d exhausted: %s", len(parts), fmt.Sprintf("%v", parts))
+}
+
+// classifyTrend labels a yield history as declining, stable, or growing.
+func classifyTrend(history []int) string {
+	if len(history) < 2 {
+		return "unknown"
+	}
+	// Compare average of first half vs second half.
+	mid := len(history) / 2
+	var firstSum, secondSum int
+	for i := 0; i < mid; i++ {
+		firstSum += history[i]
+	}
+	for i := mid; i < len(history); i++ {
+		secondSum += history[i]
+	}
+	firstAvg := float64(firstSum) / float64(mid)
+	secondAvg := float64(secondSum) / float64(len(history)-mid)
+
+	if secondAvg < firstAvg*0.5 {
+		return "declining"
+	}
+	if secondAvg > firstAvg*1.5 {
+		return "growing"
+	}
+	return "stable"
 }

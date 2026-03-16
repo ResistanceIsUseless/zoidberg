@@ -185,6 +185,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 			return fmt.Errorf("build context (iter %d): %w", session.Iteration, err)
 		}
 		agentCtx.MaxIter = maxIter
+		agentCtx.YieldSummary = a.yieldTracker.YieldSummary()
 
 		// ── 2. Gap heuristic ───────────────────────────────────────────
 		gap := IdentifyGap(agentCtx, a.registry)
@@ -335,7 +336,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 							log.Printf("[agent] concurrent: %s produced 0 new findings for gap %q (tracking)",
 								cr.decision.Tool, gapType)
 						} else {
-							a.yieldTracker.RecordYield(cr.decision.Tool, gapType)
+							a.yieldTracker.RecordYield(cr.decision.Tool, gapType, cr.inserted)
 						}
 					}
 
@@ -395,6 +396,11 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 		if _, ok := decision.Args["target"]; !ok {
 			decision.Args["target"] = session.Target
 		}
+
+		// Smart target resolution: if the tool requires "ip" and the current
+		// target is a domain (no dots-only pattern), substitute with a resolved
+		// IP from findings so tools like nmap don't fail DNS resolution.
+		a.resolveTargetForTool(sessionID, manifest, decision.Args)
 
 		var result *tools.RunResult
 		maxAttempts := a.failTracker.MaxRetries() + 1
@@ -480,7 +486,10 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 			a.yieldTracker.RecordZeroYield(decision.Tool, a.currentGap)
 			log.Printf("[agent] %s produced 0 new findings for gap %q (tracking)", decision.Tool, a.currentGap)
 		} else {
-			a.yieldTracker.RecordYield(decision.Tool, a.currentGap)
+			a.yieldTracker.RecordYield(decision.Tool, a.currentGap, inserted)
+			if a.yieldTracker.IsExhausted(decision.Tool, a.currentGap) {
+				log.Printf("[agent] %s exhausted for gap %q (diminishing returns)", decision.Tool, a.currentGap)
+			}
 		}
 
 		runID := a.saveToolRun(sessionID, decision, result, inserted)
@@ -835,4 +844,57 @@ func (a *Agent) persistSessionCost(sessionID string) {
 	if err := a.store.SetSessionCost(sessionID, costs.TotalCost, costs.TotalTokens); err != nil {
 		log.Printf("[agent] Failed to persist session cost: %v", err)
 	}
+}
+
+// resolveTargetForTool checks if a tool's manifest requires "ip" and the
+// current target arg is a domain. If resolved IPs exist in findings, the
+// target is replaced with the first available IP so tools like nmap don't
+// fail DNS resolution (e.g., behind CDN/firewall that blocks nmap's resolver).
+func (a *Agent) resolveTargetForTool(sessionID string, manifest *tools.ToolManifest, args map[string]string) {
+	target := args["target"]
+	if target == "" {
+		return
+	}
+
+	// Only intervene if the tool requires "ip" as input.
+	needsIP := false
+	for _, req := range manifest.Requires {
+		if req == "ip" {
+			needsIP = true
+			break
+		}
+	}
+	if !needsIP {
+		return
+	}
+
+	// If the target already looks like an IP, no substitution needed.
+	if looksLikeIP(target) {
+		return
+	}
+
+	// Look up resolved IPs from findings.
+	ips, err := a.store.GetFindingValues(sessionID, "ip", 10)
+	if err != nil || len(ips) == 0 {
+		return
+	}
+
+	// Use the first resolved IP as the target.
+	log.Printf("[agent] Substituting domain %q with resolved IP %q for %s",
+		target, ips[0], manifest.Name)
+	args["target"] = ips[0]
+}
+
+// looksLikeIP returns true if the string appears to be an IPv4 or IPv6 address.
+func looksLikeIP(s string) bool {
+	// Simple heuristic: contains only digits and dots (IPv4) or contains colons (IPv6).
+	if strings.Contains(s, ":") {
+		return true // IPv6
+	}
+	for _, c := range s {
+		if c != '.' && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return strings.Contains(s, ".")
 }

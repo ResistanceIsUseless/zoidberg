@@ -140,6 +140,8 @@ func completeViaJSONFallback[T any](ctx context.Context, router *Router, client 
 }
 
 // parseJSONContent extracts JSON from a response that may contain markdown fences.
+// It also handles the common LLM mistake of returning a single object when an
+// array is expected (e.g., {} instead of [{}]) — detects via reflect and wraps.
 func parseJSONContent[T any](content string) (T, error) {
 	var zero T
 
@@ -158,11 +160,57 @@ func parseJSONContent[T any](content string) (T, error) {
 	}
 	cleaned = strings.TrimSpace(cleaned)
 
+	// Handle wrapped responses: some LLMs return {"findings": [...]} or
+	// {"results": [...]} when we just want the array. Try to unwrap if T is a slice.
+	cleaned = unwrapIfNeeded[T](cleaned)
+
 	var result T
 	if err := json.Unmarshal([]byte(cleaned), &result); err != nil {
+		// If T is a slice and the JSON is a single object, wrap it in an array.
+		t := reflect.TypeOf(zero)
+		if t != nil && t.Kind() == reflect.Slice && len(cleaned) > 0 && cleaned[0] == '{' {
+			wrapped := "[" + cleaned + "]"
+			if err2 := json.Unmarshal([]byte(wrapped), &result); err2 == nil {
+				return result, nil
+			}
+		}
 		return zero, fmt.Errorf("parse JSON: %w (content: %.200s)", err, content)
 	}
 	return result, nil
+}
+
+// unwrapIfNeeded checks if T is a slice type and the JSON is a wrapper object
+// containing a single array field (e.g., {"findings": [...]}). If so, it extracts
+// the array. This handles LLMs that wrap their response in a named container.
+func unwrapIfNeeded[T any](cleaned string) string {
+	var zero T
+	t := reflect.TypeOf(zero)
+	if t == nil || t.Kind() != reflect.Slice {
+		return cleaned
+	}
+
+	// Only attempt unwrap if the JSON looks like an object, not an array.
+	if len(cleaned) == 0 || cleaned[0] != '{' {
+		return cleaned
+	}
+
+	// Try to parse as a generic object.
+	var wrapper map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(cleaned), &wrapper); err != nil {
+		return cleaned
+	}
+
+	// If the object has exactly one key and its value is an array, unwrap it.
+	if len(wrapper) == 1 {
+		for _, v := range wrapper {
+			trimmed := strings.TrimSpace(string(v))
+			if len(trimmed) > 0 && trimmed[0] == '[' {
+				return trimmed
+			}
+		}
+	}
+
+	return cleaned
 }
 
 // schemaFor generates a JSON Schema from the type T using reflection.

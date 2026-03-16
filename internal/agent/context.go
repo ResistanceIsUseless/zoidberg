@@ -31,6 +31,7 @@ type AgentContext struct {
 	RecentRuns    []RecentRunEntry         // last N tool runs (tool + findings count)
 	Stagnation    bool                     // true if no new findings for N runs
 	StagnationRun int                      // how many runs with zero new findings
+	YieldSummary  string                   // per-tool yield trend from yieldTracker
 }
 
 // NotableItem is a single "interesting" finding surfaced in context.
@@ -242,6 +243,11 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 			}
 			fmt.Fprintf(&b, "- %s: %d findings (%s)\n", r.Tool, r.Findings, status)
 		}
+	}
+
+	// Yield trend summary (helps LLM recognize diminishing returns).
+	if ac.YieldSummary != "" {
+		fmt.Fprintf(&b, "\n%s\n", ac.YieldSummary)
 	}
 
 	// Stagnation warning.

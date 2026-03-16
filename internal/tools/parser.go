@@ -520,21 +520,38 @@ func (p *ParserEngine) extractCustom(raw []byte, format string, custom *CustomEx
 		if err != nil {
 			return nil
 		}
-		matches := re.FindAllString(string(raw), -1)
+		matches := re.FindAllStringSubmatch(string(raw), -1)
 		seen := make(map[string]bool)
-		for _, m := range matches {
-			if seen[m] {
+		for _, groups := range matches {
+			// Use the first capture group as the value if available,
+			// otherwise fall back to the full match.
+			val := groups[0]
+			if len(groups) > 1 && groups[1] != "" {
+				// Join all non-empty capture groups with ":" for composite values.
+				// E.g., pattern with (protocol)(port) → "tcp:443"
+				var parts []string
+				for _, g := range groups[1:] {
+					if g != "" {
+						parts = append(parts, g)
+					}
+				}
+				if len(parts) > 0 {
+					val = strings.Join(parts, ":")
+				}
+			}
+
+			if seen[val] {
 				continue
 			}
-			seen[m] = true
+			seen[val] = true
 			f := ParsedFinding{
 				EntityType: custom.EntityType,
-				Value:      m,
+				Value:      val,
 				Confidence: cmp(custom.Confidence, "medium"),
 				SourceTool: tool,
 			}
 			if custom.MetadataKey != "" {
-				f.Metadata = map[string]string{custom.MetadataKey: m}
+				f.Metadata = map[string]string{custom.MetadataKey: val}
 			}
 			findings = append(findings, f)
 		}
