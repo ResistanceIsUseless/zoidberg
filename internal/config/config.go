@@ -13,11 +13,50 @@ import (
 
 // Config is the top-level configuration structure.
 type Config struct {
-	LLM     LLMConfig     `yaml:"llm"`
-	Agent   AgentConfig   `yaml:"agent"`
-	WebUI   WebUIConfig   `yaml:"webui"`
-	Tools   ToolsConfig   `yaml:"tools"`
-	Prompts PromptsConfig `yaml:"prompts"`
+	LLM      LLMConfig      `yaml:"llm"`
+	Agent    AgentConfig    `yaml:"agent"`
+	WebUI    WebUIConfig    `yaml:"webui"`
+	Tools    ToolsConfig    `yaml:"tools"`
+	Prompts  PromptsConfig  `yaml:"prompts"`
+	Channels ChannelsConfig `yaml:"channels"`
+}
+
+// ChannelsConfig groups all messaging platform configurations.
+type ChannelsConfig struct {
+	Discord  DiscordConfig  `yaml:"discord"`
+	Slack    SlackConfig    `yaml:"slack"`
+	IMessage IMessageConfig `yaml:"imessage"`
+}
+
+// DiscordConfig configures the Discord bot adapter.
+type DiscordConfig struct {
+	Enabled         bool     `yaml:"enabled"`
+	BotToken        string   `yaml:"bot_token"`
+	AllowedChannels []string `yaml:"allowed_channels"`
+	AllowedUsers    []string `yaml:"allowed_users"`
+	UseThreads      bool     `yaml:"use_threads"`
+	MaxConcurrent   int      `yaml:"max_concurrent"`
+}
+
+// SlackConfig configures the Slack Socket Mode adapter.
+type SlackConfig struct {
+	Enabled         bool     `yaml:"enabled"`
+	BotToken        string   `yaml:"bot_token"`
+	AppToken        string   `yaml:"app_token"`
+	AllowedChannels []string `yaml:"allowed_channels"`
+	AllowedUsers    []string `yaml:"allowed_users"`
+	UseThreads      bool     `yaml:"use_threads"`
+	MaxConcurrent   int      `yaml:"max_concurrent"`
+}
+
+// IMessageConfig configures the iMessage adapter via a BlueBubbles server.
+type IMessageConfig struct {
+	Enabled        bool     `yaml:"enabled"`
+	ServerURL      string   `yaml:"server_url"`  // e.g. "http://localhost:1234"
+	Password       string   `yaml:"password"`
+	PollInterval   int      `yaml:"poll_interval"` // seconds between message polls
+	AllowedHandles []string `yaml:"allowed_handles"` // phone numbers/emails; empty = all
+	MaxConcurrent  int      `yaml:"max_concurrent"`
 }
 
 // LLMConfig configures LLM providers and tier routing.
@@ -183,6 +222,21 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Prompts.Dir == "" {
 		c.Prompts.Dir = "prompts"
+	}
+	if c.Channels.Discord.MaxConcurrent == 0 {
+		c.Channels.Discord.MaxConcurrent = 3
+	}
+	if c.Channels.Slack.MaxConcurrent == 0 {
+		c.Channels.Slack.MaxConcurrent = 3
+	}
+	if c.Channels.IMessage.MaxConcurrent == 0 {
+		c.Channels.IMessage.MaxConcurrent = 3
+	}
+	if c.Channels.IMessage.PollInterval == 0 {
+		c.Channels.IMessage.PollInterval = 5
+	}
+	if c.Channels.IMessage.ServerURL == "" {
+		c.Channels.IMessage.ServerURL = "http://localhost:1234"
 	}
 
 	// Default base URLs for known providers.

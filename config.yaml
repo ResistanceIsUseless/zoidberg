@@ -49,6 +49,11 @@ llm:
       model: llama-3.1-8b-instant
       max_tokens: 512
       temperature: 0.1
+    chat:
+      provider: mistral
+      model: mistral-large-latest
+      max_tokens: 2048
+      temperature: 0.5
 
   fallbacks:
     - from: groq
@@ -74,3 +79,30 @@ tools:
 
 prompts:
   dir: "prompts"              # directory containing prompt templates
+
+# Chat channel configuration (agent mode)
+channels:
+  discord:
+    enabled: false
+    bot_token: "${DISCORD_BOT_TOKEN}"
+    allowed_channels: []       # empty = DMs only; list channel IDs to allow
+    allowed_users: []          # empty = all users in allowed channels
+    use_threads: true
+    max_concurrent: 3
+
+  slack:
+    enabled: false
+    bot_token: "${SLACK_BOT_TOKEN}"
+    app_token: "${SLACK_APP_TOKEN}"  # xapp-... token for Socket Mode
+    allowed_channels: []
+    allowed_users: []
+    use_threads: true
+    max_concurrent: 3
+
+  imessage:
+    enabled: false
+    server_url: "http://localhost:1234"  # BlueBubbles server URL
+    password: "${BLUEBUBBLES_PASSWORD}"
+    poll_interval: 5                     # seconds between message polls
+    allowed_handles: []                  # phone numbers/emails that can send commands; empty = all
+    max_concurrent: 3

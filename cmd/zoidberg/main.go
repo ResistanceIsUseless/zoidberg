@@ -11,9 +11,11 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/agent"
+	"github.com/ResistanceIsUseless/zoidberg/internal/channel"
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 	"github.com/ResistanceIsUseless/zoidberg/internal/llm"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
@@ -30,6 +32,15 @@ type PromptExtraction struct {
 	Target    string `json:"target"    description:"The primary target: domain, URL, IP/CIDR, or repo URL"`
 	Mode      string `json:"mode"      description:"One of: bounty, ctf, pentest, recon, code_review"`
 	Objective string `json:"objective" description:"A concise objective description summarizing the user's intent"`
+}
+
+// channelFlags is a multi-value string flag for --channel discord --channel slack.
+type channelFlags []string
+
+func (cf *channelFlags) String() string { return strings.Join(*cf, ",") }
+func (cf *channelFlags) Set(v string) error {
+	*cf = append(*cf, v)
+	return nil
 }
 
 func main() {
@@ -61,6 +72,8 @@ func main() {
 		resumeID   string
 		showVer    bool
 		dryRun     bool
+		agentMode  bool
+		channels   channelFlags
 	)
 
 	flag.StringVar(&target, "target", "", "Target to scan (domain, IP/CIDR, URL, or repo)")
@@ -75,6 +88,8 @@ func main() {
 	flag.StringVar(&resumeID, "resume", "", "Resume a previous session (session ID, or 'latest')")
 	flag.BoolVar(&showVer, "version", false, "Show version and exit")
 	flag.BoolVar(&dryRun, "dry-run", false, "Show config and exit without running")
+	flag.BoolVar(&agentMode, "agent", false, "Start in agent mode: listen on configured channels for scan commands")
+	flag.Var(&channels, "channel", "Enable a messaging channel (discord, slack); may be repeated")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Zoidberg v%s — Autonomous tool-chaining agent\n\n", version)
@@ -82,6 +97,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  zoidberg \"<natural language prompt>\"       Describe what you want (auto-extracts target/mode)\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg --target <target> [options]       Start a new scan with explicit flags\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg --resume <session-id|latest>      Resume a session\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg --agent [--channel discord|slack|imessage]  Listen for chat commands (agent mode)\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg setup [config.yaml]               Run the setup wizard\n\n")
 		fmt.Fprintf(os.Stderr, "Examples:\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"do recon on campuscloud.io and find vulnerabilities on related endpoints\"\n")
@@ -90,7 +106,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  zoidberg \"review the source code at https://github.com/org/repo for p0/p1 bugs\"\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg --target example.com --mode recon\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg --target 192.168.0.0/24 --mode pentest --webui :8080\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --resume latest\n\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg --resume latest\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg --agent --channel discord\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg --agent --channel discord --channel slack\n\n")
 		fmt.Fprintf(os.Stderr, "Options:\n")
 		flag.PrintDefaults()
 	}
@@ -106,8 +124,8 @@ func main() {
 	// Remaining positional args (after flags) are joined as the prompt.
 	prompt := strings.TrimSpace(strings.Join(flag.Args(), " "))
 
-	if target == "" && resumeID == "" && prompt == "" {
-		fmt.Fprintf(os.Stderr, "Error: provide a prompt, --target, or --resume\n\n")
+	if target == "" && resumeID == "" && prompt == "" && !agentMode {
+		fmt.Fprintf(os.Stderr, "Error: provide a prompt, --target, --resume, or --agent\n\n")
 		flag.Usage()
 		os.Exit(1)
 	}
@@ -191,6 +209,24 @@ func main() {
 	// Initialize runner and parser.
 	runner := tools.NewRunner(cfg.Tools.AutoInstall)
 	parser := tools.NewParserEngine()
+
+	// Handle graceful shutdown (shared by all modes).
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		sig := <-sigCh
+		fmt.Printf("\nReceived %s — stopping gracefully...\n", sig)
+		cancel()
+	}()
+
+	// ── Agent mode: listen on configured channels ──────────────────────
+	if agentMode || len(channels) > 0 {
+		runAgentMode(ctx, cfg, db, registry, runner, parser, router, channels)
+		return
+	}
 
 	// ── Session: create new or resume existing ────────────────────────
 	var sessionID string
@@ -287,18 +323,6 @@ func main() {
 	// Create agent.
 	ag := agent.NewAgent(router, registry, runner, parser, db, cfg)
 
-	// Handle graceful shutdown.
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		sig := <-sigCh
-		fmt.Printf("\nReceived %s — stopping agent gracefully...\n", sig)
-		cancel()
-	}()
-
 	// Start web UI server or CLI event logger.
 	// Both consume the Events channel, so only one can be active.
 	if cfg.WebUI.Enabled {
@@ -386,6 +410,91 @@ Rules:
 	}
 
 	return &result, nil
+}
+
+// runAgentMode starts the channel adapters and the session router, then blocks
+// until ctx is cancelled. No scan target is required — users provide targets
+// via chat messages.
+func runAgentMode(
+	ctx context.Context,
+	cfg *config.Config,
+	db *store.Store,
+	registry *tools.Registry,
+	runner *tools.Runner,
+	parser *tools.ParserEngine,
+	router *llm.Router,
+	enabledChannels channelFlags,
+) {
+	fmt.Printf("Zoidberg v%s — Agent Mode\n", version)
+
+	sr := channel.NewSessionRouter(db, registry, runner, parser, router, cfg)
+
+	// Determine which channels to activate: --channel flags override config.
+	var activeChs []channel.Channel
+
+	// Build the set of explicitly enabled channels from --channel flags.
+	explicit := make(map[string]bool)
+	for _, name := range enabledChannels {
+		explicit[name] = true
+	}
+
+	// If no explicit flags, fall back to channels enabled in config.
+	if len(explicit) == 0 {
+		if cfg.Channels.Discord.Enabled {
+			explicit["discord"] = true
+		}
+		if cfg.Channels.Slack.Enabled {
+			explicit["slack"] = true
+		}
+		if cfg.Channels.IMessage.Enabled {
+			explicit["imessage"] = true
+		}
+	}
+
+	if explicit["discord"] {
+		adapter, err := channel.NewDiscordAdapter(&cfg.Channels.Discord)
+		if err != nil {
+			log.Fatalf("Discord adapter: %v", err)
+		}
+		activeChs = append(activeChs, adapter)
+		fmt.Println("Channel:     discord")
+	}
+
+	if explicit["imessage"] {
+		adapter, err := channel.NewIMessageAdapter(&cfg.Channels.IMessage)
+		if err != nil {
+			log.Fatalf("iMessage adapter: %v", err)
+		}
+		activeChs = append(activeChs, adapter)
+		fmt.Printf("Channel:     imessage (BlueBubbles at %s, poll every %ds)\n",
+			cfg.Channels.IMessage.ServerURL, cfg.Channels.IMessage.PollInterval)
+	}
+
+	if len(activeChs) == 0 {
+		log.Fatalf("No channels configured. Use --channel discord, --channel imessage, or enable channels in config.yaml")
+	}
+
+	fmt.Println("Waiting for messages...")
+	fmt.Println(strings.Repeat("─", 60))
+
+	var wg sync.WaitGroup
+	for _, ch := range activeChs {
+		ch := ch
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			handler := func(hCtx context.Context, msg channel.InboundMessage) {
+				go sr.Route(hCtx, ch, msg)
+			}
+			if err := ch.Connect(ctx, handler); err != nil {
+				if ctx.Err() == nil {
+					log.Printf("[%s] Connection error: %v", ch.Name(), err)
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
 }
 
 // logEvents drains the agent event channel and prints to stdout.
