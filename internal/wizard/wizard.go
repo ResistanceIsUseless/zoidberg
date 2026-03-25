@@ -127,9 +127,9 @@ var knownProviders = []ProviderDef{
 		Display:     "LM Studio (local)",
 		EnvVar:      "LMSTUDIO_API_ENDPOINT",
 		BaseURL:     "http://localhost:1234/v1",
-		TestModel:   "qwen/qwen3.5-35b-a3b",
-		CheapModel:  "qwen/qwen3.5-35b-a3b",
-		SmartModel:  "qwen/qwen3.5-35b-a3b",
+		TestModel:   "DEFAULT_MODEL",
+		CheapModel:  "DEFAULT_MODEL",
+		SmartModel:  "DEFAULT_MODEL",
 		NeedsAPIKey: false,
 	},
 	{
@@ -137,9 +137,9 @@ var knownProviders = []ProviderDef{
 		Display:     "Ollama (local)",
 		EnvVar:      "",
 		BaseURL:     "http://localhost:11434/v1",
-		TestModel:   "llama3.2",
-		CheapModel:  "llama3.2",
-		SmartModel:  "llama3.2",
+		TestModel:   "DEFAULT_MODEL",
+		CheapModel:  "DEFAULT_MODEL",
+		SmartModel:  "DEFAULT_MODEL",
 		NeedsAPIKey: false,
 	},
 }
@@ -298,17 +298,29 @@ func Run(configPath string) error {
 		fmt.Println()
 		fmt.Println("  Available providers:")
 		for i, p := range working {
-			fmt.Printf("    [%d] %s (cheap: %s, smart: %s)\n", i+1, p.Display, p.CheapModel, p.SmartModel)
+			modelHint := p.CheapModel
+			if isLocalProvider(p.Name) {
+				modelHint = "(enter model name)"
+			}
+			fmt.Printf("    [%d] %s %s\n", i+1, p.Display, modelHint)
 		}
 		fmt.Println()
 
 		cheapIdx := promptChoice(reader, "  Select cheap tier provider", len(working))
 		finalCheapProv = working[cheapIdx]
-		finalCheapModel = finalCheapProv.CheapModel
+		if isLocalProvider(finalCheapProv.Name) {
+			finalCheapModel = promptString(reader, "    Enter model name for cheap tier", "")
+		} else {
+			finalCheapModel = finalCheapProv.CheapModel
+		}
 
 		smartIdx := promptChoice(reader, "  Select smart tier provider", len(working))
 		finalSmartProv = working[smartIdx]
-		finalSmartModel = finalSmartProv.SmartModel
+		if isLocalProvider(finalSmartProv.Name) {
+			finalSmartModel = promptString(reader, "    Enter model name for smart tier", "")
+		} else {
+			finalSmartModel = finalSmartProv.SmartModel
+		}
 	}
 
 	// Parse tier = same as cheap.
@@ -397,6 +409,31 @@ func promptChoice(reader *bufio.Reader, prompt string, max int) int {
 		}
 		fmt.Printf("  Please enter a number between 1 and %d.\n", max)
 	}
+}
+
+// promptString asks the user for a string input.
+func promptString(reader *bufio.Reader, prompt string, defaultVal string) string {
+	for {
+		if defaultVal != "" {
+			fmt.Printf("%s [%s]: ", prompt, defaultVal)
+		} else {
+			fmt.Printf("%s: ", prompt)
+		}
+		line, _ := reader.ReadString('\n')
+		line = strings.TrimSpace(line)
+		if line != "" {
+			return line
+		}
+		if defaultVal != "" {
+			return defaultVal
+		}
+		fmt.Println("  Please enter a value.")
+	}
+}
+
+// isLocalProvider returns true if the provider is LM Studio or Ollama.
+func isLocalProvider(name string) bool {
+	return name == "lmstudio" || name == "ollama"
 }
 
 // recommendTier picks the best provider+model for a tier from the working set.
