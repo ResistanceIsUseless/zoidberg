@@ -69,8 +69,9 @@ type LLMConfig struct {
 
 // ProviderConfig configures a single LLM provider.
 type ProviderConfig struct {
-	APIKey  string `yaml:"api_key"`
-	BaseURL string `yaml:"base_url"`
+	APIKey          string `yaml:"api_key"`
+	BaseURL         string `yaml:"base_url"`
+	SupportsToolUse *bool  `yaml:"supports_tool_use"` // nil means auto-detect (true for OpenAI-compatible)
 }
 
 // TierConfig maps a tier name (cheap/smart/parse) to a provider+model.

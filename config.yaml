@@ -3,50 +3,24 @@
 
 llm:
   providers:
-    groq:
-      api_key: "${GROQ_API_KEY}"
-      base_url: "https://api.groq.com/openai/v1"
-    openrouter:
-      api_key: "${OPENROUTER_API_KEY}"
-      base_url: "https://openrouter.ai/api/v1"
-    gemini:
-      api_key: "${GEMINI_API_KEY}"
-      base_url: "https://generativelanguage.googleapis.com/v1beta/openai"
-    mistral:
-      api_key: "${MISTRAL_API_KEY}"
-      base_url: "https://api.mistral.ai/v1"
-    nvidia:
-      api_key: "${NVIDIA_API_KEY}"
-      base_url: "https://integrate.api.nvidia.com/v1"
-    glm:
-      api_key: "${ZAI_API_KEY}"
-      base_url: "https://api.z.ai/api/paas/v4"
-    # lmstudio:
-    #   base_url: "${LMSTUDIO_API_ENDPOINT}/v1"
-    # OpenAI (uncomment if you have a key):
-    # openai:
-    #   api_key: "${OPENAI_API_KEY}"
-    # Anthropic (uncomment if you have a key):
-    # anthropic:
-    #   api_key: "${ANTHROPIC_API_KEY}"
-    # DeepSeek (uncomment if you have a key):
-    # deepseek:
-    #   api_key: "${DEEPSEEK_API_KEY}"
+    lmstudio:
+      base_url: "http://192.168.0.30:1234/v1"
+      supports_tool_use: false
 
   tiers:
     cheap:
-      provider: groq
-      model: llama-3.3-70b-versatile
+      provider: lmstudio
+      model: "mistralai/devstral-small-2-2512"
       max_tokens: 1024
       temperature: 0.3
     smart:
-      provider: mistral
-      model: mistral-large-latest
+      provider: lmstudio
+      model: "mistralai/devstral-small-2-2512"
       max_tokens: 4096
       temperature: 0.7
     parse:
-      provider: groq
-      model: llama-3.1-8b-instant
+      provider: lmstudio
+      model: "mistralai/devstral-small-2-2512"
       max_tokens: 512
       temperature: 0.1
     chat:
@@ -55,27 +29,15 @@ llm:
       max_tokens: 2048
       temperature: 0.5
 
-  fallbacks:
-    - from: groq
-      to: mistral
-    - from: mistral
-      to: gemini
-
-  cost_tracking: true
-
 agent:
-  max_iterations: 30
-  stagnation_threshold: 3    # trigger smart eval after N iterations with no new findings
-  smart_eval_interval: 5     # periodic smart model evaluation every N iterations
-  default_mode: recon        # bounty | ctf | pentest | recon | code_review
-
-webui:
-  enabled: false
-  listen: ":8080"
+  max_iterations: 20
+  stagnation_threshold: 3
+  smart_eval_interval: 5
+  default_mode: pentest
 
 tools:
-  dir: "tools"               # directory containing YAML tool manifests
-  auto_install: false         # automatically install missing tools
+  dir: "tools"
+  auto_install: true
 
 prompts:
   dir: "prompts"              # directory containing prompt templates
@@ -106,3 +68,5 @@ channels:
     poll_interval: 5                     # seconds between message polls
     allowed_handles: []                  # phone numbers/emails that can send commands; empty = all
     max_concurrent: 3
+webui:
+  enabled: false
