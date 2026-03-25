@@ -127,9 +127,9 @@ var knownProviders = []ProviderDef{
 		Display:     "LM Studio (local)",
 		EnvVar:      "LMSTUDIO_API_ENDPOINT",
 		BaseURL:     "http://localhost:1234/v1",
-		TestModel:   "default",
-		CheapModel:  "default",
-		SmartModel:  "default",
+		TestModel:   "qwen/qwen3.5-35b-a3b",
+		CheapModel:  "qwen/qwen3.5-35b-a3b",
+		SmartModel:  "qwen/qwen3.5-35b-a3b",
 		NeedsAPIKey: false,
 	},
 	{
