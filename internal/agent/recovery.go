@@ -5,7 +5,30 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
 )
+
+// ErrorCategory classifies errors for appropriate recovery strategies.
+type ErrorCategory string
+
+const (
+	ErrorTimeout  ErrorCategory = "timeout"
+	ErrorAuth     ErrorCategory = "auth"
+	ErrorNetwork  ErrorCategory = "network"
+	ErrorOutput   ErrorCategory = "output"
+	ErrorResource ErrorCategory = "resource"
+	ErrorNotFound ErrorCategory = "not_found"
+	ErrorUnknown  ErrorCategory = "unknown"
+)
+
+// ErrorClassification provides structured error analysis.
+type ErrorClassification struct {
+	Category    ErrorCategory `json:"category"`
+	Recoverable bool          `json:"recoverable"`
+	Suggestion  string        `json:"suggestion"`
+	Retryable   bool          `json:"retryable"`
+}
 
 // ── Failure tracking and tool blacklisting ─────────────────────────────────
 
@@ -333,6 +356,102 @@ func (yt *yieldTracker) ExhaustedSummary() string {
 		}
 	}
 	return fmt.Sprintf("%d exhausted: %s", len(parts), fmt.Sprintf("%v", parts))
+}
+
+// ClassifyError analyzes a tool RunResult and categorizes the error for recovery.
+func ClassifyError(result *tools.RunResult) *ErrorClassification {
+	if result == nil || result.Error == nil {
+		if result != nil && result.ExitCode != 0 {
+			return &ErrorClassification{
+				Category:    ErrorOutput,
+				Recoverable: true,
+				Suggestion:  "Tool exited with error code, may have partial output",
+				Retryable:   true,
+			}
+		}
+		return &ErrorClassification{
+			Category:    ErrorUnknown,
+			Recoverable: false,
+			Suggestion:  "No error information available",
+			Retryable:   false,
+		}
+	}
+
+	errMsg := result.Error.Error()
+	errLower := strings.ToLower(errMsg)
+
+	switch {
+	// Timeout errors
+	case strings.Contains(errLower, "timeout"), strings.Contains(errLower, "deadline"):
+		return &ErrorClassification{
+			Category:    ErrorTimeout,
+			Recoverable: true,
+			Suggestion:  "Tool timed out. Consider reducing scope or using quicker flags",
+			Retryable:   true,
+		}
+
+	// Auth/permission errors
+	case strings.Contains(errLower, "auth"), strings.Contains(errLower, "unauthorized"),
+		strings.Contains(errLower, "api key"), strings.Contains(errLower, "permission denied"),
+		strings.Contains(errLower, "forbidden"), strings.Contains(errLower, "rate limit"):
+		return &ErrorClassification{
+			Category:    ErrorAuth,
+			Recoverable: false,
+			Suggestion:  "Authentication or API key issue. Check credentials",
+			Retryable:   false,
+		}
+
+	// Network errors
+	case strings.Contains(errLower, "connection"), strings.Contains(errLower, "network"),
+		strings.Contains(errLower, "no such host"), strings.Contains(errLower, "temporary failure"),
+		strings.Contains(errLower, "i/o timeout"), strings.Contains(errLower, "refused"):
+		return &ErrorClassification{
+			Category:    ErrorNetwork,
+			Recoverable: true,
+			Suggestion:  "Network issue. Retry may succeed",
+			Retryable:   true,
+		}
+
+	// Resource errors
+	case strings.Contains(errLower, "out of memory"), strings.Contains(errLower, "oom"),
+		strings.Contains(errLower, "no space"), strings.Contains(errLower, "disk full"),
+		strings.Contains(errLower, "resource"):
+		return &ErrorClassification{
+			Category:    ErrorResource,
+			Recoverable: false,
+			Suggestion:  "System resource issue. Reduce scope or wait",
+			Retryable:   false,
+		}
+
+	// Not found errors
+	case strings.Contains(errLower, "not found"), strings.Contains(errLower, "no such file"),
+		strings.Contains(errLower, "does not exist"), strings.Contains(errLower, "binary not found"):
+		return &ErrorClassification{
+			Category:    ErrorNotFound,
+			Recoverable: true,
+			Suggestion:  "Tool or resource not found. May need installation",
+			Retryable:   true,
+		}
+
+	// Output/parsing errors - check stderr for clues
+	case strings.Contains(errLower, "parse"), strings.Contains(errLower, "invalid"),
+		strings.Contains(errLower, "format"):
+		return &ErrorClassification{
+			Category:    ErrorOutput,
+			Recoverable: true,
+			Suggestion:  "Output parsing issue. Check tool output format",
+			Retryable:   false,
+		}
+
+	// Default unknown
+	default:
+		return &ErrorClassification{
+			Category:    ErrorUnknown,
+			Recoverable: true,
+			Suggestion:  "Unknown error: " + errMsg,
+			Retryable:   true,
+		}
+	}
 }
 
 // classifyTrend labels a yield history as declining, stable, or growing.

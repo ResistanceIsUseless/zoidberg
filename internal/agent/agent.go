@@ -311,11 +311,30 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 
 				if len(tagged) >= 2 {
 					// Build decisions slice and gap map for yield tracking.
-					decisions := make([]*ToolDecision, len(tagged))
+					decisions := make([]*ToolDecision, 0, len(tagged))
 					decisionGaps := make(map[string]string, len(tagged)) // tool name → gap type
-					for i, td := range tagged {
-						decisions[i] = td.decision
+
+					// Apply guardrails to each concurrent decision.
+					guardrails := defaultGuardrails()
+					for _, td := range tagged {
+						guardResult := ApplyGuardrails(td.decision, guardrails)
+						if guardResult.Blocked {
+							log.Printf("[agent] Guardrail BLOCKED concurrent tool %s: %s", td.decision.Tool, guardResult.BlockedBy)
+							continue
+						}
+						if len(guardResult.Warnings) > 0 {
+							for _, w := range guardResult.Warnings {
+								log.Printf("[agent] Guardrail warning (concurrent): %s", w)
+							}
+						}
+						decisions = append(decisions, td.decision)
 						decisionGaps[td.decision.Tool] = td.gapType
+					}
+
+					if len(decisions) < 2 {
+						log.Printf("[agent] Not enough tools passed guardrails for concurrent execution")
+						a.store.IncrementIteration(sessionID)
+						continue
 					}
 
 					log.Printf("[agent] Running %d tools concurrently", len(decisions))
@@ -376,6 +395,29 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 			Reason: decision.Reason,
 		})
 		log.Printf("[agent] Selected: %s — %s", decision.Tool, decision.Reason)
+
+		// ── 5b. Guardrail checks ────────────────────────────────────────
+		guardrails := defaultGuardrails()
+		guardResult := ApplyGuardrails(decision, guardrails)
+		if guardResult.Blocked {
+			a.emit("error", EventError{
+				Tool:    decision.Tool,
+				Message: fmt.Sprintf("guardrail blocked: %s", guardResult.BlockedBy),
+			})
+			log.Printf("[agent] Guardrail BLOCKED tool %s: %s", decision.Tool, guardResult.BlockedBy)
+			a.failTracker.RecordFailure(decision.Tool, "guardrail_blocked")
+			a.store.IncrementIteration(sessionID)
+			continue
+		}
+		if len(guardResult.Warnings) > 0 {
+			for _, w := range guardResult.Warnings {
+				a.emit("error", EventError{
+					Tool:    decision.Tool,
+					Message: w,
+				})
+				log.Printf("[agent] Guardrail warning: %s", w)
+			}
+		}
 
 		// ── 6. Load manifest and run tool (with retry) ────────────────
 		manifest, err := a.registry.GetTool(decision.Tool)
