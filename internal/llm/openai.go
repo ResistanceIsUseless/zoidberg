@@ -22,10 +22,11 @@ const (
 // OpenAIClient implements LLMClient for OpenAI-compatible APIs.
 // Covers: OpenAI, OpenRouter, Ollama, LM Studio, Groq, DeepSeek.
 type OpenAIClient struct {
-	name    string
-	apiKey  string
-	baseURL string
-	http    *http.Client
+	name            string
+	apiKey          string
+	baseURL         string
+	http            *http.Client
+	supportsToolUse bool
 }
 
 // NewOpenAIClient creates an OpenAI-compatible provider client.
@@ -34,10 +35,18 @@ func NewOpenAIClient(name string, cfg config.ProviderConfig) *OpenAIClient {
 	if baseURL == "" {
 		baseURL = "https://api.openai.com/v1"
 	}
+
+	// Default to true, but allow override via config
+	supportsToolUse := true
+	if cfg.SupportsToolUse != nil {
+		supportsToolUse = *cfg.SupportsToolUse
+	}
+
 	return &OpenAIClient{
-		name:    name,
-		apiKey:  cfg.APIKey,
-		baseURL: baseURL,
+		name:            name,
+		apiKey:          cfg.APIKey,
+		baseURL:         baseURL,
+		supportsToolUse: supportsToolUse,
 		http: &http.Client{
 			Timeout: 120 * time.Second,
 		},
@@ -45,7 +54,7 @@ func NewOpenAIClient(name string, cfg config.ProviderConfig) *OpenAIClient {
 }
 
 func (c *OpenAIClient) Name() string          { return c.name }
-func (c *OpenAIClient) SupportsToolUse() bool { return true }
+func (c *OpenAIClient) SupportsToolUse() bool { return c.supportsToolUse }
 
 // openAIRequest is the request body for /v1/chat/completions.
 type openAIRequest struct {
