@@ -56,6 +56,19 @@ func main() {
 				log.Fatalf("Setup failed: %v", err)
 			}
 			os.Exit(0)
+		case "report":
+			if len(os.Args) < 3 {
+				log.Fatalf("Usage: zoidberg report <session-id|latest> [output-dir]")
+			}
+			sessionID := os.Args[2]
+			outputDir := "."
+			if len(os.Args) > 3 {
+				outputDir = os.Args[3]
+			}
+			if err := runReportGenerator(sessionID, outputDir); err != nil {
+				log.Fatalf("Report generation failed: %v", err)
+			}
+			os.Exit(0)
 		}
 	}
 
@@ -98,7 +111,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  zoidberg --target <target> [options]       Start a new scan with explicit flags\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg --resume <session-id|latest>      Resume a session\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg --agent [--channel discord|slack|imessage]  Listen for chat commands (agent mode)\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg setup [config.yaml]               Run the setup wizard\n\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg setup [config.yaml]               Run the setup wizard\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg report <session-id|latest> [dir]  Generate a report for a session\n\n")
 		fmt.Fprintf(os.Stderr, "Examples:\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"do recon on campuscloud.io and find vulnerabilities on related endpoints\"\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"See how far you can get on the Natas CTF at https://overthewire.org/wargames/natas/\"\n")

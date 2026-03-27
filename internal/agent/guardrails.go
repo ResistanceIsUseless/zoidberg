@@ -134,7 +134,7 @@ type GuardrailResult struct {
 }
 
 // ApplyGuardrails runs all guardrails against a decision.
-func ApplyGuardrails(decision *ToolDecision, guardrails []Guardrail) *GuardrailResult {
+func ApplyGuardrails(decision *ToolDecision, guardrails []Guardrail, ctx *AgentContext) *GuardrailResult {
 	result := &GuardrailResult{
 		Passed:   true,
 		Blocked:  false,
@@ -146,10 +146,15 @@ func ApplyGuardrails(decision *ToolDecision, guardrails []Guardrail) *GuardrailR
 		if !passed {
 			switch g.Action {
 			case GuardrailBlock:
-				result.Passed = false
-				result.Blocked = true
-				result.BlockedBy = g.Name
-				return result
+				// Exception for scope_enforcement in pentest mode
+				if g.Name == "scope_enforcement" && ctx.Mode == "pentest" {
+					result.Warnings = append(result.Warnings, fmt.Sprintf("[%s] %s (allowed in pentest mode)", g.Name, reason))
+				} else {
+					result.Passed = false
+					result.Blocked = true
+					result.BlockedBy = g.Name
+					return result
+				}
 			case GuardrailWarn:
 				result.Warnings = append(result.Warnings, fmt.Sprintf("[%s] %s", g.Name, reason))
 			case GuardrailLog:

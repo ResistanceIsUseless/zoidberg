@@ -317,7 +317,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 					// Apply guardrails to each concurrent decision.
 					guardrails := defaultGuardrails()
 					for _, td := range tagged {
-						guardResult := ApplyGuardrails(td.decision, guardrails)
+						guardResult := ApplyGuardrails(td.decision, guardrails, agentCtx)
 						if guardResult.Blocked {
 							log.Printf("[agent] Guardrail BLOCKED concurrent tool %s: %s", td.decision.Tool, guardResult.BlockedBy)
 							continue
@@ -398,7 +398,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 
 		// ── 5b. Guardrail checks ────────────────────────────────────────
 		guardrails := defaultGuardrails()
-		guardResult := ApplyGuardrails(decision, guardrails)
+		guardResult := ApplyGuardrails(decision, guardrails, agentCtx)
 		if guardResult.Blocked {
 			a.emit("error", EventError{
 				Tool:    decision.Tool,

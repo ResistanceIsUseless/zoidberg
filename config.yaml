@@ -3,29 +3,33 @@
 
 llm:
   providers:
+    openrouter:
+      api_url: "https://openrouter.ai/api/v1"
+      api_key: "${OPENROUTER_API_KEY}"
+      supports_tool_use: true
     lmstudio:
       base_url: "http://192.168.0.30:1234/v1"
       supports_tool_use: false
 
   tiers:
     cheap:
-      provider: lmstudio
-      model: "mistralai/devstral-small-2-2512"
+      provider: openrouter
+      model: "anthropic/claude-3.5-sonnet"
       max_tokens: 1024
       temperature: 0.3
     smart:
-      provider: lmstudio
-      model: "mistralai/devstral-small-2-2512"
+      provider: openrouter
+      model: "anthropic/claude-3.5-sonnet"
       max_tokens: 4096
       temperature: 0.7
     parse:
-      provider: lmstudio
-      model: "mistralai/devstral-small-2-2512"
+      provider: openrouter
+      model: "anthropic/claude-3.5-sonnet"
       max_tokens: 512
       temperature: 0.1
     chat:
-      provider: mistral
-      model: mistral-large-latest
+      provider: openrouter
+      model: "anthropic/claude-3.5-sonnet"
       max_tokens: 2048
       temperature: 0.5
 

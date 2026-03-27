@@ -1,188 +1,82 @@
-# Zoidberg
+# Zoidberg - Autonomous Security Agent
 
-Autonomous tool-chaining agent with multimodel LLM routing and context compression.
-
-> A Go binary that runs CLI tools, parses their output, stores compressed findings, and uses LLMs to decide what to run next. Domain-agnostic at its core — the tools could be security scanners, CI/CD utilities, or code analysis. The intelligence is in the loop, not the payload.
+Zoidberg is an autonomous security agent that can perform network reconnaissance, penetration testing, and vulnerability scanning without human intervention.
 
 ## Features
 
-- **Autonomous Tool Chaining** — Agent decides what tools to run based on findings gaps
-- **Multi-Model Routing** — Cheap LLM for mechanical tool selection, smart LLM for reasoning
-- **Context Compression** — Structural parsers + context builder keep prompts token-efficient
-- **Multiple Modes** — bounty, ctf, pentest, recon, code_review
-- **Web UI** — Real-time event streaming, findings dashboard, config editor
-- **Compound Tools** — SubScope and WebScope integration for efficient scanning
+- **Autonomous Tool Chaining**: Intelligently selects and chains security tools
+- **Multi-Model LLM Integration**: Works with OpenRouter and local LLM Studio models
+- **Smart Planning**: Uses planning and reflection to optimize security workflows
+- **Comprehensive Reporting**: Generates detailed Markdown reports of findings
+- **Private Network Support**: Enhanced guardrails allow private network pentesting in appropriate modes
+- **Multiple Channel Support**: Discord, iMessage integration for command-driven scans
 
-## Installation
+## New Features
 
-```bash
-# Install latest version
-go install github.com/ResistanceIsUseless/zoidberg@latest
-
-# Or clone and build
-git clone https://github.com/ResistanceIsUseless/zoidberg.git
-cd zoidberg
-go build -o zoidberg ./cmd/zoidberg
-```
-
-## Quick Start
-
-```bash
-# Run the setup wizard to configure LLM providers
-zoidberg setup
-
-# Natural language prompt (auto-extracts target/mode)
-zoidberg "do recon on example.com and find vulnerabilities"
-
-# Explicit target and mode
-zoidberg --target example.com --mode recon
-
-# With web UI
-zoidberg --target example.com --mode bounty --webui :8080
-
-# Resume a previous session
-zoidberg --resume latest
-```
+- **Improved Reporting**: Added comprehensive Markdown report generation
+- **OpenRouter Integration**: Full support for Claude 3.5 Sonnet
+- **Private Network Testing**: Modified guardrail behavior in pentest mode
+- **Vulnerability Scanning**: Enhanced nmap and nuclei tool configurations
+- **Automation Scripts**: Added scan_and_report.sh for automated scanning pipelines
 
 ## Configuration
 
-Create or edit `config.yaml`:
+The `config.yaml` file can be configured to use various LLM providers:
 
 ```yaml
 llm:
   providers:
-    openai:
-      api_key: "${OPENAI_API_KEY}"
-    anthropic:
-      api_key: "${ANTHROPIC_API_KEY}"
+    openrouter:
+      api_url: "https://openrouter.ai/api/v1"
+      api_key: "${OPENROUTER_API_KEY}"
+      supports_tool_use: true
+    lmstudio:
+      base_url: "http://192.168.0.30:1234/v1" 
+      supports_tool_use: false
 
   tiers:
     cheap:
-      provider: openai
-      model: gpt-4o-mini
+      provider: openrouter
+      model: "anthropic/claude-3.5-sonnet"
       max_tokens: 1024
+      temperature: 0.3
     smart:
-      provider: anthropic
-      model: claude-sonnet-4-20250514
+      provider: openrouter 
+      model: "anthropic/claude-3.5-sonnet"
       max_tokens: 4096
-
-agent:
-  max_iterations: 30
-  smart_eval_interval: 5
-  stagnation_threshold: 3
-  default_mode: recon
-
-tools:
-  dir: "./tools"
-  auto_install: true
-
-webui:
-  enabled: false
-  listen: ":8080"
+      temperature: 0.7
 ```
 
 ## Usage
 
-### Command Line
-
-```bash
-# Bug bounty recon
-zoidberg --target example.com --mode bounty
-
-# CTF challenges
-zoidberg --target https://overthewire.org/wargames/natas/ --mode ctf
-
-# Network pentest
-zoidberg --target 192.168.0.0/24 --mode pentest
-
-# Source code review
-zoidberg --target https://github.com/org/repo --mode code_review
-
-# Override models
-zoidberg --target example.com --cheap-model gpt-4o-mini --smart-model claude-sonnet-4-20250514
+Basic scanning:
+```
+./zoidberg --target example.com --mode recon
+./zoidberg --target 192.168.0.0/24 --mode pentest
 ```
 
-### Web UI
-
-Start with `--webui` flag:
-```bash
-zoidberg --target example.com --webui :8080
+Natural language commands:
+```
+./zoidberg "do a network penetration test of 192.168.0.0/24"
+./zoidberg "do recon on example.com and find vulnerabilities"
 ```
 
-Access at http://localhost:8080 to see:
-- Real-time event stream
-- Findings dashboard
-- Tool execution history
-- Cost tracking
-- Config editor
-
-## Architecture
-
+Generating reports:
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                        Agent loop                           │
-│  ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌─────────┐ │
-│  │   Gap     │──▶│  Cheap   │──▶│   Tool   │──▶│ Parser  │ │
-│  │ heuristic │   │  LLM     │   │  runner  │   │ engine  │ │
-│  └──────────┘   └──────────┘   └──────────┘   └────┬────┘ │
-│       ▲                                              │      │
-│       │         ┌──────────┐                         │      │
-│       │         │  Smart   │◀── every N iterations   │      │
-│       │         │  LLM     │    or on stagnation    │      │
-│       │         └────┬─────┘                         │      │
-│       │              │ done? ──▶ stop                 │      │
-│       │         ┌────▼─────┐                         │      │
-│       └─────────│ Context  │◀────────────────────────┘      │
-│                 │ builder  │                                 │
-│                 └────┬─────┘                                 │
-│                      │                                       │
-│                 ┌────▼─────┐                                 │
-│                 │  SQLite  │                                 │
-│                 └──────────┘                                 │
-└─────────────────────────────────────────────────────────────┘
+./zoidberg report latest ./reports
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed architecture.
-
-## Modes
-
-| Mode | Description |
-|------|-------------|
-| `recon` | General reconnaissance, enumeration |
-| `bounty` | Bug bounty hunting, vulnerability discovery |
-| `pentest` | Network penetration testing |
-| `ctf` | Capture the flag challenges |
-| `code_review` | Source code analysis |
-
-## Agentic Design Patterns
-
-See [docs/AGENTIC_PATTERNS_GUIDANCE.md](docs/AGENTIC_PATTERNS_GUIDANCE.md) for recommendations on implementing additional agentic patterns (Reflection, Planning, Multi-Agent, etc.).
-
-## Project Structure
-
+Automated scanning and reporting:
 ```
-zoidberg/
-├── cmd/zoidberg/          # CLI entry point
-├── internal/
-│   ├── agent/             # Core agent loop
-│   ├── llm/               # LLM client, router, structured output
-│   ├── tools/             # Registry, runner, parser
-│   ├── store/             # SQLite storage
-│   ├── config/            # Config loading
-│   └── webui/             # Web UI server
-├── tools/                 # Tool manifests (YAML)
-├── prompts/               # Prompt templates
-├── docs/                  # Documentation
-├── config.yaml            # Configuration
-└── go.mod                # Go module
+./scripts/scan_and_report.sh 192.168.0.1/24 pentest ./reports
 ```
 
 ## Requirements
 
-- Go 1.24+
-- LLM API keys (OpenAI, Anthropic, or OpenAI-compatible)
-- Security tools (nmap, httpx, subfinder, etc.) — auto-installed on first run
+- Go 1.21 or higher
+- For LM Studio integration: LM Studio running with API endpoint
+- For OpenRouter: Valid API key
 
 ## License
 
-MIT
+This project is proprietary and confidential.

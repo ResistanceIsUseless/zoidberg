@@ -33,6 +33,12 @@ presets:
   udp:
     flags: "-sU --top-ports 50"
     description: "Top 50 UDP ports"
+  vuln:
+    flags: "-sV --script=vuln --top-ports 1000"
+    description: "Vulnerability scan with NSE scripts"
+  pentest:
+    flags: "-sV -T4 --script=default,auth,vuln --top-ports 1000"
+    description: "Comprehensive pentest scan with NSE scripts"
 
 parsing:
   format: ""  # XML output, parsed as raw text with regex

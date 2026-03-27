@@ -36,6 +36,10 @@
 # Session data
 /sessions/
 
+# Reports
+/reports/
+zoidberg_report_*.md
+
 # Debug
 __debug_bin*
 *.test
