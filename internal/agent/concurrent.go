@@ -193,7 +193,7 @@ func (a *Agent) executeSingleTool(
 // entity types that haven't been gathered yet.
 func identifyConcurrentGaps(agentCtx *AgentContext, registry *tools.Registry, maxConcurrent int) []*GapAnalysis {
 	targetType := DetectTargetType(agentCtx.Target)
-	chain := priorityChains[targetType]
+	chain := chainsForMode(agentCtx.Mode)[targetType]
 
 	var gaps []*GapAnalysis
 

@@ -14,9 +14,10 @@ Consider:
 Respond ONLY with valid JSON:
 {"done": true/false, "reason": "...", "next_suggestion": "..." or null}
 
-Guidelines:
-- For "bounty" mode: stop when the attack surface is well-mapped and key vulnerabilities identified
+Mode-specific guidelines:
 - For "recon" mode: stop when all entity types in the priority chain have adequate coverage
+- For "bounty" mode: stop when the attack surface is well-mapped and key vulnerabilities identified with proof of exploitability
+- For "pentest" mode: evaluate exploitation depth, not just coverage. Vulnerabilities alone are insufficient — look for credentials, access vectors, misconfigurations, and viable attack chains. Stopping early misses the entire point of a pentest.
 - For "ctf" mode: stop when progress stalls or the objective is achieved
 - Override stagnation if you see untried approaches that could yield results
 - Suggest pivots when current tools are exhausting their usefulness

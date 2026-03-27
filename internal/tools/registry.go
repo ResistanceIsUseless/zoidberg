@@ -104,6 +104,7 @@ type ToolSummary struct {
 	Replaces    []string `json:"replaces,omitempty"`
 	IsCompound  bool     `json:"is_compound"`
 	Installed   bool     `json:"installed"` // populated lazily
+	Presets     []string `json:"presets,omitempty"` // preset names from manifest
 }
 
 // ── Registry ───────────────────────────────────────────────────────────────
@@ -186,11 +187,12 @@ func (r *Registry) loadSummary(path string) error {
 
 	// Parse only the lightweight fields.
 	var header struct {
-		Name        string   `yaml:"name"`
-		Description string   `yaml:"description"`
-		Produces    []string `yaml:"produces"`
-		Requires    []string `yaml:"requires"`
-		Replaces    []string `yaml:"replaces"`
+		Name        string                 `yaml:"name"`
+		Description string                 `yaml:"description"`
+		Produces    []string               `yaml:"produces"`
+		Requires    []string               `yaml:"requires"`
+		Replaces    []string               `yaml:"replaces"`
+		Presets     map[string]interface{} `yaml:"presets"`
 	}
 	if err := yaml.Unmarshal(data, &header); err != nil {
 		return fmt.Errorf("parse %s: %w", path, err)
@@ -199,7 +201,7 @@ func (r *Registry) loadSummary(path string) error {
 		return fmt.Errorf("manifest %s missing 'name' field", path)
 	}
 
-	r.summaries[header.Name] = &ToolSummary{
+	summary := &ToolSummary{
 		Name:        header.Name,
 		Description: header.Description,
 		Produces:    header.Produces,
@@ -207,6 +209,15 @@ func (r *Registry) loadSummary(path string) error {
 		Replaces:    header.Replaces,
 		IsCompound:  len(header.Replaces) > 0,
 	}
+	if len(header.Presets) > 0 {
+		presetNames := make([]string, 0, len(header.Presets))
+		for name := range header.Presets {
+			presetNames = append(presetNames, name)
+		}
+		sort.Strings(presetNames)
+		summary.Presets = presetNames
+	}
+	r.summaries[header.Name] = summary
 	r.files[header.Name] = path
 	return nil
 }

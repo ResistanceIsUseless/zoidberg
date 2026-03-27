@@ -384,7 +384,14 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 		if err != nil {
 			a.emit("error", EventError{Message: fmt.Sprintf("tool selection failed: %v", err)})
 			log.Printf("[agent] Tool selection failed: %v", err)
-			a.failTracker.RecordFailure("_llm_select", err.Error())
+			// Only count actual LLM/API failures toward the abort threshold.
+			// "Tool not in available set" is a hallucination — penalise lightly
+			// by recording against a per-gap soft key, not the global hard limit.
+			if strings.Contains(err.Error(), "not in the available set") {
+				a.failTracker.RecordFailure("_llm_hallucination_"+gap.GapType, err.Error())
+			} else {
+				a.failTracker.RecordFailure("_llm_select", err.Error())
+			}
 			a.store.IncrementIteration(sessionID)
 			continue
 		}
@@ -737,6 +744,7 @@ func convertFindings(sessionID, toolName string, parsed []tools.ParsedFinding) [
 			Value:      p.Value,
 			SourceTool: toolName,
 			Confidence: p.Confidence,
+			Severity:   p.Severity,
 			Metadata:   meta,
 		})
 	}
@@ -888,43 +896,116 @@ func (a *Agent) persistSessionCost(sessionID string) {
 	}
 }
 
-// resolveTargetForTool checks if a tool's manifest requires "ip" and the
-// current target arg is a domain. If resolved IPs exist in findings, the
-// target is replaced with the first available IP so tools like nmap don't
-// fail DNS resolution (e.g., behind CDN/firewall that blocks nmap's resolver).
+// resolveTargetForTool handles smart target resolution for tools:
+//
+//  1. For tools requiring "endpoint": if the original target is a CIDR or bare
+//     IP with no HTTP scheme, build a comma-separated list of HTTP URLs from
+//     discovered service findings (e.g. "http://192.168.0.30:80,https://192.168.0.30:443").
+//     Falls back to "http://{ip}" for each discovered IP if no services are known yet.
+//
+//  2. For tools requiring "ip" with a domain target: substitute the first
+//     resolved IP from findings so tools like nmap don't fail DNS resolution.
 func (a *Agent) resolveTargetForTool(sessionID string, manifest *tools.ToolManifest, args map[string]string) {
 	target := args["target"]
 	if target == "" {
 		return
 	}
 
-	// Only intervene if the tool requires "ip" as input.
-	needsIP := false
+	requiresEndpoint := false
+	requiresIP := false
 	for _, req := range manifest.Requires {
-		if req == "ip" {
-			needsIP = true
-			break
+		switch req {
+		case "endpoint":
+			requiresEndpoint = true
+		case "ip":
+			requiresIP = true
 		}
 	}
-	if !needsIP {
-		return
+
+	// ── Case 1: tool needs endpoints and target is a CIDR or bare IP ────────
+	if requiresEndpoint && (strings.Contains(target, "/") || looksLikeIP(target)) {
+		urls := a.buildEndpointURLs(sessionID, target)
+		if len(urls) > 0 {
+			joined := strings.Join(urls, ",")
+			log.Printf("[agent] Expanding %q to %d HTTP endpoints for %s", target, len(urls), manifest.Name)
+			args["target"] = joined
+			return
+		}
+		// No endpoints discovered yet — fall through to IP substitution or leave as-is.
 	}
 
-	// If the target already looks like an IP, no substitution needed.
-	if looksLikeIP(target) {
-		return
+	// ── Case 2: tool needs IP and target is a domain ─────────────────────────
+	if requiresIP && !looksLikeIP(target) && !strings.Contains(target, "/") {
+		ips, err := a.store.GetFindingValues(sessionID, "ip", 10)
+		if err != nil || len(ips) == 0 {
+			return
+		}
+		log.Printf("[agent] Substituting domain %q with resolved IP %q for %s",
+			target, ips[0], manifest.Name)
+		args["target"] = ips[0]
 	}
+}
 
-	// Look up resolved IPs from findings.
-	ips, err := a.store.GetFindingValues(sessionID, "ip", 10)
+// buildEndpointURLs constructs HTTP/HTTPS URLs from discovered service findings.
+// Services are stored as "port:proto" (e.g. "80:http", "443:https", "8080:http").
+// It pairs each service with each discovered IP to produce the full URL list.
+func (a *Agent) buildEndpointURLs(sessionID, originalTarget string) []string {
+	// Get discovered IPs.
+	ips, err := a.store.GetFindingValues(sessionID, "ip", 20)
 	if err != nil || len(ips) == 0 {
-		return
+		return nil
 	}
 
-	// Use the first resolved IP as the target.
-	log.Printf("[agent] Substituting domain %q with resolved IP %q for %s",
-		target, ips[0], manifest.Name)
-	args["target"] = ips[0]
+	// Get discovered services.
+	services, err := a.store.GetFindingValues(sessionID, "service", 50)
+	if err != nil || len(services) == 0 {
+		// No services yet — return bare http URLs for each IP.
+		var urls []string
+		for _, ip := range ips {
+			urls = append(urls, "http://"+ip)
+		}
+		return urls
+	}
+
+	// Build URLs from service findings. Format: "port:proto" e.g. "80:http", "443:https"
+	// Also handles "port:service:host" style if the service value includes a host.
+	httpPorts := make(map[string]string) // port → scheme
+	for _, svc := range services {
+		parts := strings.SplitN(svc, ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		port, proto := parts[0], strings.ToLower(parts[1])
+		// Only include HTTP-family services.
+		switch {
+		case strings.HasPrefix(proto, "https") || port == "443" || port == "8443" || port == "7443":
+			httpPorts[port] = "https"
+		case strings.HasPrefix(proto, "http"):
+			httpPorts[port] = "http"
+		}
+	}
+
+	if len(httpPorts) == 0 {
+		// No HTTP services found — return bare http for each IP.
+		var urls []string
+		for _, ip := range ips {
+			urls = append(urls, "http://"+ip)
+		}
+		return urls
+	}
+
+	// Build one URL per (IP, port) combination.
+	var urls []string
+	for _, ip := range ips {
+		for port, scheme := range httpPorts {
+			if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+				urls = append(urls, fmt.Sprintf("%s://%s", scheme, ip))
+			} else {
+				urls = append(urls, fmt.Sprintf("%s://%s:%s", scheme, ip, port))
+			}
+		}
+	}
+	return urls
 }
 
 // looksLikeIP returns true if the string appears to be an IPv4 or IPv6 address.

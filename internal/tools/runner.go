@@ -86,12 +86,41 @@ func sanitizeVarValue(val string) (string, error) {
 	return val, nil
 }
 
+// resolvePreset merges a named preset's flags into the args map.
+// Called before command template expansion.
+func resolvePreset(manifest *ToolManifest, args map[string]string) {
+	presetName, ok := args["preset"]
+	if !ok || presetName == "" {
+		return
+	}
+	preset, exists := manifest.Presets[presetName]
+	if !exists {
+		log.Printf("[runner] Unknown preset %q for tool %s, ignoring", presetName, manifest.Name)
+		delete(args, "preset")
+		return
+	}
+	// Only apply preset flags if no explicit flags provided
+	if _, hasFlags := args["flags"]; !hasFlags {
+		args["flags"] = preset.Flags
+	}
+	// Apply preset params as fallbacks
+	for k, v := range preset.Params {
+		if _, exists := args[k]; !exists {
+			args[k] = v
+		}
+	}
+	delete(args, "preset") // remove so it doesn't appear in template expansion
+}
+
 // Run executes a tool with the given variables substituted into the command template.
 // The vars map should contain at minimum "target". Keys like "depth", "flow", "flags"
 // override template defaults.
 func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[string]string) *RunResult {
 	result := &RunResult{Tool: manifest.Name}
 	start := time.Now()
+
+	// Resolve named preset into flags/params before anything else.
+	resolvePreset(manifest, vars)
 
 	// Validate variable values to prevent injection.
 	for key, val := range vars {
@@ -227,6 +256,9 @@ func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[strin
 func (r *Runner) RunWithStdin(ctx context.Context, manifest *ToolManifest, vars map[string]string, stdin []byte) *RunResult {
 	result := &RunResult{Tool: manifest.Name}
 	start := time.Now()
+
+	// Resolve named preset into flags/params before anything else.
+	resolvePreset(manifest, vars)
 
 	// Validate variable values to prevent injection.
 	for key, val := range vars {

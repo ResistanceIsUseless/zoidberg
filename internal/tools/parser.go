@@ -53,9 +53,10 @@ type ParsedFinding struct {
 	EntityType string            `json:"entity_type"`
 	Value      string            `json:"value"`
 	Confidence string            `json:"confidence,omitempty"` // high, medium, low
+	Severity   string            `json:"severity,omitempty"`   // critical/high/medium/low/info
 	Metadata   map[string]string `json:"metadata,omitempty"`
 	SourceTool string            `json:"source_tool"`
-	StoreAs    string            `json:"store_as,omitempty"` // "" = finding, "metadata" = session metadata
+	StoreAs    string            `json:"store_as,omitempty"` // "" = finding, "metadata" = session metadata, "severity" = severity tag
 }
 
 // ── Parser engine ──────────────────────────────────────────────────────────
@@ -100,6 +101,11 @@ func (p *ParserEngine) Extract(manifest *ToolManifest, result *RunResult) []Pars
 
 			// Skip the special "custom" key — handled below.
 			if name == "custom" {
+				continue
+			}
+
+			// Skip severity extractors — handled by propagateSeverity post-processing.
+			if ext.StoreAs == "severity" {
 				continue
 			}
 
@@ -160,7 +166,119 @@ func (p *ParserEngine) Extract(manifest *ToolManifest, result *RunResult) []Pars
 	// Global dedup.
 	findings = deduplicate(findings)
 
+	// Post-process: propagate severity from store_as="severity" extractors.
+	// Severity extractors produce per-line values that should be attached to
+	// sibling entity findings from the same JSONL record rather than stored
+	// as separate findings. We re-scan the raw output to build a
+	// value→severity map, then apply it and remove the severity-only findings.
+	findings = p.propagateSeverity(manifest, findings, result)
+
 	return findings
+}
+
+// propagateSeverity re-scans raw output looking for severity extractors
+// (store_as="severity"). For each JSONL line, it extracts the severity value
+// and all entity values produced by other extractors. It then builds a map
+// from entity value → severity, and applies that severity to matching findings.
+// Severity-only findings (StoreAs=="severity") are removed from the result.
+func (p *ParserEngine) propagateSeverity(manifest *ToolManifest, findings []ParsedFinding, result *RunResult) []ParsedFinding {
+	if manifest == nil {
+		return findings
+	}
+
+	// Find severity extractors.
+	var sevExtractors []ExtractorConfig
+	var entityExtractors []ExtractorConfig
+	for name, ext := range manifest.Parsing.Extractors {
+		if !ext.Enabled || name == "custom" {
+			continue
+		}
+		if ext.StoreAs == "severity" {
+			sevExtractors = append(sevExtractors, ext)
+		} else if ext.EntityType != "" && ext.JSONPath != "" && ext.StoreAs != "metadata" {
+			entityExtractors = append(entityExtractors, ext)
+		}
+	}
+
+	if len(sevExtractors) == 0 {
+		return findings
+	}
+
+	// Build value → severity map by scanning each JSONL line.
+	valueSev := make(map[string]string)
+	sources := [][]byte{result.Stdout}
+	if len(result.Stderr) > 0 {
+		sources = append(sources, result.Stderr)
+	}
+
+	format := manifest.Parsing.Format
+	for _, raw := range sources {
+		if len(raw) == 0 {
+			continue
+		}
+		lines := splitLines(raw, format)
+		for _, line := range lines {
+			var obj map[string]interface{}
+			if err := json.Unmarshal(line, &obj); err != nil {
+				continue
+			}
+
+			// Extract severity from this line.
+			var sev string
+			for _, se := range sevExtractors {
+				val := jsonGet(obj, se.JSONPath)
+				if val != "" {
+					sev = strings.ToLower(val)
+					break
+				}
+			}
+			if sev == "" {
+				continue
+			}
+
+			// Extract entity values from this same line using entity extractors.
+			for _, ee := range entityExtractors {
+				val := jsonGet(obj, ee.JSONPath)
+				if val != "" {
+					valueSev[val] = sev
+				}
+			}
+
+			// Also check entity_mappings extractors for values from this line.
+			for _, ext := range manifest.Parsing.Extractors {
+				if !ext.Enabled || len(ext.EntityMappings) == 0 {
+					continue
+				}
+				for _, mapping := range ext.EntityMappings {
+					if mapping.EntityType == "" {
+						continue
+					}
+					val := jsonGet(obj, mapping.Field)
+					if val != "" {
+						valueSev[val] = sev
+					}
+				}
+			}
+		}
+	}
+
+	if len(valueSev) == 0 {
+		return findings
+	}
+
+	// Apply severity to matching findings and remove severity-only entries.
+	var result2 []ParsedFinding
+	for _, f := range findings {
+		if f.StoreAs == "severity" {
+			continue // drop severity-only findings
+		}
+		if sev, ok := valueSev[f.Value]; ok {
+			f.Severity = sev
+		}
+		result2 = append(result2, f)
+	}
+
+	return result2
 }
 
 // ── Extractor implementations ──────────────────────────────────────────────

@@ -58,6 +58,36 @@ var priorityChains = map[TargetType][]string{
 	TargetRepo:   {"source_file", "dependency", "secret", "vulnerability"},
 }
 
+// pentestChains extends the default chains with post-exploitation entity types
+// relevant to penetration testing engagements.
+var pentestChains = map[TargetType][]string{
+	TargetDomain: {"domain", "ip", "port", "service", "technology", "vulnerability", "credential", "misconfiguration", "access_vector", "exposure"},
+	TargetIP:     {"host", "port", "service", "technology", "vulnerability", "credential", "misconfiguration", "access_vector"},
+	TargetURL:    {"endpoint", "technology", "vulnerability", "form", "misconfiguration", "credential", "exposure", "access_vector"},
+	TargetRepo:   {"source_file", "dependency", "secret", "vulnerability", "misconfiguration", "credential", "exposure"},
+}
+
+// bountyChains prioritises high-impact finding types that are typical for
+// bug-bounty programmes.
+var bountyChains = map[TargetType][]string{
+	TargetDomain: {"domain", "ip", "port", "service", "endpoint", "technology", "vulnerability", "credential", "exposure"},
+	TargetIP:     {"host", "port", "service", "endpoint", "technology", "vulnerability", "credential"},
+	TargetURL:    {"endpoint", "javascript_source", "form", "technology", "vulnerability", "credential", "exposure"},
+	TargetRepo:   {"source_file", "dependency", "secret", "vulnerability", "credential", "exposure"},
+}
+
+// chainsForMode returns the priority chain map appropriate for the given mode.
+func chainsForMode(mode string) map[TargetType][]string {
+	switch mode {
+	case "pentest":
+		return pentestChains
+	case "bounty":
+		return bountyChains
+	default:
+		return priorityChains
+	}
+}
+
 // ── Gap analysis ───────────────────────────────────────────────────────────
 
 // GapAnalysis identifies the entity type with the biggest coverage gap.
@@ -72,7 +102,8 @@ type GapAnalysis struct {
 // target type and returns the most important missing entity type.
 func IdentifyGap(ctx *AgentContext, registry *tools.Registry) *GapAnalysis {
 	targetType := DetectTargetType(ctx.Target)
-	chain := priorityChains[targetType]
+	chains := chainsForMode(ctx.Mode)
+	chain := chains[targetType]
 
 	gap := &GapAnalysis{
 		EntityCounts: ctx.EntityCounts,
@@ -153,7 +184,8 @@ func IdentifyGap(ctx *AgentContext, registry *tools.Registry) *GapAnalysis {
 // primary gap are exhausted.
 func IdentifyGapSkipping(ctx *AgentContext, registry *tools.Registry, ft *failureTracker, yt *yieldTracker) *GapAnalysis {
 	targetType := DetectTargetType(ctx.Target)
-	chain := priorityChains[targetType]
+	chains := chainsForMode(ctx.Mode)
+	chain := chains[targetType]
 
 	for _, entityType := range chain {
 		available := registry.ToolsForGap(entityType)

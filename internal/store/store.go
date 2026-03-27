@@ -41,7 +41,8 @@ type Finding struct {
 	Value      string    `json:"value"`
 	SourceTool string    `json:"source_tool"`
 	Confidence string    `json:"confidence"`
-	Metadata   string    `json:"metadata,omitempty"` // JSON blob
+	Severity   string    `json:"severity,omitempty"`  // critical/high/medium/low/info
+	Metadata   string    `json:"metadata,omitempty"`  // JSON blob
 	CreatedAt  time.Time `json:"created_at"`
 }
 
@@ -130,6 +131,7 @@ func (s *Store) migrate() error {
 		value       TEXT NOT NULL,
 		source_tool TEXT NOT NULL,
 		confidence  TEXT DEFAULT 'medium',
+		severity    TEXT DEFAULT '',
 		metadata    TEXT,
 		created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
 		UNIQUE(session_id, entity_type, value)
@@ -173,7 +175,14 @@ func (s *Store) migrate() error {
 	);
 	`
 	_, err := s.db.Exec(schema)
-	return err
+	if err != nil {
+		return err
+	}
+
+	// Add severity column to existing databases (idempotent).
+	s.db.Exec("ALTER TABLE findings ADD COLUMN severity TEXT DEFAULT ''")
+
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -310,8 +319,8 @@ func (s *Store) SaveFindings(sessionID string, findings []Finding) (int, error) 
 	defer tx.Rollback()
 
 	stmt, err := tx.Prepare(
-		`INSERT OR IGNORE INTO findings (session_id, entity_type, value, source_tool, confidence, metadata)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
+		`INSERT OR IGNORE INTO findings (session_id, entity_type, value, source_tool, confidence, severity, metadata)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("prepare insert: %w", err)
@@ -320,7 +329,7 @@ func (s *Store) SaveFindings(sessionID string, findings []Finding) (int, error) 
 
 	inserted := 0
 	for _, f := range findings {
-		res, err := stmt.Exec(sessionID, f.EntityType, f.Value, f.SourceTool, f.Confidence, f.Metadata)
+		res, err := stmt.Exec(sessionID, f.EntityType, f.Value, f.SourceTool, f.Confidence, f.Severity, f.Metadata)
 		if err != nil {
 			return inserted, fmt.Errorf("insert finding: %w", err)
 		}
@@ -360,7 +369,7 @@ func (s *Store) GetEntityCounts(sessionID string) ([]EntityCount, error) {
 // GetNotableFindings returns the most recent N findings for a given entity type.
 func (s *Store) GetNotableFindings(sessionID, entityType string, limit int) ([]Finding, error) {
 	rows, err := s.db.Query(
-		`SELECT id, session_id, entity_type, value, source_tool, confidence, metadata, created_at
+		`SELECT id, session_id, entity_type, value, source_tool, confidence, severity, metadata, created_at
 		 FROM findings WHERE session_id = ? AND entity_type = ?
 		 ORDER BY created_at DESC LIMIT ?`,
 		sessionID, entityType, limit,
@@ -373,10 +382,13 @@ func (s *Store) GetNotableFindings(sessionID, entityType string, limit int) ([]F
 	var findings []Finding
 	for rows.Next() {
 		var f Finding
-		var meta sql.NullString
+		var meta, sev sql.NullString
 		if err := rows.Scan(&f.ID, &f.SessionID, &f.EntityType, &f.Value,
-			&f.SourceTool, &f.Confidence, &meta, &f.CreatedAt); err != nil {
+			&f.SourceTool, &f.Confidence, &sev, &meta, &f.CreatedAt); err != nil {
 			return nil, err
+		}
+		if sev.Valid {
+			f.Severity = sev.String
 		}
 		if meta.Valid {
 			f.Metadata = meta.String
@@ -426,6 +438,60 @@ func (s *Store) CountNewFindingsSince(sessionID string, runsBack int) (int, erro
 		return 0, err
 	}
 	return count, nil
+}
+
+// GetSeverityCounts returns severity → count for a session's vulnerability findings.
+func (s *Store) GetSeverityCounts(sessionID string) (map[string]int, error) {
+	rows, err := s.db.Query(
+		`SELECT severity, COUNT(*) FROM findings
+		 WHERE session_id = ? AND entity_type = 'vulnerability' AND severity != ''
+		 GROUP BY severity`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := make(map[string]int)
+	for rows.Next() {
+		var sev string
+		var count int
+		if err := rows.Scan(&sev, &count); err != nil {
+			return nil, err
+		}
+		counts[sev] = count
+	}
+	return counts, rows.Err()
+}
+
+// GetFindingsBySeverity returns findings of a specific severity.
+func (s *Store) GetFindingsBySeverity(sessionID, severity string, limit int) ([]Finding, error) {
+	rows, err := s.db.Query(
+		`SELECT id, session_id, entity_type, value, source_tool, confidence, severity, metadata, created_at
+		 FROM findings WHERE session_id = ? AND severity = ?
+		 ORDER BY entity_type, created_at DESC LIMIT ?`,
+		sessionID, severity, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var findings []Finding
+	for rows.Next() {
+		var f Finding
+		var meta, sev sql.NullString
+		if err := rows.Scan(&f.ID, &f.SessionID, &f.EntityType, &f.Value,
+			&f.SourceTool, &f.Confidence, &sev, &meta, &f.CreatedAt); err != nil {
+			return nil, err
+		}
+		if sev.Valid {
+			f.Severity = sev.String
+		}
+		if meta.Valid {
+			f.Metadata = meta.String
+		}
+		findings = append(findings, f)
+	}
+	return findings, rows.Err()
 }
 
 // ---------------------------------------------------------------------------

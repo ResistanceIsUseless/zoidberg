@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/llm"
 )
@@ -55,6 +56,10 @@ func (p *Plan) IsComplete() bool {
 
 // GeneratePlan creates an initial execution plan based on target and objective.
 func (a *Agent) GeneratePlan(ctx context.Context, target, targetType, mode, objective string, entityCounts map[string]int) (*Plan, error) {
+	tt := DetectTargetType(target)
+	chains := chainsForMode(mode)
+	chainStr := strings.Join(chains[tt], " → ")
+
 	prompt := fmt.Sprintf(`You are a security researcher planning an attack surface analysis.
 Create a detailed execution plan for this target:
 
@@ -62,8 +67,13 @@ TARGET: %s
 TYPE: %s
 MODE: %s
 OBJECTIVE: %s
+PRIORITY CHAIN: %s
 
 CURRENT ENTITY COUNTS:
+%s
+
+Tools may have named presets (e.g., "quick", "standard", "full", "vuln", "pentest").
+Include a "preset" key in args when appropriate for the mode.
 %s
 
 Create a plan with 3-8 steps. For each step specify:
@@ -80,10 +90,10 @@ Respond as JSON with this schema:
   "reasoning": "overall strategy explanation",
   "confidence": 0.0-1.0,
   "estimated_steps": number
-}`, target, targetType, mode, objective, formatEntityCountsMap(entityCounts))
+}`, target, targetType, mode, objective, chainStr, formatEntityCountsMap(entityCounts), modeStrategy(mode))
 
 	messages := []llm.Message{
-		{Role: "system", Content: "You are a security reconnaissance planner. Create efficient, focused plans."},
+		{Role: "system", Content: "You are a security reconnaissance planner. Create efficient, focused plans. Consider tool presets (quick/standard/full/vuln/pentest) and mode-specific strategies."},
 		{Role: "user", Content: prompt},
 	}
 

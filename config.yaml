@@ -3,9 +3,11 @@
 
 llm:
   providers:
-    openrouter:
-      api_url: "https://openrouter.ai/api/v1"
-      api_key: "${OPENROUTER_API_KEY}"
+    groq:
+      api_key: "${GROQ_API_KEY}"
+      supports_tool_use: true
+    mistral:
+      api_key: "${MISTRAL_API_KEY}"
       supports_tool_use: true
     lmstudio:
       base_url: "http://192.168.0.30:1234/v1"
@@ -13,28 +15,28 @@ llm:
 
   tiers:
     cheap:
-      provider: openrouter
-      model: "anthropic/claude-3.5-sonnet"
+      provider: groq
+      model: "llama-3.3-70b-versatile"
       max_tokens: 1024
       temperature: 0.3
     smart:
-      provider: openrouter
-      model: "anthropic/claude-3.5-sonnet"
+      provider: groq
+      model: "llama-3.3-70b-versatile"
       max_tokens: 4096
       temperature: 0.7
     parse:
-      provider: openrouter
-      model: "anthropic/claude-3.5-sonnet"
+      provider: groq
+      model: "llama-3.1-8b-instant"
       max_tokens: 512
       temperature: 0.1
     chat:
-      provider: openrouter
-      model: "anthropic/claude-3.5-sonnet"
+      provider: groq
+      model: "llama-3.1-8b-instant"
       max_tokens: 2048
       temperature: 0.5
 
 agent:
-  max_iterations: 20
+  max_iterations: 40
   stagnation_threshold: 3
   smart_eval_interval: 5
   default_mode: pentest

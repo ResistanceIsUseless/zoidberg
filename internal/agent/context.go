@@ -4,6 +4,7 @@ package agent
 
 import (
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 
@@ -23,15 +24,16 @@ type AgentContext struct {
 	Iteration int
 	MaxIter   int
 
-	EntityCounts  map[string]int           // entity_type → count
-	NotableItems  map[string][]NotableItem // entity_type → top N items
-	ToolsRun      []string                 // distinct tool names already executed
-	ToolIndex     []ToolEntry              // all available tools (name + one-liner)
-	LastToolRun   *LastToolSummary         // compressed summary of the most recent run
-	RecentRuns    []RecentRunEntry         // last N tool runs (tool + findings count)
-	Stagnation    bool                     // true if no new findings for N runs
-	StagnationRun int                      // how many runs with zero new findings
-	YieldSummary  string                   // per-tool yield trend from yieldTracker
+	EntityCounts   map[string]int           // entity_type → count
+	NotableItems   map[string][]NotableItem // entity_type → top N items
+	SeverityCounts map[string]int           // critical/high/medium/low/info counts
+	ToolsRun       []string                 // distinct tool names already executed
+	ToolIndex      []ToolEntry              // all available tools (name + one-liner)
+	LastToolRun    *LastToolSummary         // compressed summary of the most recent run
+	RecentRuns     []RecentRunEntry         // last N tool runs (tool + findings count)
+	Stagnation     bool                     // true if no new findings for N runs
+	StagnationRun  int                      // how many runs with zero new findings
+	YieldSummary   string                   // per-tool yield trend from yieldTracker
 }
 
 // NotableItem is a single "interesting" finding surfaced in context.
@@ -191,7 +193,30 @@ func (cb *ContextBuilder) Build(session *store.Session) (*AgentContext, error) {
 		}
 	}
 
+	// 7. Severity counts for vulnerability findings.
+	sevCounts, err := cb.store.GetSeverityCounts(session.ID)
+	if err != nil {
+		// Non-fatal — severity data is supplementary.
+		log.Printf("[context] Failed to get severity counts: %v", err)
+	} else {
+		ctx.SeverityCounts = sevCounts
+	}
+
 	return ctx, nil
+}
+
+// modeStrategy returns a short strategy hint for the current mode.
+func modeStrategy(mode string) string {
+	switch mode {
+	case "pentest":
+		return "STRATEGY: Prioritize exploitation depth. Use vuln/pentest presets. Chain findings toward credentials and access vectors."
+	case "bounty":
+		return "STRATEGY: Balance breadth and proof-of-concept depth. Focus on high/critical severity findings with exploitability evidence."
+	case "ctf":
+		return "STRATEGY: Focus on the specific objective. Try creative and unconventional approaches."
+	default:
+		return "STRATEGY: Prioritize breadth of coverage. Map the full attack surface."
+	}
 }
 
 // ── Prompt formatters ──────────────────────────────────────────────────────
@@ -205,6 +230,8 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 	fmt.Fprintf(&b, "Mode: %s\n", ac.Mode)
 	fmt.Fprintf(&b, "Objective: %s\n\n", ac.Objective)
 
+	fmt.Fprintf(&b, "%s\n\n", modeStrategy(ac.Mode))
+
 	// Entity counts.
 	b.WriteString("Current findings:\n")
 	if len(ac.EntityCounts) == 0 {
@@ -216,6 +243,19 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 		}
 	}
 
+	// Severity breakdown.
+	if len(ac.SeverityCounts) > 0 {
+		var sevParts []string
+		for _, sev := range []string{"critical", "high", "medium", "low", "info"} {
+			if count, ok := ac.SeverityCounts[sev]; ok && count > 0 {
+				sevParts = append(sevParts, fmt.Sprintf("%d %s", count, sev))
+			}
+		}
+		if len(sevParts) > 0 {
+			fmt.Fprintf(&b, "\nVulnerability severity: %s\n", strings.Join(sevParts, ", "))
+		}
+	}
+
 	// Gap hint.
 	if gap != nil {
 		fmt.Fprintf(&b, "\nGap: %s — %s\n", gap.GapType, gap.Reason)
@@ -224,7 +264,11 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 	// Available tools for this gap.
 	b.WriteString("\nAvailable tools for this gap:\n")
 	for _, t := range availableTools {
-		fmt.Fprintf(&b, "- %s: %s\n", t.Name, t.Description)
+		if len(t.Presets) > 0 {
+			fmt.Fprintf(&b, "- %s: %s [presets: %s]\n", t.Name, t.Description, strings.Join(t.Presets, ", "))
+		} else {
+			fmt.Fprintf(&b, "- %s: %s\n", t.Name, t.Description)
+		}
 	}
 
 	// Last tool summary.
@@ -299,6 +343,19 @@ func (ac *AgentContext) FormatAnalysis(isDoneEval bool) string {
 			// Show count + notable items inline.
 			fmt.Fprintf(&b, "- %d %s — notable: %s\n",
 				ac.EntityCounts[t], t, strings.Join(notes, ", "))
+		}
+	}
+
+	// Severity breakdown.
+	if len(ac.SeverityCounts) > 0 {
+		var sevParts []string
+		for _, sev := range []string{"critical", "high", "medium", "low", "info"} {
+			if count, ok := ac.SeverityCounts[sev]; ok && count > 0 {
+				sevParts = append(sevParts, fmt.Sprintf("%d %s", count, sev))
+			}
+		}
+		if len(sevParts) > 0 {
+			fmt.Fprintf(&b, "\nVulnerability severity: %s\n", strings.Join(sevParts, ", "))
 		}
 	}
 

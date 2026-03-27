@@ -2,13 +2,11 @@
 name: nuclei
 description: "Vulnerability scanner — runs community and custom templates against targets to identify CVEs, misconfigurations, and exposures"
 install: "go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"
-command: "nuclei -u {target} -json -silent {flags}"
+command: "nuclei -u {target} -jsonl -silent {flags}"
 timeout: 900
 
 requires:
   - endpoint
-  - domain
-  - ip
 
 produces:
   - vulnerability
@@ -50,8 +48,7 @@ parsing:
     severity:
       enabled: true
       json_path: ".info.severity"
-      entity_type: "raw"
-      store_as: "metadata"
+      store_as: "severity"
 
     matched_url:
       enabled: true
