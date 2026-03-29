@@ -13,12 +13,31 @@ import (
 
 // Config is the top-level configuration structure.
 type Config struct {
-	LLM      LLMConfig      `yaml:"llm"`
-	Agent    AgentConfig    `yaml:"agent"`
-	WebUI    WebUIConfig    `yaml:"webui"`
-	Tools    ToolsConfig    `yaml:"tools"`
-	Prompts  PromptsConfig  `yaml:"prompts"`
-	Channels ChannelsConfig `yaml:"channels"`
+	LLM        LLMConfig        `yaml:"llm"`
+	Agent      AgentConfig      `yaml:"agent"`
+	WebUI      WebUIConfig      `yaml:"webui"`
+	Tools      ToolsConfig      `yaml:"tools"`
+	Prompts    PromptsConfig    `yaml:"prompts"`
+	Channels   ChannelsConfig   `yaml:"channels"`
+	RateLimits RateLimitsConfig `yaml:"rate_limits"`
+}
+
+// RateLimitsConfig groups all rate limiting settings.
+type RateLimitsConfig struct {
+	Tools ToolRateLimitConfig `yaml:"tools"`
+}
+
+// ToolRateLimitConfig controls how aggressively tools can run in parallel.
+// Prevents network saturation and target-side IDS triggers.
+type ToolRateLimitConfig struct {
+	// MaxConcurrentTools caps total simultaneous tool executions.
+	MaxConcurrentTools int `yaml:"max_concurrent_tools"`
+	// GlobalCooldownMs is minimum ms between any two tool launches.
+	GlobalCooldownMs int `yaml:"global_cooldown_ms"`
+	// PerToolCooldownMs maps tool names to per-tool cooldowns in ms.
+	PerToolCooldownMs map[string]int `yaml:"per_tool_cooldown_ms"`
+	// HeavyToolLimit caps how many bandwidth-intensive tools run at once.
+	HeavyToolLimit int `yaml:"heavy_tool_limit"`
 }
 
 // ChannelsConfig groups all messaging platform configurations.
@@ -238,6 +257,29 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Channels.IMessage.ServerURL == "" {
 		c.Channels.IMessage.ServerURL = "http://localhost:1234"
+	}
+
+	// Rate limit defaults — safe values that prevent network saturation.
+	if c.RateLimits.Tools.MaxConcurrentTools == 0 {
+		c.RateLimits.Tools.MaxConcurrentTools = 3
+	}
+	if c.RateLimits.Tools.GlobalCooldownMs == 0 {
+		c.RateLimits.Tools.GlobalCooldownMs = 500
+	}
+	if c.RateLimits.Tools.HeavyToolLimit == 0 {
+		c.RateLimits.Tools.HeavyToolLimit = 1
+	}
+	if c.RateLimits.Tools.PerToolCooldownMs == nil {
+		c.RateLimits.Tools.PerToolCooldownMs = map[string]int{
+			"nmap":     5000,
+			"masscan":  10000,
+			"ffuf":     3000,
+			"nuclei":   5000,
+			"nikto":    5000,
+			"sqlmap":   5000,
+			"hydra":    10000,
+			"gobuster": 3000,
+		}
 	}
 
 	// Default base URLs for known providers.

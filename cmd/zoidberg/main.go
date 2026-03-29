@@ -18,6 +18,7 @@ import (
 	"github.com/ResistanceIsUseless/zoidberg/internal/channel"
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 	"github.com/ResistanceIsUseless/zoidberg/internal/llm"
+	"github.com/ResistanceIsUseless/zoidberg/internal/ratelimit"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
 	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
 	"github.com/ResistanceIsUseless/zoidberg/internal/webui"
@@ -220,8 +221,18 @@ func main() {
 		log.Fatalf("Failed to initialize tool registry: %v", err)
 	}
 
-	// Initialize runner and parser.
+	// Initialize runner with rate limiting and parser.
 	runner := tools.NewRunner(cfg.Tools.AutoInstall)
+
+	// Wire up tool rate limiting to prevent parallel runs from killing the network.
+	toolRLCfg := &ratelimit.ToolRateLimitConfig{
+		MaxConcurrentTools: cfg.RateLimits.Tools.MaxConcurrentTools,
+		GlobalCooldownMs:   cfg.RateLimits.Tools.GlobalCooldownMs,
+		PerToolCooldownMs:  cfg.RateLimits.Tools.PerToolCooldownMs,
+		HeavyToolLimit:     cfg.RateLimits.Tools.HeavyToolLimit,
+	}
+	runner.SetLimiter(ratelimit.NewToolLimiter(toolRLCfg))
+
 	parser := tools.NewParserEngine()
 
 	// Handle graceful shutdown (shared by all modes).

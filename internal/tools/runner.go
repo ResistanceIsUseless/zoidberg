@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/ResistanceIsUseless/zoidberg/internal/ratelimit"
 )
 
 // ── RunResult ──────────────────────────────────────────────────────────────
@@ -40,6 +42,7 @@ var safeEnvKeys = []string{
 type Runner struct {
 	autoInstall    bool
 	envPassthrough []string // additional env var names/prefixes to forward
+	limiter        *ratelimit.ToolLimiter // nil = no rate limiting
 }
 
 // NewRunner creates a runner. If autoInstall is true, missing tool binaries
@@ -51,6 +54,14 @@ func NewRunner(autoInstall bool, envPassthrough ...string) *Runner {
 		autoInstall:    autoInstall,
 		envPassthrough: envPassthrough,
 	}
+}
+
+// SetLimiter attaches a ToolLimiter to this runner. When set, every Run
+// and RunWithStdin call will acquire a rate limit slot before executing
+// and release it when the tool completes. This prevents parallel tool
+// runs from saturating the network.
+func (r *Runner) SetLimiter(limiter *ratelimit.ToolLimiter) {
+	r.limiter = limiter
 }
 
 // buildSafeEnv constructs a minimal environment for tool subprocesses.
@@ -118,6 +129,18 @@ func resolvePreset(manifest *ToolManifest, args map[string]string) {
 func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[string]string) *RunResult {
 	result := &RunResult{Tool: manifest.Name}
 	start := time.Now()
+
+	// Acquire rate limit slot before executing. Blocks until allowed
+	// or ctx is cancelled. Prevents parallel tools from killing the network.
+	if r.limiter != nil {
+		release, err := r.limiter.Acquire(ctx, manifest.Name)
+		if err != nil {
+			result.Error = fmt.Errorf("rate limit: %w", err)
+			result.Duration = time.Since(start)
+			return result
+		}
+		defer release()
+	}
 
 	// Resolve named preset into flags/params before anything else.
 	resolvePreset(manifest, vars)
@@ -256,6 +279,17 @@ func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[strin
 func (r *Runner) RunWithStdin(ctx context.Context, manifest *ToolManifest, vars map[string]string, stdin []byte) *RunResult {
 	result := &RunResult{Tool: manifest.Name}
 	start := time.Now()
+
+	// Acquire rate limit slot before executing. Same enforcement as Run().
+	if r.limiter != nil {
+		release, err := r.limiter.Acquire(ctx, manifest.Name)
+		if err != nil {
+			result.Error = fmt.Errorf("rate limit: %w", err)
+			result.Duration = time.Since(start)
+			return result
+		}
+		defer release()
+	}
 
 	// Resolve named preset into flags/params before anything else.
 	resolvePreset(manifest, vars)

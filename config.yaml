@@ -76,3 +76,20 @@ channels:
     max_concurrent: 3
 webui:
   enabled: false
+
+# Rate limiting — prevents parallel tool runs from saturating the network
+# or triggering target-side IDS/IPS.
+rate_limits:
+  tools:
+    max_concurrent_tools: 3    # total simultaneous tool executions
+    global_cooldown_ms: 500    # minimum ms between any two tool launches
+    heavy_tool_limit: 1        # max concurrent bandwidth-heavy tools (nmap, ffuf, nuclei, etc.)
+    per_tool_cooldown_ms:      # per-tool minimum ms between consecutive runs
+      nmap: 5000
+      masscan: 10000
+      ffuf: 3000
+      nuclei: 5000
+      nikto: 5000
+      sqlmap: 5000
+      hydra: 10000
+      gobuster: 3000
