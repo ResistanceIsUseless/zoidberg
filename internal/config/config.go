@@ -20,11 +20,22 @@ type Config struct {
 	Prompts    PromptsConfig    `yaml:"prompts"`
 	Channels   ChannelsConfig   `yaml:"channels"`
 	RateLimits RateLimitsConfig `yaml:"rate_limits"`
+	Budget     BudgetConfig     `yaml:"budget"`
 }
 
 // RateLimitsConfig groups all rate limiting settings.
 type RateLimitsConfig struct {
 	Tools ToolRateLimitConfig `yaml:"tools"`
+}
+
+// BudgetConfig controls cost management and budget enforcement.
+type BudgetConfig struct {
+	// Maximum cost in USD for a single session. Set to 0 for unlimited.
+	MaxCostPerSession float64 `yaml:"max_cost_per_session"`
+	// Warning threshold as a fraction of max_cost_per_session (0.0 to 1.0)
+	WarningThreshold float64 `yaml:"warning_threshold"`
+	// Critical threshold as a fraction of max_cost_per_session (0.0 to 1.0)
+	CriticalThreshold float64 `yaml:"critical_threshold"`
 }
 
 // ToolRateLimitConfig controls how aggressively tools can run in parallel.
@@ -71,9 +82,9 @@ type SlackConfig struct {
 // IMessageConfig configures the iMessage adapter via a BlueBubbles server.
 type IMessageConfig struct {
 	Enabled        bool     `yaml:"enabled"`
-	ServerURL      string   `yaml:"server_url"`  // e.g. "http://localhost:1234"
+	ServerURL      string   `yaml:"server_url"` // e.g. "http://localhost:1234"
 	Password       string   `yaml:"password"`
-	PollInterval   int      `yaml:"poll_interval"` // seconds between message polls
+	PollInterval   int      `yaml:"poll_interval"`   // seconds between message polls
 	AllowedHandles []string `yaml:"allowed_handles"` // phone numbers/emails; empty = all
 	MaxConcurrent  int      `yaml:"max_concurrent"`
 }
@@ -199,7 +210,11 @@ func (c *Config) validate() error {
 
 	// Detect unresolved ${VAR} in API keys — these indicate missing env vars
 	// and would cause silent auth failures at runtime.
+	// Skip the "claude" provider — it uses Claude Code OAuth, no API key needed.
 	for name, p := range c.LLM.Providers {
+		if name == "claude" {
+			continue
+		}
 		if envVarRegex.MatchString(p.APIKey) {
 			unresolved := envVarRegex.FindString(p.APIKey)
 			return fmt.Errorf("llm.providers.%s.api_key: environment variable %s is not set", name, unresolved)
@@ -250,13 +265,24 @@ func (c *Config) applyDefaults() {
 		c.Channels.Slack.MaxConcurrent = 3
 	}
 	if c.Channels.IMessage.MaxConcurrent == 0 {
-		c.Channels.IMessage.MaxConcurrent = 3
+		c.Channels.IMessage.MaxConcurrent = 5
 	}
 	if c.Channels.IMessage.PollInterval == 0 {
 		c.Channels.IMessage.PollInterval = 5
 	}
 	if c.Channels.IMessage.ServerURL == "" {
 		c.Channels.IMessage.ServerURL = "http://localhost:1234"
+	}
+
+	// Budget defaults
+	if c.Budget.MaxCostPerSession == 0 {
+		c.Budget.MaxCostPerSession = 10.0 // $10 default max per session
+	}
+	if c.Budget.WarningThreshold == 0 {
+		c.Budget.WarningThreshold = 0.8 // 80% warning
+	}
+	if c.Budget.CriticalThreshold == 0 {
+		c.Budget.CriticalThreshold = 0.95 // 95% critical
 	}
 
 	// Rate limit defaults — safe values that prevent network saturation.
@@ -271,14 +297,33 @@ func (c *Config) applyDefaults() {
 	}
 	if c.RateLimits.Tools.PerToolCooldownMs == nil {
 		c.RateLimits.Tools.PerToolCooldownMs = map[string]int{
-			"nmap":     5000,
-			"masscan":  10000,
-			"ffuf":     3000,
-			"nuclei":   5000,
-			"nikto":    5000,
-			"sqlmap":   5000,
-			"hydra":    10000,
-			"gobuster": 3000,
+			// Heavy active scanning tools
+			"nmap":    5000,
+			"masscan": 10000,
+			"nuclei":  5000,
+			"nikto":   5000,
+			"sqlmap":  5000,
+			"hydra":   10000,
+			// Web fuzzing/enumeration
+			"ffuf":        3000,
+			"gobuster":    3000,
+			"dirb":        3000,
+			"feroxbuster": 3000,
+			"wfuzz":       3000,
+			// Recon tools (lighter, faster cooldowns)
+			"subfinder":   2000,
+			"amass":       3000,
+			"massdns":     2000,
+			"dnsx":        1500,
+			"httpx":       2000,
+			"waybackurls": 1000,
+			"katana":      2000,
+			"webscope":    1500,
+			"subscope":    1500,
+			"trufflehog":  2000,
+			// Code analysis
+			"semgrep":   3000,
+			"pip-audit": 1000,
 		}
 	}
 

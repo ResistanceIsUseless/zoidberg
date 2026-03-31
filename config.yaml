@@ -3,35 +3,33 @@
 
 llm:
   providers:
-    groq:
-      api_key: "${GROQ_API_KEY}"
-      supports_tool_use: true
-    mistral:
-      api_key: "${MISTRAL_API_KEY}"
-      supports_tool_use: true
+    claude:
+      # Uses Claude Code OAuth credentials — no API key needed.
+      # Reads from macOS Keychain or ~/.claude/.credentials.json
+      base_url: "https://api.anthropic.com/v1"
     lmstudio:
       base_url: "http://192.168.0.30:1234/v1"
       supports_tool_use: false
 
   tiers:
     cheap:
-      provider: groq
-      model: "llama-3.3-70b-versatile"
+      provider: claude
+      model: "claude-haiku-4-5"
       max_tokens: 1024
       temperature: 0.3
     smart:
-      provider: groq
-      model: "llama-3.3-70b-versatile"
+      provider: claude
+      model: "claude-sonnet-4-5"
       max_tokens: 4096
       temperature: 0.7
     parse:
-      provider: groq
-      model: "llama-3.1-8b-instant"
+      provider: claude
+      model: "claude-haiku-4-5"
       max_tokens: 512
       temperature: 0.1
     chat:
-      provider: groq
-      model: "llama-3.1-8b-instant"
+      provider: claude
+      model: "claude-sonnet-4-5"
       max_tokens: 2048
       temperature: 0.5
 
@@ -40,6 +38,15 @@ agent:
   stagnation_threshold: 3
   smart_eval_interval: 5
   default_mode: pentest
+
+# Budget management
+budget:
+  # Maximum cost in USD for a single session. Set to 0 for unlimited.
+  max_cost_per_session: 5.0
+  # Warning threshold as a fraction of max_cost_per_session (0.0 to 1.0)
+  warning_threshold: 0.8
+  # Critical threshold as a fraction of max_cost_per_session (0.0 to 1.0)
+  critical_threshold: 0.95
 
 tools:
   dir: "tools"
@@ -93,3 +100,13 @@ rate_limits:
       sqlmap: 5000
       hydra: 10000
       gobuster: 3000
+      # Recon tools
+      subfinder: 2000
+      amass: 3000
+      massdns: 2000
+      dnsx: 1500
+      httpx: 2000
+      waybackurls: 1000
+      katana: 2000
+      webscope: 1500
+      subscope: 1500

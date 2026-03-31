@@ -70,6 +70,18 @@ func main() {
 				log.Fatalf("Report generation failed: %v", err)
 			}
 			os.Exit(0)
+		case "eval":
+			// Parse eval-specific flags.
+			evalFlags := flag.NewFlagSet("eval", flag.ExitOnError)
+			evalProvider := evalFlags.String("provider", "", "Only test this provider")
+			evalQuick := evalFlags.Bool("quick", false, "1 probe per category (fast smoke test)")
+			evalSetBest := evalFlags.Bool("set-best", false, "Print best model recommendation")
+			evalConfig := evalFlags.String("config", "config.yaml", "Path to config.yaml")
+			evalFlags.Parse(os.Args[2:])
+			if err := runEval(*evalConfig, *evalProvider, *evalQuick, *evalSetBest); err != nil {
+				log.Fatalf("Eval failed: %v", err)
+			}
+			os.Exit(0)
 		}
 	}
 
@@ -113,9 +125,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  zoidberg --resume <session-id|latest>      Resume a session\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg --agent [--channel discord|slack|imessage]  Listen for chat commands (agent mode)\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg setup [config.yaml]               Run the setup wizard\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg report <session-id|latest> [dir]  Generate a report for a session\n\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg report <session-id|latest> [dir]  Generate a report for a session\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg eval [--provider X] [--quick]     Benchmark models and pick the best\n\n")
 		fmt.Fprintf(os.Stderr, "Examples:\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg \"do recon on campuscloud.io and find vulnerabilities on related endpoints\"\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg \"do recon on example.com and find vulnerabilities on related endpoints\"\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"See how far you can get on the Natas CTF at https://overthewire.org/wargames/natas/\"\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"do a network penetration test of 192.168.0.0/24\"\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"review the source code at https://github.com/org/repo for p0/p1 bugs\"\n")

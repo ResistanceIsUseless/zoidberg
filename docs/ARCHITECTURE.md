@@ -393,7 +393,7 @@ type GapAnalysis struct {
 ```
 
 Logic:
-- **Domain target** (e.g., campuscloud.io): prioritize domains → IPs → ports → services → endpoints → technologies → vulnerabilities
+- **Domain target** (e.g., example.com): prioritize domains → IPs → ports → services → endpoints → technologies → vulnerabilities
 - **IP/CIDR target** (e.g., 192.168.0.0/24): skip domain discovery, start with hosts → ports → services
 - **URL target** (e.g., https://overthewire.org/...): start with endpoint enumeration, source analysis
 - **Repo target** (e.g., github.com/org/repo): skip all network tools, start with source files → dependencies → vulnerability patterns
@@ -406,7 +406,7 @@ Target type detection is simple pattern matching: CIDR notation → IP mode, sta
 The cheap LLM receives a minimal prompt assembled by the context builder:
 
 ```
-Target: campuscloud.io
+Target: example.com
 Mode: bounty
 Objective: find vulnerabilities on related endpoints
 
@@ -437,7 +437,7 @@ Total context: ~150-200 tokens. The cheap model's job is mechanical — pick fro
 Fires every N iterations or on stagnation. Receives a richer context:
 
 ```
-Target: campuscloud.io
+Target: example.com
 Mode: bounty
 Objective: find vulnerabilities on related endpoints
 Iteration: 12 of 30
@@ -445,7 +445,7 @@ Iteration: 12 of 30
 Findings summary:
 - 47 domains discovered (subfinder)
 - 12 unique IPs (dnsx)
-- 23 live web endpoints (httpx) — notable: admin.campuscloud.io returns 403, api.campuscloud.io has swagger
+- 23 live web endpoints (httpx) — notable: admin.example.com returns 403, api.example.com has swagger
 - 156 open ports across 12 hosts (nmap) — notable: 3 hosts run Apache 2.4.29 (outdated)
 - 14 technologies detected (httpx headers) — PHP 7.2, Laravel, nginx, CloudFlare on some hosts
 - 2 medium-severity findings (nuclei) — exposed .env on staging, directory listing on docs subdomain
@@ -715,7 +715,7 @@ zoidberg/
 
 ```bash
 # Basic: run with target, auto-detect mode
-./zoidberg --target campuscloud.io
+./zoidberg --target example.com
 
 # CTF mode with specific objective
 ./zoidberg --target https://overthewire.org/wargames/natas/ --mode ctf --objective "progress through levels"
@@ -822,7 +822,7 @@ Expand tool coverage and harden edge cases.
 
 **Context per iteration:** ~200 tokens. Current level, credentials found (list), last page content (compressed).
 
-### 7.2 Bug bounty recon on campuscloud.io
+### 7.2 Bug bounty recon on example.com
 
 **Mode:** bounty | **Target type:** domain
 

@@ -155,6 +155,10 @@ func (r *Router) getOrCreateClient(providerName string) (LLMClient, error) {
 	switch providerName {
 	case "anthropic":
 		client = NewAnthropicClient(provCfg)
+	case "claude":
+		// Claude Code OAuth — reads credentials from ~/.claude/.credentials.json
+		// or macOS Keychain. No API key required in config.
+		client = NewClaudeAuthClient(provCfg)
 	default:
 		// openai, ollama, openrouter, groq, deepseek, lm studio — all OpenAI-compatible
 		client = NewOpenAIClient(providerName, provCfg)
