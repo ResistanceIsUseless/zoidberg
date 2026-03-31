@@ -13,6 +13,12 @@ The intelligence layer analyzes raw tool output for signals that structural pars
 **Requirements:** Go 1.24+, macOS or Linux
 
 ```bash
+go install github.com/ResistanceIsUseless/zoidberg/cmd/zoidberg@latest
+```
+
+Or build from source:
+
+```bash
 git clone https://github.com/ResistanceIsUseless/zoidberg.git
 cd zoidberg
 go build -o zoidberg ./cmd/zoidberg
