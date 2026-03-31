@@ -106,6 +106,18 @@ Design doc: `docs/PARALLEL_SUBAGENT_DESIGN.md` (v3 — intelligence-first)
 - [x] nmap manifest timeout increased from 600s to 900s (`tools/nmap.yaml`)
 - [x] `.gitignore` updated: `*.db-shm`, `*.db-wal`, `.claude/`
 
+### Persistent Status Bar + Model Info Display — Complete
+
+- [x] `StatusBar` struct in `internal/ui/ui.go` — spinning lobster emoji, elapsed/remaining time, color-coded timeout countdown (green >50%, yellow >20%, red <20%)
+- [x] Concurrency-safe: deadlock-free `Stop()`, atomic `Println()` (clears bar → prints → redraws)
+- [x] Status bar states: active tool (name + elapsed + remaining), idle (lobster + iteration + cost + findings)
+- [x] `EventToolSelected` extended with `TimeoutSec` field; emission moved after manifest load in `iteration.go`
+- [x] `Router.GetTierInfo()` method — returns `[]TierInfo{Tier, Provider, Model}` (`internal/llm/client.go`)
+- [x] `ui.ModelInfo()` formatter — sorted table (cheap → smart → parse → alpha) (`internal/ui/ui.go`)
+- [x] Model info displayed at startup in both new-session and resume-session paths (`main.go`)
+- [x] `logEvents()` updated to use `StatusBar.Println()` and update status bar state on all events
+- [x] Build clean, all tests pass
+
 ### Deferred
 
 - [ ] Reflection integration (under-specified)

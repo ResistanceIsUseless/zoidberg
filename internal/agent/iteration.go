@@ -60,11 +60,6 @@ func (a *Agent) executeIteration(
 	}
 
 	result.Tool = decision.Tool
-	a.emit("tool_selected", EventToolSelected{
-		Tool:   decision.Tool,
-		Args:   decision.Args,
-		Reason: decision.Reason,
-	})
 	log.Printf("[agent] Selected: %s — %s", decision.Tool, decision.Reason)
 
 	// ── 2. Guardrail checks ───────────────────────────────────────────
@@ -98,6 +93,14 @@ func (a *Agent) executeIteration(
 		result.SkipReason = fmt.Sprintf("unknown tool: %v", err)
 		return result
 	}
+
+	// Emit tool_selected after manifest load so we can include the timeout budget.
+	a.emit("tool_selected", EventToolSelected{
+		Tool:       decision.Tool,
+		Args:       decision.Args,
+		Reason:     decision.Reason,
+		TimeoutSec: manifest.Timeout,
+	})
 
 	// Ensure target is set.
 	if decision.Args == nil {

@@ -416,3 +416,24 @@ func estimateCost(model string, promptTokens, completionTokens int) float64 {
 
 	return (float64(promptTokens)*r.input + float64(completionTokens)*r.output) / 1_000_000
 }
+
+// TierInfo describes a configured tier for display purposes.
+type TierInfo struct {
+	Tier     string
+	Provider string
+	Model    string
+}
+
+// GetTierInfo returns the provider and model for each configured tier.
+// Used by the CLI startup banner to show which models are in use.
+func (r *Router) GetTierInfo() []TierInfo {
+	var info []TierInfo
+	for name, tc := range r.tiers {
+		info = append(info, TierInfo{
+			Tier:     name,
+			Provider: tc.Provider,
+			Model:    tc.Model,
+		})
+	}
+	return info
+}

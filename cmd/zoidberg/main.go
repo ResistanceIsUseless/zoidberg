@@ -315,6 +315,7 @@ func main() {
 			cfg.Agent.DefaultMode, objective, dbPath, cfg.Tools.Dir,
 			session.Iteration, session.TotalCost, session.TotalTokens,
 			registry.ToolCount()))
+		fmt.Print(tierModelInfo(router))
 		fmt.Println()
 	} else {
 		// New session.
@@ -347,6 +348,9 @@ func main() {
 			fmt.Print(ui.KV("Eval every", fmt.Sprintf("%d iterations", cfg.Agent.SmartEvalInterval)) + "\n")
 			fmt.Print(ui.KV("Stagnation", fmt.Sprintf("%d runs", cfg.Agent.StagnationThreshold)) + "\n")
 		}
+
+		// Show model assignments.
+		fmt.Print(tierModelInfo(router))
 		fmt.Println()
 	}
 
@@ -362,6 +366,7 @@ func main() {
 
 	// Start web UI server or CLI event logger.
 	// Both consume the Events channel, so only one can be active.
+	var statusBar *ui.StatusBar
 	if cfg.WebUI.Enabled {
 		uiSrv := webui.NewServer(db, registry, ag, cfg)
 		uiSrv.SetSession(sessionID)
@@ -369,17 +374,24 @@ func main() {
 		uiSrv.StartAsync(cfg.WebUI.Listen)
 		fmt.Println(ui.KV("Web UI", fmt.Sprintf("http://%s", cfg.WebUI.Listen)))
 	} else {
-		go logEvents(ag.EventsChan())
+		statusBar = ui.NewStatusBar(os.Stderr)
+		statusBar.Start()
+		go logEvents(ag.EventsChan(), statusBar)
 	}
 
 	// Run the agent loop.
 	fmt.Println(ui.StartingLoop(60))
 	if err := ag.Run(ctx, sessionID); err != nil {
+		if statusBar != nil {
+			statusBar.Stop()
+		}
 		if errors.Is(err, context.Canceled) {
 			fmt.Println("\nAgent stopped by user.")
 		} else {
 			log.Fatalf("Agent failed: %v", err)
 		}
+	} else if statusBar != nil {
+		statusBar.Stop()
 	}
 
 	// Print summary.
@@ -529,65 +541,89 @@ func runAgentMode(
 	wg.Wait()
 }
 
+// tierModelInfo builds the model info display from the router's tier config.
+func tierModelInfo(router *llm.Router) string {
+	tiers := router.GetTierInfo()
+	var models []ui.TierModel
+	for _, t := range tiers {
+		models = append(models, ui.TierModel{
+			Tier:     t.Tier,
+			Provider: t.Provider,
+			Model:    t.Model,
+		})
+	}
+	return ui.ModelInfo(models)
+}
+
 // logEvents drains the agent event channel and prints styled output to stdout.
-func logEvents(events chan agent.Event) {
+// It uses the StatusBar for output so that log lines don't interleave with the
+// persistent status bar at the bottom of the terminal.
+func logEvents(events chan agent.Event, sb *ui.StatusBar) {
 	for ev := range events {
 		switch ev.Type {
 		case "iteration_start":
 			if d, ok := ev.Data.(agent.EventIterationStart); ok {
-				fmt.Println(ui.IterationStart(d.Iteration, d.Gap))
+				sb.SetIteration(d.Iteration)
+				sb.Println(ui.IterationStart(d.Iteration, d.Gap))
 			}
 		case "tool_selected":
 			if d, ok := ev.Data.(agent.EventToolSelected); ok {
-				fmt.Println(ui.ToolSelected(d.Tool, d.Reason))
+				sb.SetTool(d.Tool, d.TimeoutSec)
+				sb.Println(ui.ToolSelected(d.Tool, d.Reason))
 			}
 		case "tool_complete":
 			if d, ok := ev.Data.(agent.EventToolComplete); ok {
-				fmt.Println(ui.ToolComplete(d.DurationMs, d.ExitCode))
+				sb.SetIdle()
+				sb.Println(ui.ToolComplete(d.DurationMs, d.ExitCode))
 			}
 		case "tool_timeout":
 			if d, ok := ev.Data.(agent.EventToolTimeout); ok {
-				fmt.Println(ui.ToolTimeout(d.Tool, d.Args, d.TimeoutSec))
+				sb.SetIdle()
+				sb.Println(ui.ToolTimeout(d.Tool, d.Args, d.TimeoutSec))
 			}
 		case "findings_new":
 			if d, ok := ev.Data.(agent.EventFindingsNew); ok {
-				fmt.Println(ui.FindingsNew(d.Count, d.Types))
+				sb.SetFindings(sb.GetFindings() + d.Count)
+				sb.Println(ui.FindingsNew(d.Count, d.Types))
 			}
 		case "signals_detected":
 			if d, ok := ev.Data.(agent.EventSignalsDetected); ok {
-				fmt.Println(ui.SignalsDetected(d.Tool, d.Count))
+				sb.Println(ui.SignalsDetected(d.Tool, d.Count))
 			}
 		case "discovery_actions":
 			if d, ok := ev.Data.(agent.EventDiscoveryActions); ok {
-				fmt.Println(ui.DiscoveryActions(d.Count))
+				sb.Println(ui.DiscoveryActions(d.Count))
 			}
 		case "analysis":
 			if d, ok := ev.Data.(agent.EventAnalysis); ok {
-				fmt.Println(ui.Analysis(d.Done, d.Reason))
+				sb.Println(ui.Analysis(d.Done, d.Reason))
 			}
 		case "cost_update":
 			if d, ok := ev.Data.(agent.EventCostUpdate); ok {
-				fmt.Println(ui.CostUpdate(d.SessionTotal, d.Tokens))
+				sb.SetCost(d.SessionTotal)
+				sb.Println(ui.CostUpdate(d.SessionTotal, d.Tokens))
 			}
 		case "done":
 			if d, ok := ev.Data.(agent.EventDone); ok {
-				fmt.Println(ui.Done(d.Reason, d.Iterations))
+				sb.SetIdle()
+				sb.Println(ui.Done(d.Reason, d.Iterations))
 			}
 		case "error":
 			if d, ok := ev.Data.(agent.EventError); ok {
-				fmt.Println(ui.Error(d.Tool, d.Message))
+				sb.SetIdle()
+				sb.Println(ui.Error(d.Tool, d.Message))
 			}
 		case "warning":
 			if d, ok := ev.Data.(agent.EventWarning); ok {
-				fmt.Println(ui.Warning(d.Tool, d.Message))
+				sb.Println(ui.Warning(d.Tool, d.Message))
 			}
 		case "subagent_spawn":
 			if d, ok := ev.Data.(agent.EventSubAgentSpawn); ok {
-				fmt.Println(ui.SubAgentSpawn(d.AgentID, d.GapType, d.Tools))
+				sb.Println(ui.SubAgentSpawn(d.AgentID, d.GapType, d.Tools))
 			}
 		case "subagent_complete":
 			if d, ok := ev.Data.(agent.EventSubAgentComplete); ok {
-				fmt.Println(ui.SubAgentComplete(d.AgentID, d.GapType, d.StopReason, d.Turns))
+				sb.Println(ui.SubAgentComplete(d.AgentID, d.GapType, d.StopReason, d.Turns))
 			}
 		}
 	}

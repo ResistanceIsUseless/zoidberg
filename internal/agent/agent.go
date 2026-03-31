@@ -35,9 +35,10 @@ type EventIterationStart struct {
 }
 
 type EventToolSelected struct {
-	Tool   string            `json:"tool"`
-	Args   map[string]string `json:"args"`
-	Reason string            `json:"reason"`
+	Tool       string            `json:"tool"`
+	Args       map[string]string `json:"args"`
+	Reason     string            `json:"reason"`
+	TimeoutSec int               `json:"timeout_sec,omitempty"` // manifest timeout budget (0 = unknown)
 }
 
 type EventToolComplete struct {
@@ -384,10 +385,15 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 					}
 					if !dupe {
 						tagged = append(tagged, taggedDecision{decision: dec, gapType: cg.GapType})
+						timeoutSec := 0
+						if m, mErr := a.registry.GetTool(dec.Tool); mErr == nil {
+							timeoutSec = m.Timeout
+						}
 						a.emit("tool_selected", EventToolSelected{
-							Tool:   dec.Tool,
-							Args:   dec.Args,
-							Reason: fmt.Sprintf("concurrent: %s", dec.Reason),
+							Tool:       dec.Tool,
+							Args:       dec.Args,
+							Reason:     fmt.Sprintf("concurrent: %s", dec.Reason),
+							TimeoutSec: timeoutSec,
 						})
 					}
 				}

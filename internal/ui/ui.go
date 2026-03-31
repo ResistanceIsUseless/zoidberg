@@ -399,6 +399,16 @@ var lobsterCycle = []string{
 	"(\\/) (o.o) .",
 }
 
+// Spinning lobster emoji frames for the status bar.
+var lobsterSpinFrames = []string{
+	"🦞",
+	"🦞 .",
+	"🦞 ..",
+	"🦞 ...",
+	"🦞 ..",
+	"🦞 .",
+}
+
 // LobsterFrame returns the current lobster animation frame (for inline use).
 // It cycles based on the current time so callers don't need to track state.
 func LobsterFrame() string {
@@ -474,6 +484,250 @@ func (s *Spinner) Stop() {
 	s.running = false
 	close(s.stop)
 	<-s.stopped
+}
+
+// ── Status bar ─────────────────────────────────────────────────────────────
+// Persistent bottom-of-terminal status bar showing a spinning lobster emoji,
+// current tool, elapsed time, and timeout countdown.
+//
+// The status bar uses carriage return (\r) to overwrite itself in place.
+// Before printing normal output, call StatusBar.Clear() to wipe the bar,
+// print the output, then the bar redraws on the next tick.
+
+// StatusBarStyle defines the look of the status bar background.
+var StatusBarStyle = lipgloss.NewStyle().
+	Foreground(colorWhite).
+	Background(lipgloss.Color("#1E293B")). // dark slate
+	Padding(0, 1)
+
+// StatusBar is a persistent status line at the bottom of terminal output.
+// It shows a spinning lobster emoji, the current running tool, elapsed time,
+// and timeout countdown when a tool is executing.
+type StatusBar struct {
+	w       io.Writer
+	mu      sync.Mutex
+	stop    chan struct{}
+	stopped chan struct{}
+	running bool
+
+	// Current state (protected by mu).
+	tool       string
+	timeoutSec int
+	startedAt  time.Time
+	active     bool // true when a tool is running
+	iteration  int
+	cost       float64
+	findings   int
+	lastLine   string // last rendered line, for clearing
+}
+
+// NewStatusBar creates a status bar writing to the given writer.
+func NewStatusBar(w io.Writer) *StatusBar {
+	if w == nil {
+		w = os.Stderr
+	}
+	return &StatusBar{w: w}
+}
+
+// Start begins the status bar update loop.
+func (sb *StatusBar) Start() {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	if sb.running {
+		return
+	}
+	sb.running = true
+	sb.stop = make(chan struct{})
+	sb.stopped = make(chan struct{})
+
+	go func() {
+		defer close(sb.stopped)
+		tick := time.NewTicker(200 * time.Millisecond)
+		defer tick.Stop()
+
+		frame := 0
+		for {
+			select {
+			case <-sb.stop:
+				sb.mu.Lock()
+				sb.clearLine()
+				sb.mu.Unlock()
+				return
+			case <-tick.C:
+				sb.render(frame)
+				frame++
+			}
+		}
+	}()
+}
+
+// Stop halts the status bar.
+func (sb *StatusBar) Stop() {
+	sb.mu.Lock()
+	if !sb.running {
+		sb.mu.Unlock()
+		return
+	}
+	sb.running = false
+	close(sb.stop)
+	sb.mu.Unlock()
+	// Wait outside the lock — the goroutine needs the lock to clear the line.
+	<-sb.stopped
+}
+
+// Clear wipes the status bar line. Call this before printing normal output
+// to prevent the status bar from interleaving with log lines.
+func (sb *StatusBar) Clear() {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	sb.clearLine()
+}
+
+// Println clears the status bar, prints the message, then lets the bar redraw.
+// Use this instead of fmt.Println when the status bar is active.
+func (sb *StatusBar) Println(msg string) {
+	sb.mu.Lock()
+	sb.clearLine()
+	fmt.Fprintln(sb.w, msg)
+	sb.mu.Unlock()
+}
+
+// SetTool updates the status bar to show an active tool execution.
+func (sb *StatusBar) SetTool(tool string, timeoutSec int) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	sb.tool = tool
+	sb.timeoutSec = timeoutSec
+	sb.startedAt = time.Now()
+	sb.active = true
+}
+
+// SetIdle clears the active tool — bar shows idle state.
+func (sb *StatusBar) SetIdle() {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	sb.active = false
+	sb.tool = ""
+	sb.timeoutSec = 0
+}
+
+// SetIteration updates the current iteration number.
+func (sb *StatusBar) SetIteration(iter int) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	sb.iteration = iter
+}
+
+// SetCost updates the cumulative cost display.
+func (sb *StatusBar) SetCost(cost float64) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	sb.cost = cost
+}
+
+// SetFindings updates the total findings count.
+func (sb *StatusBar) SetFindings(count int) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	sb.findings = count
+}
+
+// GetFindings returns the current total findings count.
+func (sb *StatusBar) GetFindings() int {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	return sb.findings
+}
+
+// render draws the current status bar state. Called by the ticker goroutine.
+func (sb *StatusBar) render(frame int) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+
+	lobster := lobsterSpinFrames[frame%len(lobsterSpinFrames)]
+
+	var content string
+	if sb.active {
+		elapsed := time.Since(sb.startedAt).Truncate(time.Second)
+		elapsedStr := formatDuration(elapsed)
+
+		if sb.timeoutSec > 0 {
+			remaining := time.Duration(sb.timeoutSec)*time.Second - elapsed
+			if remaining < 0 {
+				remaining = 0
+			}
+			remainStr := formatDuration(remaining)
+
+			// Color the remaining time: green > 50%, yellow > 20%, red otherwise
+			pct := float64(remaining) / float64(time.Duration(sb.timeoutSec)*time.Second)
+			var remainStyled string
+			switch {
+			case pct > 0.5:
+				remainStyled = lipgloss.NewStyle().Foreground(colorSeafoam).Render(remainStr)
+			case pct > 0.2:
+				remainStyled = lipgloss.NewStyle().Foreground(colorSand).Render(remainStr)
+			default:
+				remainStyled = lipgloss.NewStyle().Foreground(colorCoral).Bold(true).Render(remainStr)
+			}
+
+			content = fmt.Sprintf("%s  %s  %s elapsed  %s remaining  iter %d  $%.4f  %d findings",
+				lobster,
+				lipgloss.NewStyle().Foreground(colorClaw).Bold(true).Render(sb.tool),
+				lipgloss.NewStyle().Foreground(colorInk).Render(elapsedStr),
+				remainStyled,
+				sb.iteration,
+				sb.cost,
+				sb.findings,
+			)
+		} else {
+			content = fmt.Sprintf("%s  %s  %s elapsed  iter %d  $%.4f  %d findings",
+				lobster,
+				lipgloss.NewStyle().Foreground(colorClaw).Bold(true).Render(sb.tool),
+				lipgloss.NewStyle().Foreground(colorInk).Render(elapsedStr),
+				sb.iteration,
+				sb.cost,
+				sb.findings,
+			)
+		}
+	} else {
+		content = fmt.Sprintf("%s  idle  iter %d  $%.4f  %d findings",
+			lobster,
+			sb.iteration,
+			sb.cost,
+			sb.findings,
+		)
+	}
+
+	line := StatusBarStyle.Render(content)
+
+	// Overwrite the current line.
+	fmt.Fprintf(sb.w, "\r%s", line)
+	// Pad with spaces to clear any leftover characters from a longer previous render.
+	if len(line) < len(sb.lastLine) {
+		fmt.Fprintf(sb.w, "%s", strings.Repeat(" ", len(sb.lastLine)-len(line)))
+	}
+	sb.lastLine = line
+}
+
+// clearLine wipes the status bar. Caller must hold sb.mu.
+func (sb *StatusBar) clearLine() {
+	if sb.lastLine != "" {
+		// Overwrite with spaces and return to start of line.
+		fmt.Fprintf(sb.w, "\r%s\r", strings.Repeat(" ", len(sb.lastLine)+4))
+		sb.lastLine = ""
+	}
+}
+
+// formatDuration formats a duration as "Xm Ys" or "Xs" for the status bar.
+func formatDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	s := int(d.Seconds())
+	if s >= 60 {
+		return fmt.Sprintf("%dm%ds", s/60, s%60)
+	}
+	return fmt.Sprintf("%ds", s)
 }
 
 // ── Eval table helpers ─────────────────────────────────────────────────────
@@ -604,4 +858,53 @@ func AgentModeInfo(version string) string {
 // StartingLoop formats the "Starting agent loop..." line with divider.
 func StartingLoop(width int) string {
 	return HeaderStyle.Render("Starting agent loop...") + "\n" + Divider(width)
+}
+
+// ── Model info ─────────────────────────────────────────────────────────────
+
+// TierModel holds display info for a single LLM tier.
+type TierModel struct {
+	Tier     string
+	Provider string
+	Model    string
+}
+
+// ModelInfo formats the LLM tier/model table for the startup banner.
+// Shows which provider+model is assigned to each tier (cheap, smart, etc.).
+func ModelInfo(tiers []TierModel) string {
+	if len(tiers) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString(HeaderStyle.Render("Models") + "\n")
+
+	// Sort tiers for stable output: cheap first, then smart, then alphabetical.
+	tierOrder := map[string]int{"cheap": 0, "smart": 1, "parse": 2}
+	sorted := make([]TierModel, len(tiers))
+	copy(sorted, tiers)
+	for i := 0; i < len(sorted); i++ {
+		for j := i + 1; j < len(sorted); j++ {
+			oi, oki := tierOrder[sorted[i].Tier]
+			oj, okj := tierOrder[sorted[j].Tier]
+			if !oki {
+				oi = 99
+			}
+			if !okj {
+				oj = 99
+			}
+			if oi > oj || (oi == oj && sorted[i].Tier > sorted[j].Tier) {
+				sorted[i], sorted[j] = sorted[j], sorted[i]
+			}
+		}
+	}
+
+	for _, t := range sorted {
+		tierLabel := lipgloss.NewStyle().Foreground(colorOcean).Width(8).Render(t.Tier)
+		provider := lipgloss.NewStyle().Foreground(colorInk).Render(t.Provider + "/")
+		model := lipgloss.NewStyle().Foreground(colorWhite).Bold(true).Render(t.Model)
+		b.WriteString(fmt.Sprintf("  %s %s%s\n", tierLabel, provider, model))
+	}
+
+	return b.String()
 }
