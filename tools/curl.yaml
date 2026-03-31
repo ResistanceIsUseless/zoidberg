@@ -2,7 +2,7 @@
 name: curl
 description: "Raw HTTP client — fetch pages, follow redirects, inspect headers and body. Essential for CTF challenges, auth testing, and manual HTTP probing. Supports Basic auth (-u user:pass), custom headers (-H), cookies, and verbose output."
 install: ""  # curl is pre-installed on all systems
-command: "curl -s -L --max-time 30 {flags} {target}"
+command: "curl -v -L --max-time 30 {flags} {target}"
 timeout: 60
 
 requires: []   # can run against any target with no prior findings
@@ -33,8 +33,8 @@ presets:
     flags: "-s -L -v"
     description: "Use with -u user:pass flag in flags arg for Basic auth"
   ctf:
-    flags: "-s -L -v -c /tmp/cookies.txt -b /tmp/cookies.txt --compressed"
-    description: "CTF mode: verbose, follow redirects, maintain cookie jar"
+    flags: "-L -c /tmp/cookies.txt -b /tmp/cookies.txt --compressed"
+    description: "CTF mode: follow redirects, maintain cookie jar (use verbose separately for headers)"
 
 parsing:
   format: "raw"
@@ -48,8 +48,8 @@ parsing:
           entity_type: "raw"
 
         - name: "password_hints"
-          pattern: '(?i)(password|passwd|pass|pwd|secret|flag|key)\s*[:=]\s*["\x27]?([^\s"\x27<>]{6,})'
-          entity_type: "secret"
+          pattern: '(?i)(?:password|passwd|pass|pwd|secret|flag|key)\s*[:=]\s*["\x27]?([^\s"\x27<>]{6,})'
+          entity_type: "credential"
 
         - name: "base64_encoded"
           pattern: '[A-Za-z0-9+/]{20,}={0,2}'
@@ -69,7 +69,7 @@ parsing:
 
   llm_review:
     enabled: true
-    trigger: "always"
+    trigger: "on_new_entity_types"
     sample_strategy: "full"
     sample_size: 4000
     prompt: |

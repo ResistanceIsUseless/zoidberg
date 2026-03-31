@@ -16,7 +16,7 @@ llm:
       provider: claude
       model: "claude-haiku-4-5"
       max_tokens: 1024
-      temperature: 0.3
+      temperature: 0.5
     smart:
       provider: claude
       model: "claude-sonnet-4-5"

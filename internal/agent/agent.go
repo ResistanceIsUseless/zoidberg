@@ -570,19 +570,24 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 // ── LLM interactions ───────────────────────────────────────────────────────
 
 // selectTool asks the LLM to freely choose the best next action.
-// The LLM sees ALL available (non-blacklisted) tools, not just gap-filtered
+// The LLM sees ALL available (non-blacklisted, non-exhausted) tools, not just gap-filtered
 // ones. The gap is provided as a soft hint. This mirrors how OpenCode/Goose
 // work — the model has full agency over what to do next.
 func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *GapAnalysis) (*ToolDecision, error) {
-	// Build the full set of non-blacklisted tools.
+	// Build the full set of non-blacklisted, non-exhausted tools.
 	// We use gap as a hint but show all tools — exhaustion is per-gap, so a
 	// tool exhausted for one gap may still be useful for another.
 	allTools := a.registry.ListTools()
 	var available []tools.ToolSummary
 	for _, ts := range allTools {
-		if !a.failTracker.IsBlacklisted(ts.Name) {
-			available = append(available, ts)
+		if a.failTracker.IsBlacklisted(ts.Name) {
+			continue
 		}
+		// Filter out tools exhausted for the current gap type (if any).
+		if gap != nil && a.yieldTracker.IsExhausted(ts.Name, gap.GapType) {
+			continue
+		}
+		available = append(available, ts)
 	}
 	if len(available) == 0 {
 		return nil, fmt.Errorf("all tools are blacklisted or exhausted")

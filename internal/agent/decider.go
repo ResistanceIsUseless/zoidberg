@@ -81,10 +81,10 @@ var bountyChains = map[TargetType][]string{
 // reaches "vulnerability" fast and pivots via the smart LLM analysis prompt
 // rather than mechanically filling every entity type.
 var ctfChains = map[TargetType][]string{
-	TargetDomain: {"domain", "endpoint", "vulnerability", "credential", "secret", "exposure"},
-	TargetIP:     {"ip", "port", "service", "vulnerability", "credential", "secret", "exposure"},
-	TargetURL:    {"endpoint", "vulnerability", "credential", "secret", "exposure", "source_file"},
-	TargetRepo:   {"source_file", "secret", "credential", "vulnerability", "exposure"},
+	TargetDomain: {"domain", "raw", "endpoint", "credential", "secret", "vulnerability", "exposure"},
+	TargetIP:     {"ip", "raw", "port", "service", "credential", "secret", "vulnerability", "exposure"},
+	TargetURL:    {"raw", "endpoint", "credential", "secret", "vulnerability", "exposure", "source_file"},
+	TargetRepo:   {"source_file", "raw", "secret", "credential", "vulnerability", "exposure"},
 }
 
 // chainsForMode returns the priority chain map appropriate for the given mode.
