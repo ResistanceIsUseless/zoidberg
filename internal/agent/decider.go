@@ -76,6 +76,17 @@ var bountyChains = map[TargetType][]string{
 	TargetRepo:   {"source_file", "dependency", "secret", "vulnerability", "credential", "exposure"},
 }
 
+// ctfChains are intentionally flat and broad — CTF challenges span arbitrary
+// techniques and aren't strictly ordered. The chain is short so the agent
+// reaches "vulnerability" fast and pivots via the smart LLM analysis prompt
+// rather than mechanically filling every entity type.
+var ctfChains = map[TargetType][]string{
+	TargetDomain: {"domain", "endpoint", "vulnerability", "credential", "secret", "exposure"},
+	TargetIP:     {"ip", "port", "service", "vulnerability", "credential", "secret", "exposure"},
+	TargetURL:    {"endpoint", "vulnerability", "credential", "secret", "exposure", "source_file"},
+	TargetRepo:   {"source_file", "secret", "credential", "vulnerability", "exposure"},
+}
+
 // chainsForMode returns the priority chain map appropriate for the given mode.
 func chainsForMode(mode string) map[TargetType][]string {
 	switch mode {
@@ -83,6 +94,8 @@ func chainsForMode(mode string) map[TargetType][]string {
 		return pentestChains
 	case "bounty":
 		return bountyChains
+	case "ctf":
+		return ctfChains
 	default:
 		return priorityChains
 	}

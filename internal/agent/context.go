@@ -205,102 +205,144 @@ func (cb *ContextBuilder) Build(session *store.Session) (*AgentContext, error) {
 	return ctx, nil
 }
 
-// modeStrategy returns a short strategy hint for the current mode.
+// modeStrategy returns a detailed strategy hint for the current mode.
 func modeStrategy(mode string) string {
 	switch mode {
 	case "pentest":
-		return "STRATEGY: Prioritize exploitation depth. Use vuln/pentest presets. Chain findings toward credentials and access vectors."
+		return `MODE: pentest
+GOAL: Demonstrate real access. Enumeration alone is not success.
+- Every open port is an attack vector — enumerate services, find CVEs, attempt exploitation
+- Chain findings: service version → known vuln → credential spray → access verification
+- When creds are found, use them immediately on related services
+- Use vuln/pentest/full presets — never quick/standard
+- Pivot: if one path stalls, try another (web → SSH, SMB → RCE, SNMP → creds)
+- Stop only when you have demonstrated access OR exhausted all viable paths`
 	case "bounty":
-		return "STRATEGY: Balance breadth and proof-of-concept depth. Focus on high/critical severity findings with exploitability evidence."
+		return `MODE: bounty
+GOAL: Find exploitable, high-impact vulnerabilities with proof-of-concept.
+- Breadth first: full subdomain + endpoint enumeration before going deep on any single target
+- Then depth: injection (SQLi, XSS, SSTI, SSRF, XXE), auth bypass, IDOR, sensitive exposure
+- Every finding must be validated — theoretical vulns don't pay out
+- Focus on high/critical severity, not informational
+- Chain: subdomain → live hosts → endpoint crawl → targeted vuln scan → PoC`
 	case "ctf":
-		return "STRATEGY: Focus on the specific objective. Try creative and unconventional approaches."
+		return `MODE: ctf
+GOAL: Solve the challenge. The answer is usually hidden, not scanned.
+- THINK FIRST: what type of challenge is this? Web? Crypto? Forensics? Enumeration?
+- For web CTFs: read page source, check comments, headers, cookies, robots.txt first
+- Look for: hidden fields, commented-out code, backup files (.bak/.old/~), /source, /.git
+- Try auth bypasses before brute force: SQLi, empty creds, admin/admin, cookie manipulation
+- Use ffuf with CTF-specific wordlists, not corporate infra wordlists
+- Each level/flag unlocks the next — record credentials and use them on next level URLs
+- Do NOT run broad passive scans — go direct, be creative, think laterally`
 	default:
-		return "STRATEGY: Prioritize breadth of coverage. Map the full attack surface."
+		return `MODE: recon
+GOAL: Comprehensive attack surface mapping.
+- Breadth over depth: enumerate everything before drilling into specifics
+- Passive tools first (subfinder, waybackurls), then active (nmap, httpx, nuclei)
+- Use quick/standard presets — cover all targets before deep scanning any one
+- Stop when all entity types in the chain have adequate coverage`
 	}
 }
 
 // ── Prompt formatters ──────────────────────────────────────────────────────
 
-// FormatToolSelect renders the context for the cheap LLM tool selection
-// prompt. Budget: ~200 tokens.
+// FormatToolSelect renders the full context for the LLM to freely decide
+// the next action. The LLM sees everything and picks from ALL tools.
+// The gap is a hint, not a constraint — the LLM can ignore it.
 func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tools.ToolSummary) string {
 	var b strings.Builder
 
+	// --- Situation ---
 	fmt.Fprintf(&b, "Target: %s\n", ac.Target)
 	fmt.Fprintf(&b, "Mode: %s\n", ac.Mode)
-	fmt.Fprintf(&b, "Objective: %s\n\n", ac.Objective)
+	fmt.Fprintf(&b, "Objective: %s\n", ac.Objective)
+	fmt.Fprintf(&b, "Iteration: %d", ac.Iteration)
+	if ac.MaxIter > 0 {
+		fmt.Fprintf(&b, " of %d", ac.MaxIter)
+	}
+	b.WriteString("\n\n")
 
+	// --- Mode strategy ---
 	fmt.Fprintf(&b, "%s\n\n", modeStrategy(ac.Mode))
 
-	// Entity counts.
-	b.WriteString("Current findings:\n")
+	// --- What we know so far ---
+	b.WriteString("Findings so far:\n")
 	if len(ac.EntityCounts) == 0 {
-		b.WriteString("- (none yet)\n")
+		b.WriteString("  (none yet)\n")
 	} else {
 		types := sortedKeys(ac.EntityCounts)
 		for _, t := range types {
-			fmt.Fprintf(&b, "- %s: %d\n", t, ac.EntityCounts[t])
+			notable := ac.NotableItems[t]
+			if len(notable) == 0 {
+				fmt.Fprintf(&b, "  %s: %d\n", t, ac.EntityCounts[t])
+			} else {
+				notes := make([]string, 0, len(notable))
+				for _, n := range notable {
+					if n.Note != "" {
+						notes = append(notes, n.Note)
+					} else {
+						notes = append(notes, n.Value)
+					}
+				}
+				fmt.Fprintf(&b, "  %s: %d — e.g. %s\n", t, ac.EntityCounts[t], strings.Join(notes, "; "))
+			}
 		}
 	}
 
-	// Severity breakdown.
+	// Severity.
 	if len(ac.SeverityCounts) > 0 {
 		var sevParts []string
-		for _, sev := range []string{"critical", "high", "medium", "low", "info"} {
+		for _, sev := range []string{"critical", "high", "medium", "low"} {
 			if count, ok := ac.SeverityCounts[sev]; ok && count > 0 {
 				sevParts = append(sevParts, fmt.Sprintf("%d %s", count, sev))
 			}
 		}
 		if len(sevParts) > 0 {
-			fmt.Fprintf(&b, "\nVulnerability severity: %s\n", strings.Join(sevParts, ", "))
+			fmt.Fprintf(&b, "  vulns: %s\n", strings.Join(sevParts, ", "))
 		}
 	}
+	b.WriteString("\n")
 
-	// Gap hint.
-	if gap != nil {
-		fmt.Fprintf(&b, "\nGap: %s — %s\n", gap.GapType, gap.Reason)
-	}
-
-	// Available tools for this gap.
-	b.WriteString("\nAvailable tools for this gap:\n")
-	for _, t := range availableTools {
-		if len(t.Presets) > 0 {
-			fmt.Fprintf(&b, "- %s: %s [presets: %s]\n", t.Name, t.Description, strings.Join(t.Presets, ", "))
-		} else {
-			fmt.Fprintf(&b, "- %s: %s\n", t.Name, t.Description)
-		}
-	}
-
-	// Last tool summary.
-	if ac.LastToolRun != nil {
-		fmt.Fprintf(&b, "\nLast tool run: %s found %d new finding(s)\n",
-			ac.LastToolRun.Tool, ac.LastToolRun.NewFindings)
-	}
-
-	// Recent run history (helps LLM avoid repeating zero-yield tools).
-	if len(ac.RecentRuns) > 1 {
-		b.WriteString("\nRecent run history (newest last):\n")
+	// --- Tool run history ---
+	if len(ac.RecentRuns) > 0 {
+		b.WriteString("Recent tool runs (newest last):\n")
 		for _, r := range ac.RecentRuns {
-			status := "ok"
+			status := "✓"
 			if r.ExitCode != 0 {
 				status = fmt.Sprintf("exit=%d", r.ExitCode)
 			}
-			fmt.Fprintf(&b, "- %s: %d findings (%s)\n", r.Tool, r.Findings, status)
+			fmt.Fprintf(&b, "  %s → %d findings (%s)\n", r.Tool, r.Findings, status)
 		}
+		b.WriteString("\n")
 	}
 
-	// Yield trend summary (helps LLM recognize diminishing returns).
-	if ac.YieldSummary != "" {
-		fmt.Fprintf(&b, "\n%s\n", ac.YieldSummary)
-	}
-
-	// Stagnation warning.
+	// --- Stagnation / yield ---
 	if ac.Stagnation {
-		fmt.Fprintf(&b, "\nWARNING: Last %d tools found 0 new entities. Pick a DIFFERENT tool or approach.\n", ac.StagnationRun)
+		fmt.Fprintf(&b, "⚠ STAGNATION: last %d runs found nothing new. Change approach.\n\n", ac.StagnationRun)
+	}
+	if ac.YieldSummary != "" {
+		fmt.Fprintf(&b, "%s\n\n", ac.YieldSummary)
 	}
 
-	b.WriteString("\nSelect the next tool and arguments. Respond as JSON:\n")
-	b.WriteString(`{"tool": "...", "args": {"target": "..."}, "reason": "..."}`)
+	// --- Gap hint (soft suggestion, not a constraint) ---
+	if gap != nil {
+		fmt.Fprintf(&b, "Suggested next gap: %s (%s)\n", gap.GapType, gap.Reason)
+		fmt.Fprintf(&b, "Tools suggested for this gap: %s\n\n", strings.Join(gap.Available, ", "))
+	}
+
+	// --- All available tools (LLM can pick any of them) ---
+	b.WriteString("All available tools:\n")
+	for _, t := range ac.ToolIndex {
+		fmt.Fprintf(&b, "  %s — %s\n", t.Name, t.Description)
+	}
+	b.WriteString("\n")
+
+	// --- Instruction ---
+	b.WriteString("Decide the single best next action given the situation above.\n")
+	b.WriteString("You may choose any tool — you are not limited to the suggested gap.\n")
+	b.WriteString("Respond ONLY as JSON:\n")
+	b.WriteString(`{"tool": "<name>", "args": {"target": "<value>", "preset": "<preset>", "flags": "<extra flags>"}, "reason": "<one sentence>"}`)
 	b.WriteString("\n")
 
 	return b.String()

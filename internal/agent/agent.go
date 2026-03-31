@@ -569,30 +569,36 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 
 // ── LLM interactions ───────────────────────────────────────────────────────
 
-// selectTool asks the cheap LLM to pick the next tool from the gap's
-// pre-filtered available list (which already excludes blacklisted tools).
+// selectTool asks the LLM to freely choose the best next action.
+// The LLM sees ALL available (non-blacklisted) tools, not just gap-filtered
+// ones. The gap is provided as a soft hint. This mirrors how OpenCode/Goose
+// work — the model has full agency over what to do next.
 func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *GapAnalysis) (*ToolDecision, error) {
-	// Get full ToolSummary data from registry, then filter to only include
-	// tools in gap.Available (which has already been blacklist-filtered).
-	allForGap := a.registry.ToolsForGap(gap.GapType)
-	allowedSet := make(map[string]bool, len(gap.Available))
-	for _, name := range gap.Available {
-		allowedSet[strings.ToLower(name)] = true
-	}
+	// Build the full set of non-blacklisted tools.
+	// We use gap as a hint but show all tools — exhaustion is per-gap, so a
+	// tool exhausted for one gap may still be useful for another.
+	allTools := a.registry.ListTools()
 	var available []tools.ToolSummary
-	for _, ts := range allForGap {
-		if allowedSet[strings.ToLower(ts.Name)] {
+	for _, ts := range allTools {
+		if !a.failTracker.IsBlacklisted(ts.Name) {
 			available = append(available, ts)
 		}
 	}
 	if len(available) == 0 {
-		return nil, fmt.Errorf("no tools available for gap %q", gap.GapType)
+		return nil, fmt.Errorf("all tools are blacklisted or exhausted")
 	}
 
+	// Build a full set of available tool names for validation.
+	allowedSet := make(map[string]bool, len(available))
+	for _, ts := range available {
+		allowedSet[strings.ToLower(ts.Name)] = true
+	}
+
+	// Gap tools are hints — mark them in the context but don't restrict selection.
 	prompt := agentCtx.FormatToolSelect(gap, available)
 
 	systemPrompt := a.loadPrompt("tool_select.md",
-		"You are an autonomous security reconnaissance agent. Select the best tool for the current gap. Respond only with valid JSON.")
+		"You are an autonomous offensive security agent. Decide the best next action given the full situation. Respond only with valid JSON.")
 
 	messages := []llm.Message{
 		{Role: "system", Content: systemPrompt},
@@ -604,21 +610,31 @@ func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *Gap
 		return nil, fmt.Errorf("cheap LLM: %w", err)
 	}
 
-	// Validate the selected tool is in the available (blacklist-filtered) list.
-	found := false
-	for _, t := range available {
-		if strings.EqualFold(t.Name, decision.Tool) {
-			decision.Tool = t.Name // normalize case
-			found = true
+	// Validate the selected tool exists and is not blacklisted.
+	if !allowedSet[strings.ToLower(decision.Tool)] {
+		// LLM hallucinated or picked a blacklisted tool — fall back to gap tools.
+		for _, ts := range available {
+			for _, gapTool := range gap.Available {
+				if strings.EqualFold(ts.Name, gapTool) {
+					log.Printf("[agent] LLM selected unavailable tool %q — falling back to gap tool %q", decision.Tool, ts.Name)
+					decision.Tool = ts.Name
+					decision.Reason = fmt.Sprintf("(fallback from %q) %s", decision.Tool, decision.Reason)
+					goto validated
+				}
+			}
+		}
+		return nil, fmt.Errorf("LLM selected tool %q which is not available", decision.Tool)
+	}
+
+	// Normalize casing to match registry name.
+	for _, ts := range available {
+		if strings.EqualFold(ts.Name, decision.Tool) {
+			decision.Tool = ts.Name
 			break
 		}
 	}
-	if !found {
-		// LLM picked a tool not in the available list — return error instead of
-		// silently falling back, which could mask blacklist bypass issues.
-		return nil, fmt.Errorf("LLM selected tool %q which is not in the available set for gap %q", decision.Tool, gap.GapType)
-	}
 
+validated:
 	return &decision, nil
 }
 

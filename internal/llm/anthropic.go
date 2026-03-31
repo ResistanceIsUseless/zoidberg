@@ -63,6 +63,7 @@ type anthropicContent struct {
 }
 
 type anthropicTool struct {
+	Type        string `json:"type"` // "custom" for user-defined tools
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	InputSchema Schema `json:"input_schema"`
@@ -135,9 +136,11 @@ func (c *AnthropicClient) Complete(ctx context.Context, req CompletionRequest) (
 	}
 
 	// Convert tools to Anthropic format.
+	// Anthropic requires type: "custom" for user-defined tools.
 	var tools []anthropicTool
 	for _, t := range req.Tools {
 		tools = append(tools, anthropicTool{
+			Type:        "custom",
 			Name:        t.Function.Name,
 			Description: t.Function.Description,
 			InputSchema: t.Function.Parameters,

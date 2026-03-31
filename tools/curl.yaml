@@ -1,0 +1,85 @@
+# tools/curl.yaml
+name: curl
+description: "Raw HTTP client — fetch pages, follow redirects, inspect headers and body. Essential for CTF challenges, auth testing, and manual HTTP probing. Supports Basic auth (-u user:pass), custom headers (-H), cookies, and verbose output."
+install: ""  # curl is pre-installed on all systems
+command: "curl -s -L --max-time 30 {flags} {target}"
+timeout: 60
+
+requires: []   # can run against any target with no prior findings
+
+produces:
+  - endpoint
+  - raw
+  - secret
+  - credential
+  - technology
+
+tags: [web, http, ctf, recon, pentest]
+
+presets:
+  basic:
+    flags: "-s -L"
+    description: "Silent fetch with redirect following"
+  verbose:
+    flags: "-v -L"
+    description: "Verbose output including request/response headers"
+  headers:
+    flags: "-I -L"
+    description: "Headers only (HEAD request)"
+  source:
+    flags: "-s -L --compressed"
+    description: "Fetch full page source with compression support"
+  auth:
+    flags: "-s -L -v"
+    description: "Use with -u user:pass flag in flags arg for Basic auth"
+  ctf:
+    flags: "-s -L -v -c /tmp/cookies.txt -b /tmp/cookies.txt --compressed"
+    description: "CTF mode: verbose, follow redirects, maintain cookie jar"
+
+parsing:
+  format: "raw"
+
+  extractors:
+    passwords_in_comments:
+      enabled: true
+      custom:
+        - name: "html_comments"
+          pattern: '<!--.*?-->'
+          entity_type: "raw"
+
+        - name: "password_hints"
+          pattern: '(?i)(password|passwd|pass|pwd|secret|flag|key)\s*[:=]\s*["\x27]?([^\s"\x27<>]{6,})'
+          entity_type: "secret"
+
+        - name: "base64_encoded"
+          pattern: '[A-Za-z0-9+/]{20,}={0,2}'
+          entity_type: "raw"
+
+        - name: "urls_in_body"
+          pattern: 'https?://[^\s"<>]+'
+          entity_type: "endpoint"
+
+        - name: "header_server"
+          pattern: '(?i)< [Ss]erver:\s*(.+)'
+          entity_type: "technology"
+
+        - name: "set_cookie"
+          pattern: '(?i)< [Ss]et-[Cc]ookie:\s*(.+)'
+          entity_type: "raw"
+
+  llm_review:
+    enabled: true
+    trigger: "always"
+    sample_strategy: "full"
+    sample_size: 4000
+    prompt: |
+      This is the raw output from a curl request (may include headers and body).
+      Look for:
+      - Passwords, flags, or secrets hidden in HTML comments (<!-- ... -->)
+      - Credentials or hints in page content
+      - Interesting response headers (Server, X-Powered-By, Set-Cookie, custom headers)
+      - Hidden form fields or JavaScript variables with sensitive values
+      - Base64 or other encoded strings that could be credentials
+      - References to backup files, source files, or hidden paths
+      - Any information that could help progress a CTF challenge
+      Report all interesting findings, including their exact values.

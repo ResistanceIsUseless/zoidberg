@@ -75,17 +75,24 @@ func defaultGuardrails() []Guardrail {
 			Severity: "medium",
 		},
 		{
-			Name: "no_credentials_in_args",
+			// Block long high-entropy secrets (API keys, tokens) from being
+			// passed as tool arguments — these likely indicate misconfiguration.
+			// Legitimate HTTP Basic Auth (-u user:pass) and header flags are
+			// allowed since they are required for authenticated testing.
+			Name: "no_secret_leakage",
 			Check: func(d *ToolDecision) (bool, string) {
-				credKeywords := []string{
-					"password", "passwd", "secret", "token", "api_key",
-					"apikey", "auth", "bearer", "credential",
+				// Patterns that suggest raw API keys / bearer tokens being
+				// accidentally injected into tool args (not user:pass auth).
+				secretPatterns := []string{
+					"sk-ant-", "sk-or-", "gsk_", "nvapi-", // known API key prefixes
+					"eyJhbGci",     // JWT header base64
+					"AKIA", "ASIA", // AWS access keys
+					"ghp_", "gho_", "ghu_", "ghs_", "ghr_", // GitHub tokens
 				}
 				for _, arg := range d.Args {
-					argLower := strings.ToLower(arg)
-					for _, kw := range credKeywords {
-						if strings.Contains(argLower, kw) && len(arg) > 5 {
-							return false, "potential credential detected in arguments"
+					for _, pattern := range secretPatterns {
+						if strings.Contains(arg, pattern) {
+							return false, fmt.Sprintf("potential secret/token detected in arguments (pattern: %s)", pattern)
 						}
 					}
 				}

@@ -38,14 +38,31 @@ func completeViaFunctionCall[T any](ctx context.Context, router *Router, client 
 	// Generate a schema from the type T using reflection.
 	schema := schemaFor[T]()
 
+	// Anthropic (and most providers) require function parameters to be an
+	// object schema at the top level. If the generated schema is an array
+	// (e.g. T = []SomeStruct), wrap it in an object with a single "items" field.
+	topSchema := schema
+	isWrapped := false
+	if schema.Type == "array" {
+		topSchema = Schema{
+			Type: "object",
+			Properties: map[string]Schema{
+				"items": schema,
+			},
+			Required: []string{"items"},
+		}
+		isWrapped = true
+	}
+
 	toolDef := ToolDef{
 		Type: "function",
 		Function: FunctionDef{
 			Name:        "respond",
 			Description: "Provide your structured response",
-			Parameters:  schema,
+			Parameters:  topSchema,
 		},
 	}
+	_ = isWrapped // used below when parsing
 
 	req := CompletionRequest{
 		Model:       model,
@@ -71,9 +88,24 @@ func completeViaFunctionCall[T any](ctx context.Context, router *Router, client 
 		return parseJSONContent[T](resp.Content)
 	}
 
+	argsJSON := resp.ToolCalls[0].Function.Arguments
+
+	// If we wrapped an array schema in an object, unwrap before parsing.
+	if isWrapped {
+		var wrapper struct {
+			Items json.RawMessage `json:"items"`
+		}
+		if err := json.Unmarshal([]byte(argsJSON), &wrapper); err == nil && len(wrapper.Items) > 0 {
+			argsJSON = string(wrapper.Items)
+		}
+	}
+
 	var result T
-	if err := json.Unmarshal([]byte(resp.ToolCalls[0].Function.Arguments), &result); err != nil {
-		return zero, fmt.Errorf("unmarshal tool call args: %w", err)
+	if err := json.Unmarshal([]byte(argsJSON), &result); err != nil {
+		// Fall back to treating the whole args as the result.
+		if err2 := json.Unmarshal([]byte(resp.ToolCalls[0].Function.Arguments), &result); err2 != nil {
+			return zero, fmt.Errorf("unmarshal tool call args: %w", err)
+		}
 	}
 	return result, nil
 }

@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -41,7 +42,7 @@ var safeEnvKeys = []string{
 // Runner executes tools as subprocesses based on their manifests.
 type Runner struct {
 	autoInstall    bool
-	envPassthrough []string // additional env var names/prefixes to forward
+	envPassthrough []string               // additional env var names/prefixes to forward
 	limiter        *ratelimit.ToolLimiter // nil = no rate limiting
 }
 
@@ -66,6 +67,8 @@ func (r *Runner) SetLimiter(limiter *ratelimit.ToolLimiter) {
 
 // buildSafeEnv constructs a minimal environment for tool subprocesses.
 // Only safe system vars + explicitly allowed vars are forwarded.
+// The Go bin directory (GOPATH/bin) is prepended to PATH so Go-installed
+// security tools (httpx, nuclei, etc.) take priority over system shims.
 func (r *Runner) buildSafeEnv() []string {
 	var env []string
 	allKeys := append(safeEnvKeys, r.envPassthrough...)
@@ -83,6 +86,26 @@ func (r *Runner) buildSafeEnv() []string {
 			}
 		}
 	}
+
+	// Prepend GOPATH/bin to PATH so Go-installed tools (httpx, nuclei, katana,
+	// subfinder, etc.) take priority over Python shims or system versions.
+	gobin := os.Getenv("GOPATH")
+	if gobin == "" {
+		// Fall back to default GOPATH if not set.
+		if home, err := os.UserHomeDir(); err == nil {
+			gobin = home + "/go"
+		}
+	}
+	if gobin != "" {
+		gobinPath := gobin + "/bin"
+		for i, kv := range env {
+			if strings.HasPrefix(kv, "PATH=") {
+				env[i] = "PATH=" + gobinPath + string(os.PathListSeparator) + kv[5:]
+				break
+			}
+		}
+	}
+
 	return env
 }
 
@@ -204,26 +227,50 @@ func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[strin
 	// Extract binary name for install check.
 	binary := extractBinary(cmdStr)
 
+	// Prefer GOPATH/bin for security tools over system shims.
+	// Resolve the full path using the safe env PATH (which prepends GOPATH/bin).
+	safeEnv := r.buildSafeEnv()
+	var resolvedBinary string
+	for _, kv := range safeEnv {
+		if strings.HasPrefix(kv, "PATH=") {
+			pathVal := kv[5:]
+			for _, dir := range strings.Split(pathVal, string(os.PathListSeparator)) {
+				candidate := filepath.Join(dir, binary)
+				if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+					resolvedBinary = candidate
+					break
+				}
+			}
+			break
+		}
+	}
+	if resolvedBinary != "" {
+		// Replace bare binary name with full path in the command string.
+		cmdStr = resolvedBinary + cmdStr[len(binary):]
+	}
+
 	// Check if binary exists in PATH; install if needed.
-	if _, err := exec.LookPath(binary); err != nil {
-		if !r.autoInstall || manifest.Install == "" {
-			result.Error = fmt.Errorf("tool %q not found in PATH (install: %s)", binary, manifest.Install)
-			result.Duration = time.Since(start)
-			return result
-		}
-		log.Printf("[runner] %s not found, installing: %s", binary, manifest.Install)
-		if err := r.install(ctx, manifest.Install); err != nil {
-			result.Error = fmt.Errorf("auto-install failed for %s: %w", binary, err)
-			result.Duration = time.Since(start)
-			return result
-		}
-		// Verify install worked.
+	if resolvedBinary == "" {
 		if _, err := exec.LookPath(binary); err != nil {
-			result.Error = fmt.Errorf("tool %q still not found after install", binary)
-			result.Duration = time.Since(start)
-			return result
+			if !r.autoInstall || manifest.Install == "" {
+				result.Error = fmt.Errorf("tool %q not found in PATH (install: %s)", binary, manifest.Install)
+				result.Duration = time.Since(start)
+				return result
+			}
+			log.Printf("[runner] %s not found, installing: %s", binary, manifest.Install)
+			if err := r.install(ctx, manifest.Install); err != nil {
+				result.Error = fmt.Errorf("auto-install failed for %s: %w", binary, err)
+				result.Duration = time.Since(start)
+				return result
+			}
+			// Verify install worked.
+			if _, err := exec.LookPath(binary); err != nil {
+				result.Error = fmt.Errorf("tool %q still not found after install", binary)
+				result.Duration = time.Since(start)
+				return result
+			}
+			log.Printf("[runner] %s installed successfully", binary)
 		}
-		log.Printf("[runner] %s installed successfully", binary)
 	}
 
 	// Execute the command — use direct exec with args parsed from template
