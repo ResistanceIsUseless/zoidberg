@@ -1,0 +1,133 @@
+# Zoidberg Intelligence-First Sub-Agent Architecture — Task Tracker
+
+Design doc: `docs/PARALLEL_SUBAGENT_DESIGN.md` (v3 — intelligence-first)
+
+## Completed
+
+- [x] Complete codebase review (agent.go, concurrent.go, planning.go, decider.go, recovery.go, reflection.go, context.go, guardrails.go)
+- [x] Review supporting infrastructure (gateway.go, ratelimit, store, llm client)
+- [x] Review existing design docs (ARCHITECTURE.md, AGENTIC_PATTERNS_GUIDANCE.md)
+- [x] Write parallel sub-agent design document v1 → `docs/PARALLEL_SUBAGENT_DESIGN.md`
+- [x] Exhaustive claw-code architecture analysis → `docs/CLAW_CODE_ARCHITECTURE_ANALYSIS.md`
+- [x] Revise design doc v2 — incorporate claw-code patterns
+- [x] Revise design doc v3 — intelligence-first rewrite, all prompts in config
+- [x] Phase 0: Extract reusable functions from Agent.Run() → `internal/agent/iteration.go`
+- [x] Phase 0: Add PRAGMA busy_timeout=5000 to store.New() → `internal/store/store.go`
+- [x] Phase 1: Add intelligence config structs to `internal/config/config.go`
+- [x] Phase 1: Add intelligence config section to `config.yaml` (8 profiles, all prompts)
+- [x] Phase 1: Create `internal/agent/intelligence.go` — Signal, getOutputType(), getOutputProfile(), analyzeOutputSignals()
+- [x] Phase 1: Hook signal analysis into executeIteration() after parser.Extract()
+- [x] Phase 1: Add EventSignalsDetected event type
+- [x] Phase 1: Build clean, all non-pre-existing tests pass
+- [x] Phase 2: Create `internal/agent/discovery.go` — ActionSuggestion (objective-focused + optional ToolHint), ActionQueue (thread-safe priority queue)
+- [x] Phase 2: Implement evaluateDiscovery() with helpers (filterByPriority, formatSignals, formatCurrentState, formatToolDescriptions, validateActions)
+- [x] Phase 2: Add actionQueue field to Agent struct + init in NewAgent()
+- [x] Phase 2: Hook discovery engine into executeIteration() after Layer 1 signals
+- [x] Phase 2: Integrate action queue into selectTool() — two-path approach: direct pivot (valid ToolHint skips LLM) or objective pivot (injects directive into LLM prompt)
+- [x] Phase 2: Add FormatToolSelectWithObjective() to context.go
+- [x] Phase 2: Add EventDiscoveryActions event type
+- [x] Phase 2: Build clean, all non-pre-existing tests pass
+- [x] Phase 3: Create `internal/agent/task_registry.go` — TaskState, StopReason, Task, TaskOutput, TaskRegistry with full CRUD
+- [x] Phase 3: Create `internal/agent/subagent.go` — SubAgent, AgentMemory, ToolHistoryEntry, turn loop, scoped tool selection, intelligence wrappers
+- [x] Phase 3: Create `internal/agent/coordinator.go` — Coordinator, FindingEvent, reactive lifecycle, sub-agent spawning, findings monitor, budget enforcement
+- [x] Phase 3: Add coordinator event types (EventSubAgentSpawn, EventSubAgentComplete, EventCoordinatorStatus)
+- [x] Phase 3: SubAgent config already in config.yaml and config.go
+- [x] Phase 3: Fix compilation errors (Build → session param, TaskRegistrySummary format string)
+- [x] Phase 4: Define Runner interface (Run + EventsChan) — both Agent and Coordinator satisfy it
+- [x] Phase 4: Add NewRunner() factory — creates Coordinator when subagents enabled, Agent otherwise
+- [x] Phase 4: Wire main.go to use NewRunner() instead of NewAgent()
+- [x] Phase 4: Wire gateway.go ManagedSession to use Runner interface
+- [x] Phase 4: Wire webui to use Runner interface
+- [x] Phase 4: Implement findReactiveGaps() — signal-derived entity types with no chain coverage
+- [x] Phase 4: Implement allChainTypes() — helper for reactive gap detection
+- [x] Phase 4: Implement buildScopedContext() — per-agent context isolation (scoped tools, agent memory)
+- [x] Phase 4: Implement checkAndSpawnSubAgents() — reactive gap check + spawn after each main iteration
+- [x] Phase 4: Implement spawnSubAgent() — task creation, goroutine launch, panic recovery
+- [x] Phase 4: Implement monitorFindings() — findings bus goroutine, budget enforcement
+- [x] Phase 4: Implement notifyFindings() — sub-agent to coordinator communication
+- [x] Phase 4: Write unit tests — task_registry (20 tests), discovery/ActionQueue (5 tests), intelligence/AgentMemory (13 tests)
+- [x] Phase 4: Build clean, all non-pre-existing tests pass (38 new tests)
+
+## Phase 5: Polish
+
+- [x] Update ARCHITECTURE.md — new sections for intelligence layers (3.4) and coordinator/sub-agent (3.5)
+- [x] Fix bug: intelligence + subagent defaults were inside the `for providers` loop in `config.go`
+- [x] Tune configuration defaults
+
+### Bug Fixes — Live Test Round 1 (campuscloud.io, commit c0db874)
+
+- [x] Bug 1 (orig): Provider config defaults placement
+- [x] Bug 2 (orig): Output capture (subscope -o - → output_file)
+- [x] Bug 3 (orig): Stdin piping
+- [x] Bug 4 (orig): Stagnation detection
+- [x] Bug 5 (orig): Cost persistence
+
+### Bug Fixes — Live Test Round 2 (commit 277758e)
+
+- [x] Bug 6 (orig): Diminishing returns tracking — two-tier yieldTracker exhaustion
+- [x] Bug 7 (orig): JSON unmarshal resilience
+- [x] Bug 8 (orig): nmap IP resolution — resolveTargetForTool()
+
+### Bug Fixes — Live Test Round 3 (testphp.vulnweb.com, this session)
+
+- [x] Bug 1: Anthropic API `type: "custom"` on tool definitions — removed from `anthropicTool` struct (`anthropic.go`)
+- [x] Bug 2: Signal analysis returning prose instead of JSON — fallback to `completeViaJSONFallback` (`structured.go`)
+- [x] Bug 3: Gap heuristic stuck on "domain" — `implicitEntityForTarget()` in `decider.go`
+- [x] Bug 5: Hallucinated presets — show presets in tool listing, synonym resolver in `runner.go`, `Presets` field on `ToolEntry`
+- [x] Bug 7: Cost showing $0 — added model aliases to `estimateCost()` in `client.go`
+- [x] NEW: LLM flag contamination — LLM appends nuclei flags to nmap/httpx/curl/subscope
+  - Prompt fix: Show `AcceptsArgs` per tool, explicit instructions against cross-tool flags (`context.go`)
+  - Runtime fix: `sanitizeFlags()` strips cross-tool contamination patterns (`runner.go`)
+  - Data: Added `AcceptsArgs` to `ToolSummary` and `ToolEntry`, populated from command templates (`registry.go`)
+- [x] NEW: subscope zlib-compressed output — `maybeDecompress()` in `runner.go` handles zlib/gzip
+- [x] Fix pre-existing `TestFormatToolSelect_Basic` — updated test to match current prompt format
+
+### Follow-up Tasks — Complete
+
+- [x] Add structured output probes to `zoidberg eval` command — 4 probes (tool_decision, analysis_result, signal_array, discovery_actions), 30% weight in scoring, eval MaxTokens raised to 1024
+- [x] LLM call logging to DB — `LLMCallHook` on Router, `WithPurpose()` context annotation, hooked in Agent.Run() and Coordinator.Run(), 10 call sites annotated
+
+### Bug Fixes — Live Test Round 4 (testphp.vulnweb.com)
+
+- [x] CostTracking defaults to false — default to `true` in `applyDefaults()`, removed `if CostTracking` guards from all `trackCost()` call sites (`client.go`, `structured.go`)
+- [x] Signal analysis: LLM returns single object instead of array — added single-object-to-array wrapping in `completeViaFunctionCall` (`structured.go`), matching existing logic in `parseJSONContent`
+- [x] Discovery engine: LLM returns bool in `args` map — changed `ActionSuggestion.Args` from `map[string]string` to `map[string]any`, added `StringArgs()` converter (`discovery.go`), updated 3 call sites
+- [x] Added `cost_tracking: true` to `config.yaml`
+- [x] Updated README with install instructions, architecture, tool list, and intelligence layer docs
+
+### Deferred
+
+- [ ] Reflection integration (under-specified)
+- [ ] Write queue if SQLite contention observed (conditional on real-world load)
+- [ ] Agent memory persistence for session resume (needs real-world testing)
+
+## Key Design Principles
+
+- **Intelligence before parallelism** — signal detection delivers value without any parallelism
+- **Output profiles are tool-agnostic** — `port_scan` covers nmap, naabu, masscan; `web_crawl` covers katana, waybackurls, webscope
+- **Discovery suggestions are objective-focused** — recommend goals ("test database auth", "dump exposed source"), not specific tools; let selectTool() pick the best available tool. Optional ToolHint allows skipping LLM call when mapping is obvious
+- **All prompts in config.yaml** — tunable without recompiling
+- **No hardcoded signal patterns** — LLM generalizes from profile examples
+- **Runner interface** — consumers (main.go, gateway, webui) program against `Runner` interface; `NewRunner()` factory picks `Agent` or `Coordinator` based on config
+
+## Known Issues
+
+- Git repo corrupted (`error: bad tree object HEAD`) — use `go build -buildvcs=false`
+
+## Architecture Summary
+
+```
+Entrypoints (main.go, gateway.go)
+  └── NewRunner(cfg) → Agent or Coordinator
+       ├── Agent (sequential + L1/L2 intelligence)
+       │   ├── Layer 1: Signal Analysis (every tool run)
+       │   ├── Layer 2: Discovery Engine (on critical signals)
+       │   └── Action Queue (objective-focused pivots)
+       └── Coordinator (parallel-capable)
+           ├── Main Agent (regular Agent loop)
+           ├── findReactiveGaps() → signal-derived entity types
+           ├── spawnSubAgent() → goroutine per gap
+           │   └── SubAgent (scoped tools, own memory, own action queue)
+           ├── monitorFindings() → findings bus, budget enforcement
+           └── TaskRegistry → CRUD lifecycle for all agents
+```

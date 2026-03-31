@@ -48,6 +48,8 @@ type NotableItem struct {
 type ToolEntry struct {
 	Name        string
 	Description string
+	Presets     []string
+	AcceptsArgs []string // template variable names the tool's command accepts
 }
 
 // LastToolSummary is a compressed recap of the most recent tool run.
@@ -140,6 +142,8 @@ func (cb *ContextBuilder) Build(session *store.Session) (*AgentContext, error) {
 		ctx.ToolIndex = append(ctx.ToolIndex, ToolEntry{
 			Name:        t.Name,
 			Description: t.Description,
+			Presets:     t.Presets,
+			AcceptsArgs: t.AcceptsArgs,
 		})
 	}
 	sort.Slice(ctx.ToolIndex, func(i, j int) bool {
@@ -334,17 +338,66 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 	// --- All available tools (LLM can pick any of them) ---
 	b.WriteString("All available tools:\n")
 	for _, t := range ac.ToolIndex {
+		// Tool name + description
 		fmt.Fprintf(&b, "  %s — %s\n", t.Name, t.Description)
+		// Show accepted args so LLM knows what parameters are valid
+		var details []string
+		if len(t.AcceptsArgs) > 0 {
+			details = append(details, fmt.Sprintf("args: %s", strings.Join(t.AcceptsArgs, ", ")))
+		}
+		if len(t.Presets) > 0 {
+			details = append(details, fmt.Sprintf("presets: %s", strings.Join(t.Presets, ", ")))
+		}
+		if len(details) > 0 {
+			fmt.Fprintf(&b, "    [%s]\n", strings.Join(details, " | "))
+		}
 	}
 	b.WriteString("\n")
 
 	// --- Instruction ---
 	b.WriteString("Decide the single best next action given the situation above.\n")
 	b.WriteString("You may choose any tool — you are not limited to the suggested gap.\n")
+	b.WriteString("IMPORTANT RULES:\n")
+	b.WriteString("- Only use 'preset' OR 'flags', not both. Presets already include the right flags.\n")
+	b.WriteString("- Only pass args listed in the tool's [args: ...]. Do NOT mix flags between tools.\n")
+	b.WriteString("- The 'flags' arg passes raw CLI flags to the tool. Only use flags that the specific tool supports.\n")
+	b.WriteString("- Do NOT put nuclei flags (-tags, -severity, -type) on nmap, httpx, curl, or other tools.\n")
+	b.WriteString("- If unsure what flags a tool supports, use a preset instead.\n")
 	b.WriteString("Respond ONLY as JSON:\n")
-	b.WriteString(`{"tool": "<name>", "args": {"target": "<value>", "preset": "<preset>", "flags": "<extra flags>"}, "reason": "<one sentence>"}`)
+	b.WriteString(`{"tool": "<name>", "args": {"target": "<value>", "preset": "<preset_name>"}, "reason": "<one sentence>"}`)
 	b.WriteString("\n")
+	b.WriteString("Only include 'flags' in args if you need specific CLI flags beyond what a preset provides.\n")
 
+	return b.String()
+}
+
+// FormatToolSelectWithObjective renders the same context as FormatToolSelect
+// but prepends a priority directive from the Discovery Engine. The LLM should
+// pick the best tool to achieve the stated objective, but is not forced to.
+func (ac *AgentContext) FormatToolSelectWithObjective(
+	gap *GapAnalysis,
+	availableTools []tools.ToolSummary,
+	action *ActionSuggestion,
+) string {
+	var b strings.Builder
+
+	// Priority discovery directive — shown before everything else.
+	b.WriteString("=== PRIORITY DISCOVERY OBJECTIVE ===\n")
+	fmt.Fprintf(&b, "Objective: %s\n", action.Objective)
+	fmt.Fprintf(&b, "Reason: %s\n", action.Reason)
+	fmt.Fprintf(&b, "Signal: %s\n", action.SignalSource)
+	if len(action.Args) > 0 {
+		b.WriteString("Suggested args:")
+		for k, v := range action.StringArgs() {
+			fmt.Fprintf(&b, " %s=%s", k, v)
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("Pick the best available tool to achieve this objective.\n")
+	b.WriteString("=====================================\n\n")
+
+	// Then the normal tool-select context.
+	b.WriteString(ac.FormatToolSelect(gap, availableTools))
 	return b.String()
 }
 

@@ -41,8 +41,8 @@ type Finding struct {
 	Value      string    `json:"value"`
 	SourceTool string    `json:"source_tool"`
 	Confidence string    `json:"confidence"`
-	Severity   string    `json:"severity,omitempty"`  // critical/high/medium/low/info
-	Metadata   string    `json:"metadata,omitempty"`  // JSON blob
+	Severity   string    `json:"severity,omitempty"` // critical/high/medium/low/info
+	Metadata   string    `json:"metadata,omitempty"` // JSON blob
 	CreatedAt  time.Time `json:"created_at"`
 }
 
@@ -92,6 +92,14 @@ func New(path string) (*Store, error) {
 	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("set WAL mode: %w", err)
+	}
+
+	// Set busy timeout so concurrent writers retry instead of failing
+	// immediately with SQLITE_BUSY. Critical for parallel sub-agent execution
+	// where multiple goroutines write findings simultaneously.
+	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("set busy_timeout: %w", err)
 	}
 
 	s := &Store{db: db}

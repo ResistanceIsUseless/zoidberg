@@ -103,8 +103,9 @@ type ToolSummary struct {
 	Requires    []string `json:"requires,omitempty"`
 	Replaces    []string `json:"replaces,omitempty"`
 	IsCompound  bool     `json:"is_compound"`
-	Installed   bool     `json:"installed"` // populated lazily
-	Presets     []string `json:"presets,omitempty"` // preset names from manifest
+	Installed   bool     `json:"installed"`              // populated lazily
+	Presets     []string `json:"presets,omitempty"`      // preset names from manifest
+	AcceptsArgs []string `json:"accepts_args,omitempty"` // template variable names from command (e.g. "target", "flags", "depth")
 }
 
 // ── Registry ───────────────────────────────────────────────────────────────
@@ -189,6 +190,7 @@ func (r *Registry) loadSummary(path string) error {
 	var header struct {
 		Name        string                 `yaml:"name"`
 		Description string                 `yaml:"description"`
+		Command     string                 `yaml:"command"`
 		Produces    []string               `yaml:"produces"`
 		Requires    []string               `yaml:"requires"`
 		Replaces    []string               `yaml:"replaces"`
@@ -217,9 +219,34 @@ func (r *Registry) loadSummary(path string) error {
 		sort.Strings(presetNames)
 		summary.Presets = presetNames
 	}
+	// Extract template variable names from command (e.g. {target}, {flags}, {depth:3}).
+	// These tell the LLM what args each tool actually accepts.
+	summary.AcceptsArgs = extractTemplateVars(header.Command)
 	r.summaries[header.Name] = summary
 	r.files[header.Name] = path
 	return nil
+}
+
+// extractTemplateVars parses {name} and {name:default} placeholders from a
+// command template and returns the unique variable names (sorted). Internal
+// variables like "output_file" are excluded since the runner manages them.
+func extractTemplateVars(command string) []string {
+	matches := templateVar.FindAllStringSubmatch(command, -1)
+	seen := make(map[string]bool)
+	var names []string
+	for _, m := range matches {
+		name := m[1]
+		// Skip internal runner-managed variables.
+		if name == "output_file" {
+			continue
+		}
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // ListTools returns summaries for all discovered tools.

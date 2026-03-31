@@ -26,7 +26,7 @@ var staticFS embed.FS
 type Server struct {
 	store    *store.Store
 	registry *tools.Registry
-	agent    *agent.Agent
+	agent    agent.Runner
 	config   *config.Config
 	mux      *http.ServeMux
 	hub      *wsHub
@@ -43,7 +43,7 @@ type Server struct {
 func NewServer(
 	s *store.Store,
 	reg *tools.Registry,
-	ag *agent.Agent,
+	ag agent.Runner,
 	cfg *config.Config,
 ) *Server {
 	srv := &Server{
@@ -230,7 +230,7 @@ func (s *Server) fanOutEvents() {
 	if s.agent == nil {
 		return
 	}
-	for ev := range s.agent.Events {
+	for ev := range s.agent.EventsChan() {
 		data, err := json.Marshal(ev)
 		if err != nil {
 			log.Printf("[webui] Failed to marshal event: %v", err)

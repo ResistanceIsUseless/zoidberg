@@ -2,6 +2,7 @@
 # Environment variables are expanded: ${VAR_NAME}
 
 llm:
+  cost_tracking: true
   providers:
     claude:
       # Uses Claude Code OAuth credentials — no API key needed.
@@ -110,3 +111,194 @@ rate_limits:
       katana: 2000
       webscope: 1500
       subscope: 1500
+
+# Intelligence layers — signal detection and discovery pivoting.
+# All prompts and profiles are tunable here without recompiling.
+intelligence:
+  enabled: true
+  output_profiles: true           # Layer 1: output-type signal analysis
+  discovery_engine: true          # Layer 2: objective-focused pivot suggestions
+  signal_priority_threshold: 2    # Layer 2 only runs for signals at or below this priority
+  min_output_bytes: 100           # skip Layer 1 if raw output is smaller than this
+
+  # Output type profiles — guidance for the LLM on what to look for.
+  # Each profile maps to an output category, NOT a specific tool.
+  # The agent maps tools to profiles using manifest tags/produces fields.
+  profiles:
+    web_crawl:
+      # Covers: katana, waybackurls, waymore, webscope
+      guidance: |
+        Analyze this web crawl output for signals the structural parsers missed.
+        Look beyond individual URLs — consider patterns across the full output.
+        This covers active crawlers, passive/historical sources, and compound
+        discovery tools.
+      examples:
+        - "Path patterns indicating source exposure: .git/, .svn/, .env, .DS_Store, backup files (.bak, .old, ~)"
+        - "CMS signatures: /wp-admin, /wp-content, /administrator, /user/login (Drupal)"
+        - "API patterns: /api/v1, /graphql, /swagger, /openapi.json, /rest/"
+        - "Authentication surfaces: /login, /auth, /oauth, /sso, /saml"
+        - "Configuration exposure: /phpinfo.php, /server-status, /debug, /elmah.axd"
+        - "Response code patterns: clusters of 403s suggesting ACL-protected areas"
+        - "Path structure changes suggesting different backends (e.g., /app1/* vs /app2/*)"
+        - "File extensions suggesting technology stack: .aspx, .jsp, .php, .cgi"
+        - "Parameter patterns suggesting injection points: id=, file=, path=, url=, redirect="
+        - "Historical URLs revealing deprecated endpoints still accessible"
+        - "Archived versions of pages with credentials or secrets removed from current version"
+      priorities:
+        - "Source control exposure (.git/HEAD, .svn/entries) — CRITICAL: enables source code dump"
+        - "Environment files (.env, .env.bak, web.config) — CRITICAL: may contain secrets"
+        - "Admin panels with weak access control (200/302 on /admin) — HIGH"
+        - "GraphQL/Swagger endpoints — HIGH: full API documentation exposure"
+        - "Deprecated API versions still responding — HIGH: may lack current security controls"
+
+    http_response:
+      # Covers: httpx, curl, wget, headless chrome, browser MCP
+      guidance: |
+        Analyze HTTP response data for intelligence signals.
+        Pay attention to headers, status codes, response body patterns, and
+        rendered content. This covers lightweight HTTP clients (curl, wget, httpx),
+        headless browsers that execute JavaScript and capture dynamic content,
+        and HTTP probing tools.
+      examples:
+        - "Server header changes between requests indicating reverse proxy or multiple backends"
+        - "Technology fingerprints in headers: X-Powered-By, X-AspNet-Version, X-Generator"
+        - "Security header gaps: missing CSP, HSTS, X-Frame-Options"
+        - "Cookie patterns: session tokens, CSRF tokens, debug cookies"
+        - "Error messages revealing framework/version (stack traces, debug pages)"
+        - "Redirect chains suggesting SSO or authentication middleware"
+        - "Cache headers revealing CDN or proxy infrastructure"
+        - "JavaScript-rendered content only visible to headless browsers (SPAs, dynamic forms)"
+        - "Client-side authentication logic or hardcoded tokens in rendered DOM"
+        - "WebSocket connections initiated by JavaScript (visible in browser but not curl)"
+        - "Differences between curl/wget response and browser-rendered response indicating JS-dependent content"
+      priorities:
+        - "Debug/verbose error modes enabled — HIGH: information disclosure"
+        - "Default credentials or auth bypass indicators — CRITICAL"
+        - "CORS misconfiguration (Access-Control-Allow-Origin: *) — HIGH"
+        - "Client-side secrets visible in rendered DOM — CRITICAL"
+
+    web_screenshot:
+      # Covers: web screenshot MCP, headless chrome screenshot mode
+      guidance: |
+        Analyze web page screenshot data for visual intelligence signals.
+        Screenshots capture what the user sees — login pages, admin panels,
+        error screens, and visual indicators that text-based tools miss.
+      examples:
+        - "Login or authentication pages indicating protected areas"
+        - "Admin/dashboard interfaces with visible data or controls"
+        - "Default installation pages (IIS welcome, Apache test, Tomcat manager)"
+        - "Error pages revealing stack traces, framework versions, or file paths"
+        - "Directory listing pages indicating misconfigured web servers"
+        - "CMS admin panels (WordPress, Joomla, Drupal) with version indicators"
+        - "Captcha or WAF challenge pages indicating protection mechanisms"
+        - "Certificate warnings or SSL/TLS error indicators"
+        - "Maintenance or 'coming soon' pages with leaked infrastructure details"
+      priorities:
+        - "Exposed admin panel with no authentication gate — CRITICAL"
+        - "Default installation / setup wizard still accessible — HIGH"
+        - "Error page with stack trace or file paths — HIGH"
+        - "Directory listing enabled — HIGH"
+
+    port_scan:
+      # Covers: nmap, naabu, masscan
+      guidance: |
+        Analyze port scan results for security-relevant signals.
+        Consider the combination of open ports and services, not just individual entries.
+      examples:
+        - "Database ports exposed externally: 3306 (MySQL), 5432 (PostgreSQL), 27017 (MongoDB), 6379 (Redis)"
+        - "Management interfaces: 8080 (admin), 9090 (monitoring), 8443 (management HTTPS)"
+        - "Legacy/insecure protocols: FTP (21), Telnet (23), SNMP (161), SMB (445)"
+        - "Service version strings revealing known vulnerable versions"
+        - "Unusual high ports suggesting custom applications or backdoors"
+        - "Multiple web servers on different ports suggesting microservices or containers"
+        - "Filtered ports indicating firewall presence — compare with open ports for ACL mapping"
+      priorities:
+        - "Database with no authentication (MongoDB, Redis, Elasticsearch) — CRITICAL"
+        - "Known vulnerable service version — HIGH"
+        - "Management interface exposed (Jenkins, Grafana, phpMyAdmin) — HIGH"
+
+    dns_resolve:
+      # Covers: dnsx, subfinder, subscope, amass
+      guidance: |
+        Analyze DNS resolution data for infrastructure intelligence.
+        Look for patterns in naming, IP allocation, and record types.
+      examples:
+        - "CNAME chains revealing cloud provider (*.cloudfront.net, *.azurewebsites.net)"
+        - "Subdomain naming patterns suggesting environments: dev, staging, qa, internal, vpn"
+        - "IP clustering suggesting shared hosting or CDN"
+        - "Wildcard DNS records (all subdomains resolve)"
+        - "Dangling CNAME records (subdomain takeover candidates)"
+        - "Mail records revealing email provider and potential for phishing"
+        - "TXT records with SPF/DMARC misconfigurations"
+      priorities:
+        - "Dangling CNAME / potential subdomain takeover — CRITICAL"
+        - "Internal/dev/staging environments exposed — HIGH"
+        - "Zone transfer possible — HIGH"
+
+    vuln_scan:
+      # Covers: nuclei, nikto
+      guidance: |
+        Analyze vulnerability scan results for accuracy and exploitability.
+        Distinguish between confirmed vulnerabilities and false positives.
+      examples:
+        - "Multiple vulnerabilities on the same service suggesting unpatched system"
+        - "Authentication bypass vulnerabilities"
+        - "Remote code execution (RCE) findings"
+        - "Information disclosure vulnerabilities that chain with other findings"
+        - "Default credential findings"
+        - "Missing security patches indicated by version detection"
+      priorities:
+        - "Confirmed RCE — CRITICAL"
+        - "Authentication bypass — CRITICAL"
+        - "Default credentials confirmed — CRITICAL"
+        - "SQL injection confirmed — HIGH"
+
+    source_analysis:
+      # Covers: trufflehog, semgrep, pip-audit, git-dumper
+      guidance: |
+        Analyze source code analysis output for security findings.
+        Consider the context and severity of each finding.
+      examples:
+        - "Hardcoded secrets: API keys, database passwords, JWT secrets"
+        - "Vulnerable dependencies with known CVEs"
+        - "Injection vulnerabilities in source (SQL, command, LDAP)"
+        - "Insecure cryptographic usage (weak algorithms, hardcoded IVs)"
+        - "Debug/test code left in production"
+        - "Insecure deserialization patterns"
+      priorities:
+        - "Hardcoded production secrets — CRITICAL"
+        - "Known CVE in dependency with public exploit — HIGH"
+        - "RCE-class source vulnerability — HIGH"
+
+    fuzz:
+      # Covers: ffuf, gobuster, feroxbuster, wfuzz
+      guidance: |
+        Analyze fuzzing results for significant discoveries.
+        Focus on response code patterns and content length anomalies.
+      examples:
+        - "Status code 200 on sensitive paths (admin, config, backup)"
+        - "Content length anomalies suggesting different responses (hidden content)"
+        - "302 redirects to login pages (authenticated content exists)"
+        - "500 errors suggesting server-side processing (potential injection points)"
+        - "Response time anomalies suggesting backend processing differences"
+      priorities:
+        - "Admin/config paths returning 200 — HIGH"
+        - "Backup files found (.sql, .tar.gz, .zip) — CRITICAL"
+        - "Source code files accessible (.php.bak, .java, .py) — CRITICAL"
+
+  # LLM prompts — all tunable, no prompt text hardcoded in Go.
+  # Defaults are compiled into the binary; these override them.
+  # prompts:
+  #   signal_analysis_system: "..."
+  #   signal_analysis: "..."
+  #   discovery_engine_system: "..."
+  #   discovery_engine: "..."
+
+# Sub-agent configuration (Phase 3+ — disabled by default)
+subagent:
+  enabled: false
+  max_concurrent_agents: 3
+  per_agent_max_iterations: 10
+  tool_select_strategy: "llm"
+  fallback_to_sequential: true
+  memory_compact_after_turns: 8

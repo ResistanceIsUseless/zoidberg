@@ -13,14 +13,16 @@ import (
 
 // Config is the top-level configuration structure.
 type Config struct {
-	LLM        LLMConfig        `yaml:"llm"`
-	Agent      AgentConfig      `yaml:"agent"`
-	WebUI      WebUIConfig      `yaml:"webui"`
-	Tools      ToolsConfig      `yaml:"tools"`
-	Prompts    PromptsConfig    `yaml:"prompts"`
-	Channels   ChannelsConfig   `yaml:"channels"`
-	RateLimits RateLimitsConfig `yaml:"rate_limits"`
-	Budget     BudgetConfig     `yaml:"budget"`
+	LLM          LLMConfig          `yaml:"llm"`
+	Agent        AgentConfig        `yaml:"agent"`
+	WebUI        WebUIConfig        `yaml:"webui"`
+	Tools        ToolsConfig        `yaml:"tools"`
+	Prompts      PromptsConfig      `yaml:"prompts"`
+	Channels     ChannelsConfig     `yaml:"channels"`
+	RateLimits   RateLimitsConfig   `yaml:"rate_limits"`
+	Budget       BudgetConfig       `yaml:"budget"`
+	Intelligence IntelligenceConfig `yaml:"intelligence"`
+	SubAgent     SubAgentConfig     `yaml:"subagent"`
 }
 
 // RateLimitsConfig groups all rate limiting settings.
@@ -143,6 +145,67 @@ type PromptsConfig struct {
 	Dir string `yaml:"dir"`
 }
 
+// IntelligenceConfig controls the intelligence layers (signal detection + discovery engine).
+type IntelligenceConfig struct {
+	// Master switch — false disables all signal analysis, legacy behavior.
+	Enabled bool `yaml:"enabled"`
+	// Layer 1: output-type intelligence profiles.
+	OutputProfiles bool `yaml:"output_profiles"`
+	// Layer 2: discovery engine pivot suggestions.
+	DiscoveryEngine bool `yaml:"discovery_engine"`
+	// Layer 2 only runs for signals at or below this priority (1=highest).
+	SignalPriorityThreshold int `yaml:"signal_priority_threshold"`
+	// Skip Layer 1 if raw output is smaller than this (bytes).
+	MinOutputBytes int `yaml:"min_output_bytes"`
+
+	// Output type profiles — guidance for the LLM on what to look for.
+	// Keyed by output category (e.g., "web_crawl", "port_scan").
+	Profiles map[string]OutputTypeProfile `yaml:"profiles"`
+
+	// LLM prompts — all tunable, no prompt text hardcoded in Go.
+	Prompts IntelligencePrompts `yaml:"prompts"`
+}
+
+// OutputTypeProfile defines what to look for in a specific category of tool output.
+// Profiles are tool-agnostic: "port_scan" covers nmap, naabu, masscan, etc.
+type OutputTypeProfile struct {
+	// Human guidance for the LLM on what signals matter for this output type.
+	Guidance string `yaml:"guidance"`
+	// Concrete examples of signals to look for.
+	Examples []string `yaml:"examples"`
+	// Priority indicators that should trigger immediate follow-up.
+	Priorities []string `yaml:"priorities"`
+}
+
+// IntelligencePrompts holds all LLM prompt templates for intelligence layers.
+// Format strings use %s placeholders filled at runtime.
+type IntelligencePrompts struct {
+	// Layer 1: signal analysis system prompt.
+	SignalAnalysisSystem string `yaml:"signal_analysis_system"`
+	// Layer 1: signal analysis user prompt (format string).
+	SignalAnalysis string `yaml:"signal_analysis"`
+	// Layer 2: discovery engine system prompt.
+	DiscoveryEngineSystem string `yaml:"discovery_engine_system"`
+	// Layer 2: discovery engine user prompt (format string).
+	DiscoveryEngine string `yaml:"discovery_engine"`
+}
+
+// SubAgentConfig controls the parallel sub-agent backbone (Phase 3+).
+type SubAgentConfig struct {
+	// Master switch — false means sequential with intelligence layers only.
+	Enabled bool `yaml:"enabled"`
+	// Maximum sub-agents running simultaneously.
+	MaxConcurrentAgents int `yaml:"max_concurrent_agents"`
+	// Maximum tool runs per sub-agent before forced stop.
+	PerAgentMaxIterations int `yaml:"per_agent_max_iterations"`
+	// "llm" or "heuristic" — how sub-agents select tools.
+	ToolSelectStrategy string `yaml:"tool_select_strategy"`
+	// If coordinator fails, fall back to legacy sequential loop.
+	FallbackToSequential bool `yaml:"fallback_to_sequential"`
+	// Compact agent memory after N turns.
+	MemoryCompactAfterTurns int `yaml:"memory_compact_after_turns"`
+}
+
 // envVarRegex matches ${VAR_NAME} patterns.
 var envVarRegex = regexp.MustCompile(`\$\{([^}]+)\}`)
 
@@ -235,6 +298,51 @@ func (c *Config) validate() error {
 	return nil
 }
 
+// ── Default intelligence prompts ───────────────────────────────────────────
+// These are used when config.yaml doesn't provide overrides.
+
+const defaultSignalAnalysisSystem = `You are a security signal analyst. Identify significant findings in tool output that automated parsers missed. Be precise and avoid false positives. Return only a JSON array of signals.`
+
+const defaultSignalAnalysis = `Output type: %s (tool: %s)
+
+GUIDANCE:
+%s
+
+EXAMPLES OF SIGNALS TO LOOK FOR:
+%s
+
+PRIORITY INDICATORS (trigger immediate follow-up):
+%s
+
+ALREADY EXTRACTED BY PARSERS (do not duplicate):
+%s
+
+RAW OUTPUT SAMPLE:
+%s
+
+Return a JSON array of signals. Each signal:
+{"signal_type": "...", "value": "...", "confidence": "high|medium|low",
+ "priority": 1-4, "context": "why this matters"}
+Only report genuinely novel signals not already captured by parsers.`
+
+const defaultDiscoveryEngineSystem = `You are a security operations expert. Given detected signals from reconnaissance, recommend specific follow-up objectives. Be precise about what needs to happen next. Describe objectives, not specific tools — the agent will select the best available tool for each objective. Only recommend objectives achievable with the available tools.`
+
+const defaultDiscoveryEngine = `HIGH-PRIORITY SIGNALS DETECTED:
+%s
+
+CURRENT STATE:
+%s
+
+AVAILABLE TOOLS (grouped by capability):
+%s
+
+Based on these signals, what specific follow-up objectives should the agent pursue?
+For each objective, describe the goal and any required parameters.
+Return a JSON array of actions:
+{"objective": "...", "args": {...}, "reason": "...", "priority": 1-3,
+ "signal_source": "..."}
+Focus on objectives, not tool names. The agent will select the best tool.`
+
 // applyDefaults fills in zero-valued fields with sensible defaults.
 func (c *Config) applyDefaults() {
 	if c.Agent.MaxIterations == 0 {
@@ -273,6 +381,10 @@ func (c *Config) applyDefaults() {
 	if c.Channels.IMessage.ServerURL == "" {
 		c.Channels.IMessage.ServerURL = "http://localhost:1234"
 	}
+
+	// Cost tracking should always be on — negligible overhead,
+	// and LLM call logging depends on it.
+	c.LLM.CostTracking = true
 
 	// Budget defaults
 	if c.Budget.MaxCostPerSession == 0 {
@@ -354,6 +466,40 @@ func (c *Config) applyDefaults() {
 			}
 			c.LLM.Providers[name] = p
 		}
+	}
+
+	// Intelligence layer defaults.
+	if c.Intelligence.SignalPriorityThreshold == 0 {
+		c.Intelligence.SignalPriorityThreshold = 2
+	}
+	if c.Intelligence.MinOutputBytes == 0 {
+		c.Intelligence.MinOutputBytes = 100
+	}
+	if c.Intelligence.Prompts.SignalAnalysisSystem == "" {
+		c.Intelligence.Prompts.SignalAnalysisSystem = defaultSignalAnalysisSystem
+	}
+	if c.Intelligence.Prompts.SignalAnalysis == "" {
+		c.Intelligence.Prompts.SignalAnalysis = defaultSignalAnalysis
+	}
+	if c.Intelligence.Prompts.DiscoveryEngineSystem == "" {
+		c.Intelligence.Prompts.DiscoveryEngineSystem = defaultDiscoveryEngineSystem
+	}
+	if c.Intelligence.Prompts.DiscoveryEngine == "" {
+		c.Intelligence.Prompts.DiscoveryEngine = defaultDiscoveryEngine
+	}
+
+	// Sub-agent defaults (Phase 3+ — disabled by default).
+	if c.SubAgent.MaxConcurrentAgents == 0 {
+		c.SubAgent.MaxConcurrentAgents = 3
+	}
+	if c.SubAgent.PerAgentMaxIterations == 0 {
+		c.SubAgent.PerAgentMaxIterations = 10
+	}
+	if c.SubAgent.ToolSelectStrategy == "" {
+		c.SubAgent.ToolSelectStrategy = "llm"
+	}
+	if c.SubAgent.MemoryCompactAfterTurns == 0 {
+		c.SubAgent.MemoryCompactAfterTurns = 8
 	}
 }
 

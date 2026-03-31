@@ -56,7 +56,7 @@ Respond with ONLY valid JSON.`, decision.Tool, result.Command, result.ExitCode,
 		{Role: "user", Content: prompt},
 	}
 
-	reflection, err := llm.CompleteStructured[ReflectionResult](ctx, a.router, "cheap", messages)
+	reflection, err := llm.CompleteStructured[ReflectionResult](llm.WithPurpose(ctx, "reflection"), a.router, "cheap", messages)
 	if err != nil {
 		return nil, fmt.Errorf("reflection failed: %w", err)
 	}

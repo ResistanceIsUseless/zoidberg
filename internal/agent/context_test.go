@@ -19,6 +19,9 @@ func TestFormatToolSelect_Basic(t *testing.T) {
 			"domain": 5,
 			"ip":     3,
 		},
+		ToolIndex: []ToolEntry{
+			{Name: "nmap", Description: "Port scanner", AcceptsArgs: []string{"flags", "ports", "target"}},
+		},
 		LastToolRun: &LastToolSummary{
 			Tool:        "subfinder",
 			NewFindings: 5,
@@ -26,8 +29,9 @@ func TestFormatToolSelect_Basic(t *testing.T) {
 	}
 
 	gap := &GapAnalysis{
-		GapType: "port",
-		Reason:  "have not discovered any port yet",
+		GapType:   "port",
+		Reason:    "have not discovered any port yet",
+		Available: []string{"nmap"},
 	}
 
 	available := []tools.ToolSummary{
@@ -42,10 +46,11 @@ func TestFormatToolSelect_Basic(t *testing.T) {
 		"Mode: recon",
 		"domain: 5",
 		"ip: 3",
-		"Gap: port",
-		"nmap: Port scanner",
-		"subfinder found 5 new finding(s)",
+		"Suggested next gap: port",
+		"nmap",
+		"Port scanner",
 		`"tool"`,
+		"args: flags, ports, target", // check that accepted args are shown
 	}
 	for _, check := range checks {
 		if !strings.Contains(output, check) {

@@ -20,32 +20,52 @@ Three principles drive every decision:
 
 ## 2. High-level architecture
 
+The system has two operating modes, selected by configuration. Both share the same intelligence pipeline.
+
+**Sequential mode** (default — `subagent.enabled: false`):
+
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                        Agent loop                           │
-│                                                             │
-│  ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌─────────┐ │
-│  │   Gap     │──▶│  Cheap   │──▶│   Tool   │──▶│ Parser  │ │
-│  │ heuristic │   │  LLM     │   │  runner  │   │ engine  │ │
-│  │           │   │ (select) │   │(subprocess)  │(extract)│ │
-│  └──────────┘   └──────────┘   └──────────┘   └────┬────┘ │
-│       ▲                                              │      │
-│       │         ┌──────────┐                         │      │
-│       │         │  Smart   │◀── every N iterations   │      │
-│       │         │  LLM     │    or on stagnation     │      │
-│       │         │(analyze) │                         │      │
-│       │         └────┬─────┘                         │      │
-│       │              │ done? ──▶ stop                 │      │
-│       │              │                               │      │
-│       │         ┌────▼─────┐                         │      │
-│       └─────────│ Context  │◀────────────────────────┘      │
-│                 │ builder  │                                 │
-│                 └────┬─────┘                                 │
-│                      │                                       │
-│                 ┌────▼─────┐                                 │
-│                 │  SQLite  │  (findings, raw output, runs)   │
-│                 └──────────┘                                 │
-└─────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────┐
+│                          Agent loop                                  │
+│                                                                      │
+│  ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌─────────┐          │
+│  │   Gap     │──▶│  Cheap   │──▶│   Tool   │──▶│ Parser  │          │
+│  │ heuristic │   │  LLM     │   │  runner  │   │ engine  │          │
+│  │           │   │ (select) │   │(subprocess)  │(extract)│          │
+│  └──────────┘   └──────────┘   └──────────┘   └────┬────┘          │
+│       ▲                                              │               │
+│       │    ┌────────────────── Intelligence ──────────┤               │
+│       │    │                                         │               │
+│       │    │  ┌───────────┐   ┌──────────────┐       │               │
+│       │    │  │  Layer 1  │──▶│   Layer 2    │       │               │
+│       │    │  │  Signal   │   │  Discovery   │       │               │
+│       │    │  │ Analysis  │   │   Engine     │       │               │
+│       │    │  │ (parse)   │   │  (smart)     │       │               │
+│       │    │  └───────────┘   └──────┬───────┘       │               │
+│       │    │                         │               │               │
+│       │    │                  ┌──────▼───────┐       │               │
+│       │    │                  │ Action Queue │       │               │
+│       │    │                  │ (objectives) │       │               │
+│       │    │                  └──────┬───────┘       │               │
+│       │    │                         │               │               │
+│       │    └─────────────────────────┼───────────────┘               │
+│       │                              │                               │
+│       │         ┌──────────┐         │                               │
+│       │         │  Smart   │◀── every N iterations                   │
+│       │         │  LLM     │    or on stagnation                     │
+│       │         │(analyze) │                                         │
+│       │         └────┬─────┘                                         │
+│       │              │ done? ──▶ stop                                 │
+│       │              │                                               │
+│       │         ┌────▼─────┐                                         │
+│       └─────────│ Context  │◀────────────────────────────────────────┘
+│                 │ builder  │                                          │
+│                 └────┬─────┘                                          │
+│                      │                                                │
+│                 ┌────▼─────┐                                          │
+│                 │  SQLite  │  (findings, raw output, runs)            │
+│                 └──────────┘                                          │
+└──────────────────────────────────────────────────────────────────────┘
           ▲                              ▲
      ┌────┴─────┐                   ┌────┴─────┐
      │  Tool    │                   │  Prompt  │
@@ -54,15 +74,60 @@ Three principles drive every decision:
      └──────────┘                   └──────────┘
 ```
 
-One iteration of the loop:
+**Parallel mode** (`subagent.enabled: true`):
 
-1. **Gap heuristic** examines findings in SQLite. Identifies the entity type with the biggest gap (e.g., "have 47 domains but 0 port scans"). Provides a hint to the LLM: "the gap is in the `ports` entity type."
-2. **Cheap LLM** receives: gap hint, entity counts, tool index (names + one-liners), last tool's compressed output. Returns a `ToolDecision` struct: tool name, arguments, reasoning. ~200 tokens in, ~50 tokens out.
-3. **Tool runner** loads the tool's YAML manifest (lazy), constructs the command, executes via subprocess with timeout. Captures stdout, stderr, exit code.
-4. **Parser engine** runs the tool's YAML-defined extractors against raw output: regex patterns, header filters, deduplication, normalization. Produces structured findings. Optionally sends a truncated sample to the smart LLM for a second-pass review.
-5. **Findings** are stored in SQLite with entity type, value, source tool, confidence, and metadata. Raw output is compressed (zlib) and stored separately.
-6. **Context builder** queries SQLite to assemble the next iteration's prompt. Only entity counts, key findings, and the last tool's compressed summary enter the LLM context. Never raw output. Never full history.
-7. **Smart LLM** fires every N iterations (configurable) or when stagnation is detected (no new findings for M iterations). Reviews all findings, decides: "keep going" / "pivot to X" / "done — objective met." Smart model is the authority on termination.
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                         Coordinator                                  │
+│                                                                      │
+│  ┌────────────────────────────────────────┐  ┌──────────────┐        │
+│  │           Main Agent                   │  │ Task Registry │        │
+│  │  (same loop as sequential mode above)  │  │ (CRUD + state)│        │
+│  │  + L1 signal analysis                  │  └──────┬───────┘        │
+│  │  + L2 discovery engine                 │         │                │
+│  └──────────────────┬─────────────────────┘         │                │
+│                     │                               │                │
+│              findReactiveGaps()                      │                │
+│                     │                               │                │
+│       ┌─────────────┼──────────────┐                │                │
+│       ▼             ▼              ▼                │                │
+│  ┌──────────┐ ┌──────────┐ ┌──────────┐           │                │
+│  │ SubAgent │ │ SubAgent │ │ SubAgent │           │                │
+│  │ (scoped  │ │ (scoped  │ │ (scoped  │           │                │
+│  │  tools,  │ │  tools,  │ │  tools,  │           │                │
+│  │  own mem)│ │  own mem)│ │  own mem)│           │                │
+│  └────┬─────┘ └────┬─────┘ └────┬─────┘           │                │
+│       │             │            │                  │                │
+│       └─────────────┼────────────┘                  │                │
+│              Findings Bus                           │                │
+│                     │                               │                │
+│              monitorFindings()                       │                │
+│                     │                               │                │
+│                ┌────▼─────┐                         │                │
+│                │  SQLite  │◀────────────────────────┘                │
+│                │ (shared) │                                          │
+│                └──────────┘                                          │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+**Runner interface:** Both `Agent` (sequential) and `Coordinator` (parallel) implement the `Runner` interface (`Run()` + `EventsChan()`). The `NewRunner()` factory selects based on config. All consumers — `main.go`, `gateway.go`, `webui` — program against `Runner` and are unaware of which mode is active.
+
+### How one iteration works (sequential mode)
+
+1. **Action queue check**: If the action queue has a pending objective from a prior discovery, it takes priority over the gap heuristic. Two paths: *direct pivot* (valid `ToolHint` — skip LLM entirely) or *objective pivot* (inject objective as priority directive into the LLM tool-select prompt).
+2. **Gap heuristic** (if no queued action): Examines findings in SQLite. Identifies the entity type with the biggest gap (e.g., "have 47 domains but 0 port scans"). Provides a hint to the LLM.
+3. **Cheap LLM** receives: gap hint (or objective directive), entity counts, tool index, last tool's compressed output. Returns a `ToolDecision` struct. ~200 tokens in, ~50 tokens out.
+4. **Tool runner** loads the YAML manifest, constructs the command, executes via subprocess with timeout.
+5. **Parser engine** runs YAML-defined extractors against raw output. Produces structured findings.
+6. **Layer 1 — Signal analysis** (parse-tier LLM): Classifies the tool output by type (port_scan, web_crawl, etc.), then uses the output-type profile to detect signals — unexpected discoveries that the parser's YAML extractors weren't designed to find. Cheap, runs every iteration.
+7. **Layer 2 — Discovery engine** (smart-tier LLM, conditional): If Layer 1 found critical/high signals, the discovery engine evaluates them against the current objective and suggests *objective-focused* pivots ("dump exposed source code", not "run git-dumper"). Suggestions are pushed to the action queue with priority ordering.
+8. **Findings** are stored in SQLite. Signals are converted to `store.Finding` entries with freeform `EntityType`.
+9. **Context builder** assembles the next iteration's prompt from SQLite. Only counts + notable items + last tool summary.
+10. **Smart LLM** fires every N iterations or on stagnation. Authority on termination.
+
+### How parallel mode extends this
+
+After each main agent iteration, the coordinator calls `findReactiveGaps()` — comparing signal-derived entity types against the set of entity types covered by existing gap chains. Entity types that signals introduced but no chain covers represent *reactive gaps*. For each gap, `spawnSubAgent()` creates a goroutine with scoped tools, its own `AgentMemory`, and a budget (max iterations, max cost). Sub-agents report findings back via a channel (`FindingEvent`). The coordinator's `monitorFindings()` goroutine saves them to the shared SQLite store.
 
 ---
 
@@ -476,7 +541,159 @@ The smart model can:
 - **Stop before stagnation**: "We have enough findings to meet the bounty recon objective even though tools are still finding things."
 - **Suggest a pivot**: "The web surface is well-mapped. Switch to looking at the API endpoints in depth."
 
-### 3.4 Context management (`internal/agent/context.go`)
+### 3.4 Intelligence layers (`internal/agent/intelligence.go`, `discovery.go`)
+
+The original agent loop has a fundamental intelligence gap: the parser only extracts what YAML manifests define (domains, IPs, endpoints), so novel discoveries — `.git/HEAD` in a crawl, exposed MySQL in a port scan, debug headers — become generic entities invisible to the gap heuristic. Layer 1 and Layer 2 close this gap.
+
+**Layer 1 — Output-type signal analysis (`intelligence.go`)**
+
+Runs after every `parser.Extract()` call. Cheap (parse-tier LLM). Three steps:
+
+1. **Output type classification**: `getOutputType()` maps the tool's manifest tags/produces to one of 8 output types: `port_scan`, `web_crawl`, `http_response`, `web_screenshot`, `dns_resolve`, `vuln_scan`, `source_analysis`, `fuzz`. Priority-ordered rules in `outputTypeRules` — first match wins.
+
+2. **Profile lookup**: `getOutputProfile()` returns the matching `OutputTypeProfile` from `config.yaml`. Each profile contains `signal_examples` (what to look for), `noise_examples` (what to ignore), `priority_entities` (entity types that matter most), and `min_output_bytes` (skip tiny outputs).
+
+3. **LLM signal extraction**: `analyzeOutputSignals()` sends a truncated raw output sample plus the profile's examples to the parse-tier LLM. The LLM returns `[]Signal` — each with `Type`, `Value`, `Severity` (critical/high/medium/low), `EntityType`, and `Context`. No hardcoded regexes — the LLM generalizes from profile examples.
+
+Signals are converted to `store.Finding` entries via `signalsToFindings()` and stored alongside parser-extracted findings. This means novel entity types (e.g., `exposed_database`, `git_repository`, `debug_endpoint`) enter SQLite and become visible to the gap heuristic on the next iteration.
+
+**Layer 2 — Discovery engine (`discovery.go`)**
+
+Runs conditionally — only when Layer 1 detects critical or high-severity signals. Smart-tier LLM.
+
+`evaluateDiscovery()` receives the signals, current session state (entity counts, objective, mode, tools run), and available tool descriptions. It returns `[]ActionSuggestion` — each with:
+
+- `Objective` (always set): What to achieve, e.g., "dump exposed source code via .git directory"
+- `ToolHint` (optional): Specific tool name when the mapping is obvious, e.g., "git-dumper"
+- `Priority`: 1 (critical) through 5 (low)
+- `Reason`: Why this action matters
+
+Suggestions are pushed to `ActionQueue` — a thread-safe priority queue (lower number = higher priority). On the next iteration, `selectTool()` in `agent.go` checks the queue before the gap heuristic:
+
+1. **Direct pivot** — when `ToolHint` is set and the tool exists in the registry, skip the LLM entirely. Direct token savings.
+2. **Objective pivot** — when no tool hint, inject the objective as a priority directive into the LLM tool-select prompt via `FormatToolSelectWithObjective()`.
+
+This two-path design means obvious pivots (`.git/HEAD` found → run git-dumper) are instant, while ambiguous pivots still use LLM reasoning.
+
+**Layer 3 — Reactive parallelism (coordinator, see 3.5)**
+
+Demand-driven sub-agent spawning based on reactive gaps. Built on top of L1/L2.
+
+**All intelligence prompts are in `config.yaml`**, compiled-in defaults in `config.go`. Tunable without recompiling.
+
+```go
+// Signal detected by Layer 1
+type Signal struct {
+    Type       string  `json:"type"`        // e.g., "exposed_git", "open_database"
+    Value      string  `json:"value"`       // e.g., "/.git/HEAD returns 200"
+    Severity   string  `json:"severity"`    // critical, high, medium, low
+    EntityType string  `json:"entity_type"` // freeform — becomes store.Finding.EntityType
+    Context    string  `json:"context"`     // why this matters
+}
+
+// Action suggested by Layer 2
+type ActionSuggestion struct {
+    Objective string `json:"objective"`  // what to achieve
+    ToolHint  string `json:"tool_hint"`  // optional — skip LLM if valid
+    Priority  int    `json:"priority"`   // 1=critical, 5=low
+    Reason    string `json:"reason"`     // why
+}
+```
+
+### 3.5 Coordinator and sub-agents (`internal/agent/coordinator.go`, `subagent.go`, `task_registry.go`)
+
+When `subagent.enabled: true`, `NewRunner()` creates a `Coordinator` instead of a plain `Agent`. The coordinator runs the main agent loop and reactively spawns sub-agents for gaps that the main loop can't cover efficiently.
+
+**Task Registry (`task_registry.go`)**
+
+Tracks all agent tasks (main + sub-agents) with a full lifecycle:
+
+```go
+type TaskState string
+const (
+    TaskPending    TaskState = "pending"
+    TaskRunning    TaskState = "running"
+    TaskCompleted  TaskState = "completed"
+    TaskFailed     TaskState = "failed"
+    TaskCancelled  TaskState = "cancelled"
+)
+
+type Task struct {
+    ID          string
+    Description string
+    State       TaskState
+    StopReason  StopReason    // why it stopped: objective_met, budget_exhausted, etc.
+    Tools       []string      // scoped tool list
+    Iterations  int
+    MaxIters    int
+    Findings    []TaskOutput
+    Cancel      context.CancelFunc
+}
+```
+
+Thread-safe CRUD operations: `CreateTask()`, `UpdateState()`, `RecordOutput()`, `CancelTask()`, `Summary()`.
+
+**Sub-Agent (`subagent.go`)**
+
+A lightweight agent with scoped execution:
+
+- **Scoped tools**: Only tools relevant to the gap (e.g., a `git_repository` gap gets `git-dumper`, `trufflehog`, etc.)
+- **Own memory** (`AgentMemory`): Tracks tool history, signals seen, actions taken. Supports `Snapshot()` for context building and `Compact()` for memory management.
+- **Own action queue**: Layer 2 discovery within the sub-agent's scope
+- **Budget enforcement**: Max iterations and max cost per sub-agent (configurable)
+- **Findings bus**: Reports findings back to the coordinator via a `chan FindingEvent`
+
+```go
+type SubAgent struct {
+    id          string
+    task        *Task
+    tools       []tools.ToolSummary
+    memory      *AgentMemory
+    actionQueue *ActionQueue
+    router      *llm.Router
+    registry    *tools.Registry
+    parser      *tools.ParserEngine
+    store       *store.Store
+    config      *config.Config
+    session     *store.Session
+    findingsCh  chan<- FindingEvent
+}
+```
+
+The sub-agent's `Run()` method implements a turn loop: select tool → execute → parse → L1 signals → L2 discovery → repeat until done or budget exhausted. It calls `notifyFindings()` to send results to the coordinator.
+
+**Coordinator (`coordinator.go`)**
+
+Orchestrates the main agent and sub-agents:
+
+1. Runs the main agent loop (same as sequential mode)
+2. After each main iteration, calls `findReactiveGaps()`:
+   - Collects all entity types that L1 signals have introduced
+   - Compares against `allChainTypes()` — the set of entity types covered by `decider.go`'s priority chains
+   - Entity types present in signals but absent from chains are *reactive gaps*
+3. For each gap, `spawnSubAgent()` creates a task in the registry, selects scoped tools, and launches a goroutine
+4. `monitorFindings()` runs as a background goroutine, receiving findings from the bus and saving them to SQLite
+5. Budget enforcement: `isBudgetExhausted()` checks total cost and iteration limits across all agents
+
+**Runner interface (`agent.go`)**
+
+```go
+type Runner interface {
+    Run(ctx context.Context, session *store.Session) error
+    EventsChan() <-chan Event
+}
+
+func NewRunner(cfg *config.Config, ...) Runner {
+    if cfg.SubAgent.Enabled {
+        return NewCoordinator(cfg, ...)
+    }
+    return NewAgent(cfg, ...)
+}
+```
+
+All entry points — `main.go`, `gateway.go`, `webui` — use `Runner`. Switching between sequential and parallel mode is a single config toggle.
+
+### 3.6 Context management (`internal/agent/context.go`)
 
 The context builder is the most critical component for token efficiency. It assembles prompts from SQLite data with strict size budgets:
 
@@ -497,7 +714,7 @@ The context builder is the most critical component for token efficiency. It asse
 
 **Notable items selection:** For each entity type, the context builder picks the top 3-5 most "interesting" findings to include as examples. Interestingness is scored by: recency, uniqueness (only instance of that service version), severity (if vulnerability), and anomaly (unexpected status code, unusual header).
 
-### 3.5 Storage (`internal/store/`)
+### 3.7 Storage (`internal/store/`)
 
 SQLite via `modernc.org/sqlite` (pure Go, no CGO). Single file per session.
 
@@ -594,7 +811,7 @@ SELECT SUM(cost) as total_cost, SUM(prompt_tokens + completion_tokens) as total_
 FROM llm_calls WHERE session_id = ?;
 ```
 
-### 3.6 Web UI (`internal/webui/`)
+### 3.8 Web UI (`internal/webui/`)
 
 Embedded single-file UI served by the Go binary. No separate build step, no npm.
 
@@ -657,12 +874,22 @@ Dashboard panels:
 zoidberg/
 ├── cmd/
 │   └── zoidberg/
-│       └── main.go                 # CLI entry: parse flags, init components, start loop + webui
+│       └── main.go                 # CLI entry: parse flags, init components, start Runner + webui
 ├── internal/
 │   ├── agent/
-│   │   ├── agent.go                # Core loop: run → parse → decide → repeat
+│   │   ├── agent.go                # Core loop, Runner interface, NewRunner() factory, event types
+│   │   ├── iteration.go            # Extracted iteration logic: executeIteration(), executeToolWithRetry()
 │   │   ├── decider.go              # Gap heuristic, tool selection, done evaluation
-│   │   └── context.go              # Context builder: minimal prompts from findings
+│   │   ├── context.go              # Context builder: minimal prompts from findings + FormatToolSelectWithObjective()
+│   │   ├── intelligence.go         # Layer 1: Signal struct, output type mapping, analyzeOutputSignals()
+│   │   ├── discovery.go            # Layer 2: ActionSuggestion, ActionQueue, evaluateDiscovery()
+│   │   ├── coordinator.go          # Coordinator: reactive lifecycle, sub-agent spawning, findings bus
+│   │   ├── subagent.go             # SubAgent: scoped tools, AgentMemory, turn loop, budget enforcement
+│   │   ├── task_registry.go        # TaskRegistry: CRUD lifecycle for all agent tasks
+│   │   ├── concurrent.go           # Parallel tool execution (independent tools in same iteration)
+│   │   ├── recovery.go             # failureTracker, yieldTracker (thread-safe)
+│   │   ├── reflection.go           # Post-session reflection
+│   │   └── guardrails.go           # Safety checks
 │   ├── llm/
 │   │   ├── client.go               # LLMClient interface, tier router, cost tracking
 │   │   ├── openai.go               # OpenAI-compatible adapter (covers OpenAI/OpenRouter/Ollama/etc.)
@@ -675,9 +902,11 @@ zoidberg/
 │   ├── store/
 │   │   └── store.go                # SQLite: findings, tool runs, raw output, LLM calls, sessions
 │   ├── config/
-│   │   └── config.go               # Config loading/validation, env var expansion
+│   │   └── config.go               # Config loading/validation, env var expansion, intelligence + subagent defaults
+│   ├── channel/
+│   │   └── gateway.go              # Managed sessions, uses Runner interface
 │   └── webui/
-│       ├── server.go               # HTTP routes, WebSocket handler, embed.FS for static
+│       ├── server.go               # HTTP routes, WebSocket handler, embed.FS for static, uses Runner interface
 │       ├── handlers.go             # API: session state, findings, config CRUD, tool manifest editing
 │       └── static/
 │           └── index.html          # Single-file embedded UI (HTML + CSS + JS)
@@ -701,13 +930,24 @@ zoidberg/
 │   ├── analysis.md                 # Smart LLM: evaluate findings, suggest pivots
 │   ├── done_eval.md                # Smart LLM: is the objective met?
 │   └── raw_review.md               # Smart LLM: review truncated raw output
-├── config.yaml                      # User config: providers, models, tiers, defaults
+├── docs/
+│   ├── ARCHITECTURE.md             # This document
+│   └── PARALLEL_SUBAGENT_DESIGN.md # Detailed design spec for intelligence + sub-agent layers
+├── config.yaml                      # User config: providers, models, tiers, intelligence profiles, subagent settings
 ├── go.mod
 ├── go.sum
 └── README.md
 ```
 
-**File count:** 14 Go files, 1 HTML file, ~12+ YAML tool manifests, 4 prompt templates, 1 config file. Minimal by design.
+**File count:** ~20 Go files, 1 HTML file, ~12+ YAML tool manifests, 4 prompt templates, 1 config file, 2 design docs.
+
+**New files (intelligence + sub-agent architecture):**
+- `iteration.go` — extracted reusable iteration logic from `agent.go`
+- `intelligence.go` — Layer 1 signal analysis
+- `discovery.go` — Layer 2 discovery engine + action queue
+- `coordinator.go` — parallel orchestration
+- `subagent.go` — scoped sub-agent with own memory
+- `task_registry.go` — task lifecycle management
 
 **Build:** `go build -o zoidberg ./cmd/zoidberg/` — produces a single binary with embedded static assets.
 
@@ -1231,5 +1471,8 @@ These are explicitly deferred — not blocking the build, but worth revisiting:
 - **Human-in-the-loop**: Pause before exploitation tools? Confirm before credential testing?
 - **Report generation**: Auto-generate a findings report at session end?
 - **Plugin system**: Allow users to add custom extractor types via Go plugins or WASM?
-- **Session resume**: Pick up a scan after crash/restart using SQLite state?
-- **Parallel sessions**: Run multiple scans concurrently on the same binary?
+- **Session resume**: SQLite has full state. `AgentMemory` persistence (serialize to JSON) would allow sub-agents to resume. Currently in-memory only — needs real-world testing to determine if persistence adds enough value vs. replaying from SQLite.
+- **Parallel sessions**: The `Coordinator` + `Runner` interface supports this at the architecture level. Each session gets its own `Runner` instance. `gateway.go` already manages per-session `Runner` instances via `ManagedSession`. The remaining concern is SQLite write contention under parallel sessions — `PRAGMA busy_timeout=5000` is a first mitigation; a write queue may be needed under real load.
+- **Reflection integration**: Post-session reflection (`reflection.go`) could feed back into intelligence profiles — e.g., if a signal type consistently leads to valuable discoveries, auto-boost its priority. Under-specified, deferred.
+- **Output type profile tuning**: The 8 default profiles (port_scan, web_crawl, http_response, etc.) cover common cases. Real-world testing may reveal missing profiles or over-triggering on noise examples.
+- **Sub-agent tool scoping heuristic**: Currently `findReactiveGaps()` relies on entity types not covered by `decider.go` chains. A smarter approach might consider tool co-occurrence patterns or objective affinity.

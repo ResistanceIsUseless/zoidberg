@@ -74,18 +74,24 @@ func completeViaFunctionCall[T any](ctx context.Context, router *Router, client 
 
 	resp, err := client.Complete(ctx, req)
 	if err != nil {
-		return zero, fmt.Errorf("function call: %w", err)
+		// If function calling fails entirely (e.g., API error), fall back to
+		// JSON-in-prompt approach which doesn't send tool definitions.
+		return completeViaJSONFallback[T](ctx, router, client, tc, tier, model, messages)
 	}
 
 	// Track cost through Router.
-	if router.cfg.LLM.CostTracking {
-		router.trackCost(tier, resp.Usage)
-	}
+	router.trackCost(ctx, tier, resp.Model, resp.Usage)
 
 	// Look for the tool call in the response.
 	if len(resp.ToolCalls) == 0 {
-		// Some models return the JSON in content instead.
-		return parseJSONContent[T](resp.Content)
+		// Some models return the JSON in content instead of a tool call.
+		result, parseErr := parseJSONContent[T](resp.Content)
+		if parseErr != nil {
+			// Content isn't valid JSON either (e.g., prose). Fall back to
+			// the JSON-in-prompt approach for a clean retry.
+			return completeViaJSONFallback[T](ctx, router, client, tc, tier, model, messages)
+		}
+		return result, nil
 	}
 
 	argsJSON := resp.ToolCalls[0].Function.Arguments
@@ -102,6 +108,15 @@ func completeViaFunctionCall[T any](ctx context.Context, router *Router, client 
 
 	var result T
 	if err := json.Unmarshal([]byte(argsJSON), &result); err != nil {
+		// If T is a slice and the LLM returned a single object instead of an array,
+		// wrap it in an array before giving up.
+		t := reflect.TypeOf(result)
+		if t != nil && t.Kind() == reflect.Slice && len(argsJSON) > 0 && argsJSON[0] == '{' {
+			wrapped := "[" + argsJSON + "]"
+			if err2 := json.Unmarshal([]byte(wrapped), &result); err2 == nil {
+				return result, nil
+			}
+		}
 		// Fall back to treating the whole args as the result.
 		if err2 := json.Unmarshal([]byte(resp.ToolCalls[0].Function.Arguments), &result); err2 != nil {
 			return zero, fmt.Errorf("unmarshal tool call args: %w", err)
@@ -151,9 +166,7 @@ func completeViaJSONFallback[T any](ctx context.Context, router *Router, client 
 		}
 
 		// Track cost through Router.
-		if router.cfg.LLM.CostTracking {
-			router.trackCost(tier, resp.Usage)
-		}
+		router.trackCost(ctx, tier, resp.Model, resp.Usage)
 
 		result, err := parseJSONContent[T](resp.Content)
 		if err == nil {

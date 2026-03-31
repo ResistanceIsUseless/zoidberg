@@ -122,10 +122,24 @@ func IdentifyGap(ctx *AgentContext, registry *tools.Registry) *GapAnalysis {
 		EntityCounts: ctx.EntityCounts,
 	}
 
+	// The target itself implicitly satisfies the first entity type in its
+	// chain. E.g., if the target is "example.com" (TargetDomain), the chain
+	// starts with "domain" — but we already *have* a domain. Similarly for
+	// TargetURL→"endpoint" and TargetIP→"host"/"ip". Without this, the gap
+	// heuristic gets stuck demanding findings for an entity type that the
+	// target already represents.
+	implicitEntity := implicitEntityForTarget(targetType)
+
 	// Walk the priority chain. The first entity type with zero count
 	// (or significantly under-explored) is the gap.
 	for _, entityType := range chain {
 		count := ctx.EntityCounts[entityType]
+
+		// If this entity type is implicitly satisfied by the target itself,
+		// treat it as having at least 1 finding.
+		if count == 0 && entityType == implicitEntity {
+			count = 1
+		}
 
 		// Check if any tool that produces this type has been run.
 		available := registry.ToolsForGap(entityType)
@@ -154,6 +168,10 @@ func IdentifyGap(ctx *AgentContext, registry *tools.Registry) *GapAnalysis {
 				if idx > 0 {
 					prevType := chain[idx-1]
 					prevCount := ctx.EntityCounts[prevType]
+					// Also apply the implicit entity boost to prev count.
+					if prevCount == 0 && prevType == implicitEntity {
+						prevCount = 1
+					}
 					if prevCount > 0 && count > 0 && prevCount >= count*10 {
 						gap.GapType = entityType
 						gap.Reason = fmt.Sprintf("have %d %s but only %d %s",
@@ -190,6 +208,22 @@ func IdentifyGap(ctx *AgentContext, registry *tools.Registry) *GapAnalysis {
 	gap.GapType = "unknown"
 	gap.Reason = "no tools available for any entity type in the priority chain"
 	return gap
+}
+
+// implicitEntityForTarget returns the entity type that the target itself
+// already satisfies. E.g., a domain target implicitly has 1 domain entity,
+// a URL target implicitly has 1 endpoint, etc.
+func implicitEntityForTarget(tt TargetType) string {
+	switch tt {
+	case TargetDomain:
+		return "domain"
+	case TargetIP:
+		return "ip"
+	case TargetURL:
+		return "endpoint"
+	default:
+		return ""
+	}
 }
 
 // IdentifyGapSkipping finds the next gap in the priority chain where at least

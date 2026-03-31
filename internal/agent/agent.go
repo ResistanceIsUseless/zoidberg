@@ -51,10 +51,23 @@ type EventFindingsNew struct {
 	Types map[string]int `json:"types"`
 }
 
+type EventSignalsDetected struct {
+	Tool    string   `json:"tool"`
+	Count   int      `json:"count"`
+	Signals []Signal `json:"signals"`
+}
+
 type EventAnalysis struct {
 	Done           bool   `json:"done"`
 	Reason         string `json:"reason"`
 	NextSuggestion string `json:"next,omitempty"`
+}
+
+// EventDiscoveryActions is emitted when the Discovery Engine (Layer 2)
+// recommends follow-up objectives based on high-priority signals.
+type EventDiscoveryActions struct {
+	Count   int                `json:"count"`
+	Actions []ActionSuggestion `json:"actions"`
 }
 
 type EventCostUpdate struct {
@@ -70,6 +83,37 @@ type EventDone struct {
 type EventError struct {
 	Tool    string `json:"tool,omitempty"`
 	Message string `json:"message"`
+}
+
+// ── Runner interface ───────────────────────────────────────────────────────
+
+// Runner is the common interface for anything that can drive an agent session.
+// Both Agent (sequential) and Coordinator (parallel-capable) implement this.
+// Consumers (main.go, gateway, webui) program against Runner so they work
+// transparently with either backend.
+type Runner interface {
+	// Run executes the agent loop for the given session.
+	Run(ctx context.Context, sessionID string) error
+
+	// EventsChan returns the buffered channel that carries UI events.
+	EventsChan() chan Event
+}
+
+// NewRunner creates the appropriate Runner based on config.
+// When subagents are enabled, returns a Coordinator (supports parallel sub-agents).
+// Otherwise returns a plain Agent (sequential with intelligence layers).
+func NewRunner(
+	router *llm.Router,
+	registry *tools.Registry,
+	runner *tools.Runner,
+	parser *tools.ParserEngine,
+	s *store.Store,
+	cfg *config.Config,
+) Runner {
+	if cfg.SubAgent.Enabled {
+		return NewCoordinator(router, registry, runner, parser, s, cfg)
+	}
+	return NewAgent(router, registry, runner, parser, s, cfg)
 }
 
 // ── Agent ──────────────────────────────────────────────────────────────────
@@ -95,6 +139,10 @@ type Agent struct {
 
 	// Track the current gap type being worked on (for yield tracking).
 	currentGap string
+
+	// Discovery engine action queue — objective-focused pivots from Layer 2.
+	// When non-empty, selectTool() pops from here instead of calling the LLM.
+	actionQueue *ActionQueue
 }
 
 // NewAgent creates an agent with all dependencies wired.
@@ -118,8 +166,12 @@ func NewAgent(
 		yieldTracker: newYieldTracker(),
 		promptsDir:   cfg.Prompts.Dir,
 		Events:       make(chan Event, 100),
+		actionQueue:  NewActionQueue(),
 	}
 }
+
+// EventsChan returns the agent's event channel (satisfies Runner interface).
+func (a *Agent) EventsChan() chan Event { return a.Events }
 
 // loadPrompt reads a prompt template from disk, falling back to a
 // hardcoded default if the file is missing or unreadable.
@@ -145,6 +197,22 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 	if err != nil {
 		return fmt.Errorf("get session: %w", err)
 	}
+
+	// Register LLM call logging hook — persists every API call to llm_calls table.
+	a.router.SetCallHook(func(rec llm.LLMCallRecord) {
+		if err := a.store.SaveLLMCall(sessionID, store.LLMCall{
+			Tier:             rec.Tier,
+			Provider:         rec.Provider,
+			Model:            rec.Model,
+			PromptTokens:     rec.PromptTokens,
+			CompletionTokens: rec.CompletionTokens,
+			Cost:             rec.Cost,
+			Purpose:          rec.Purpose,
+		}); err != nil {
+			log.Printf("[agent] Failed to log LLM call: %v", err)
+		}
+	})
+	defer a.router.SetCallHook(nil) // clean up hook when run ends
 
 	maxIter := a.config.Agent.MaxIterations
 	evalInterval := a.config.Agent.SmartEvalInterval
@@ -379,179 +447,8 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 			}
 		}
 
-		// ── 5. Cheap LLM selects tool ─────────────────────────────────
-		decision, err := a.selectTool(ctx, agentCtx, gap)
-		if err != nil {
-			a.emit("error", EventError{Message: fmt.Sprintf("tool selection failed: %v", err)})
-			log.Printf("[agent] Tool selection failed: %v", err)
-			// Only count actual LLM/API failures toward the abort threshold.
-			// "Tool not in available set" is a hallucination — penalise lightly
-			// by recording against a per-gap soft key, not the global hard limit.
-			if strings.Contains(err.Error(), "not in the available set") {
-				a.failTracker.RecordFailure("_llm_hallucination_"+gap.GapType, err.Error())
-			} else {
-				a.failTracker.RecordFailure("_llm_select", err.Error())
-			}
-			a.store.IncrementIteration(sessionID)
-			continue
-		}
-
-		a.emit("tool_selected", EventToolSelected{
-			Tool:   decision.Tool,
-			Args:   decision.Args,
-			Reason: decision.Reason,
-		})
-		log.Printf("[agent] Selected: %s — %s", decision.Tool, decision.Reason)
-
-		// ── 5b. Guardrail checks ────────────────────────────────────────
-		guardrails := defaultGuardrails()
-		guardResult := ApplyGuardrails(decision, guardrails, agentCtx)
-		if guardResult.Blocked {
-			a.emit("error", EventError{
-				Tool:    decision.Tool,
-				Message: fmt.Sprintf("guardrail blocked: %s", guardResult.BlockedBy),
-			})
-			log.Printf("[agent] Guardrail BLOCKED tool %s: %s", decision.Tool, guardResult.BlockedBy)
-			a.failTracker.RecordFailure(decision.Tool, "guardrail_blocked")
-			a.store.IncrementIteration(sessionID)
-			continue
-		}
-		if len(guardResult.Warnings) > 0 {
-			for _, w := range guardResult.Warnings {
-				a.emit("error", EventError{
-					Tool:    decision.Tool,
-					Message: w,
-				})
-				log.Printf("[agent] Guardrail warning: %s", w)
-			}
-		}
-
-		// ── 6. Load manifest and run tool (with retry) ────────────────
-		manifest, err := a.registry.GetTool(decision.Tool)
-		if err != nil {
-			a.emit("error", EventError{
-				Tool:    decision.Tool,
-				Message: fmt.Sprintf("unknown tool: %v", err),
-			})
-			log.Printf("[agent] Unknown tool %s: %v", decision.Tool, err)
-			a.store.IncrementIteration(sessionID)
-			continue
-		}
-
-		// Merge target into args if not present.
-		if decision.Args == nil {
-			decision.Args = make(map[string]string)
-		}
-		if _, ok := decision.Args["target"]; !ok {
-			decision.Args["target"] = session.Target
-		}
-
-		// Smart target resolution: if the tool requires "ip" and the current
-		// target is a domain (no dots-only pattern), substitute with a resolved
-		// IP from findings so tools like nmap don't fail DNS resolution.
-		a.resolveTargetForTool(sessionID, manifest, decision.Args)
-
-		var result *tools.RunResult
-		maxAttempts := a.failTracker.MaxRetries() + 1
-	retryLoop:
-		for attempt := 1; attempt <= maxAttempts; attempt++ {
-			result = a.runTool(ctx, sessionID, manifest, decision.Args)
-
-			if result.Error == nil {
-				break
-			}
-
-			// Don't retry on context cancellation.
-			if ctx.Err() != nil {
-				break
-			}
-
-			if attempt < maxAttempts {
-				log.Printf("[agent] Tool %s failed (attempt %d/%d): %v — retrying in 2s",
-					decision.Tool, attempt, maxAttempts, result.Error)
-				a.emit("error", EventError{
-					Tool:    decision.Tool,
-					Message: fmt.Sprintf("attempt %d/%d failed: %v (retrying)", attempt, maxAttempts, result.Error),
-				})
-				select {
-				case <-time.After(2 * time.Second):
-				case <-ctx.Done():
-					break retryLoop
-				}
-			}
-		}
-
-		a.emit("tool_complete", EventToolComplete{
-			Tool:       decision.Tool,
-			DurationMs: result.Duration.Milliseconds(),
-			ExitCode:   result.ExitCode,
-		})
-
-		if result.Error != nil {
-			a.failTracker.RecordFailure(decision.Tool, result.Error.Error())
-			a.yieldTracker.RecordZeroYield(decision.Tool, a.currentGap)
-			a.emit("error", EventError{
-				Tool:    decision.Tool,
-				Message: result.Error.Error(),
-			})
-			log.Printf("[agent] Tool %s failed after %d attempt(s): %v",
-				decision.Tool, maxAttempts, result.Error)
-			a.saveToolRun(sessionID, decision, result, 0)
-			a.store.IncrementIteration(sessionID)
-			continue
-		}
-
-		// Tool succeeded — reset failure tracking.
-		a.failTracker.RecordSuccess(decision.Tool)
-
-		log.Printf("[agent] %s completed in %dms (exit=%d, stdout=%d bytes)",
-			decision.Tool, result.Duration.Milliseconds(),
-			result.ExitCode, len(result.Stdout))
-
-		// ── 7. Parse + compress output ─────────────────────────────────
-		parsed := a.parser.Extract(manifest, result)
-		findings := convertFindings(sessionID, decision.Tool, parsed)
-
-		// ── 8. Optional: smart LLM raw review ─────────────────────────
-		if manifest.Parsing.LLMReview != nil && manifest.Parsing.LLMReview.Enabled {
-			if a.shouldReviewRaw(manifest, agentCtx) {
-				extras, err := a.reviewRaw(ctx, manifest, result)
-				if err != nil {
-					log.Printf("[agent] Raw review failed for %s: %v", decision.Tool, err)
-				} else {
-					findings = append(findings, extras...)
-				}
-			}
-		}
-
-		// ── 9. Store everything ────────────────────────────────────────
-		inserted, err := a.store.SaveFindings(sessionID, findings)
-		if err != nil {
-			log.Printf("[agent] Failed to save findings: %v", err)
-		}
-
-		// Track yield for stagnation prevention.
-		if inserted == 0 {
-			a.yieldTracker.RecordZeroYield(decision.Tool, a.currentGap)
-			log.Printf("[agent] %s produced 0 new findings for gap %q (tracking)", decision.Tool, a.currentGap)
-		} else {
-			a.yieldTracker.RecordYield(decision.Tool, a.currentGap, inserted)
-			if a.yieldTracker.IsExhausted(decision.Tool, a.currentGap) {
-				log.Printf("[agent] %s exhausted for gap %q (diminishing returns)", decision.Tool, a.currentGap)
-			}
-		}
-
-		runID := a.saveToolRun(sessionID, decision, result, inserted)
-
-		// Store raw output (compressed).
-		if err := a.store.SaveRawOutput(runID, result.Stdout, result.Stderr); err != nil {
-			log.Printf("[agent] Failed to save raw output: %v", err)
-		}
-
-		a.emit("findings_new", EventFindingsNew{
-			Count: inserted,
-			Types: countByType(findings),
-		})
+		// ── 5. Execute single-tool iteration (select → guardrails → run → parse → store) ──
+		iterResult := a.executeIteration(ctx, sessionID, agentCtx, gap)
 
 		// Cost update.
 		costs := a.router.GetCostSession()
@@ -563,7 +460,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 		a.store.IncrementIteration(sessionID)
 		a.persistSessionCost(sessionID)
 		log.Printf("[agent] Iteration %d complete — %d new findings stored",
-			session.Iteration, inserted)
+			session.Iteration, iterResult.Inserted)
 	}
 }
 
@@ -573,6 +470,12 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 // The LLM sees ALL available (non-blacklisted, non-exhausted) tools, not just gap-filtered
 // ones. The gap is provided as a soft hint. This mirrors how OpenCode/Goose
 // work — the model has full agency over what to do next.
+//
+// DISCOVERY PIVOT: If the action queue (from Layer 2 Discovery Engine) has
+// entries, the highest-priority action is popped and converted to a ToolDecision.
+// If the action has a valid ToolHint, the LLM call is skipped entirely (token savings).
+// If the ToolHint is empty or invalid, the objective is injected into the normal
+// LLM tool-select prompt as a priority directive.
 func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *GapAnalysis) (*ToolDecision, error) {
 	// Build the full set of non-blacklisted, non-exhausted tools.
 	// We use gap as a hint but show all tools — exhaustion is per-gap, so a
@@ -599,6 +502,66 @@ func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *Gap
 		allowedSet[strings.ToLower(ts.Name)] = true
 	}
 
+	// ── CHECK ACTION QUEUE FIRST — discovery-driven pivots take priority ──
+	// If the Discovery Engine (Layer 2) queued follow-up actions, pop the
+	// highest-priority one. If it has a valid ToolHint, skip the LLM call
+	// entirely. Otherwise, inject the objective into the LLM prompt.
+	if action, ok := a.actionQueue.Pop(); ok {
+		if action.ToolHint != "" && allowedSet[strings.ToLower(action.ToolHint)] {
+			// Direct pivot — tool hint is valid, skip LLM call entirely.
+			toolName := action.ToolHint
+			// Normalize casing.
+			for _, ts := range available {
+				if strings.EqualFold(ts.Name, toolName) {
+					toolName = ts.Name
+					break
+				}
+			}
+			log.Printf("[agent] Discovery pivot (direct): %s — %s", toolName, action.Reason)
+			return &ToolDecision{
+				Tool:   toolName,
+				Args:   action.StringArgs(),
+				Reason: fmt.Sprintf("[DISCOVERY] %s (signal: %s)", action.Reason, action.SignalSource),
+			}, nil
+		}
+
+		// Objective-only pivot — inject objective into LLM prompt as priority directive.
+		// The LLM picks the best tool for the objective. Still saves context vs
+		// having no guidance at all.
+		log.Printf("[agent] Discovery pivot (objective): %s — %s", action.Objective, action.Reason)
+		prompt := agentCtx.FormatToolSelectWithObjective(gap, available, &action)
+
+		systemPrompt := a.loadPrompt("tool_select.md",
+			"You are an autonomous offensive security agent. Decide the best next action given the full situation. Respond only with valid JSON.")
+
+		messages := []llm.Message{
+			{Role: "system", Content: systemPrompt},
+			{Role: "user", Content: prompt},
+		}
+
+		decision, err := llm.CompleteStructured[ToolDecision](llm.WithPurpose(ctx, "tool_select_discovery"), a.router, "cheap", messages)
+		if err != nil {
+			return nil, fmt.Errorf("cheap LLM (discovery objective): %w", err)
+		}
+
+		// Annotate the reason with discovery context.
+		decision.Reason = fmt.Sprintf("[DISCOVERY] %s — %s", action.Objective, decision.Reason)
+
+		// Validate + normalize (same as normal path below).
+		if !allowedSet[strings.ToLower(decision.Tool)] {
+			return nil, fmt.Errorf("LLM selected tool %q which is not available (discovery objective: %s)", decision.Tool, action.Objective)
+		}
+		for _, ts := range available {
+			if strings.EqualFold(ts.Name, decision.Tool) {
+				decision.Tool = ts.Name
+				break
+			}
+		}
+		return &decision, nil
+	}
+
+	// ── Normal LLM-based selection ─────────────────────────────────────────
+
 	// Gap tools are hints — mark them in the context but don't restrict selection.
 	prompt := agentCtx.FormatToolSelect(gap, available)
 
@@ -610,7 +573,7 @@ func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *Gap
 		{Role: "user", Content: prompt},
 	}
 
-	decision, err := llm.CompleteStructured[ToolDecision](ctx, a.router, "cheap", messages)
+	decision, err := llm.CompleteStructured[ToolDecision](llm.WithPurpose(ctx, "tool_select"), a.router, "cheap", messages)
 	if err != nil {
 		return nil, fmt.Errorf("cheap LLM: %w", err)
 	}
@@ -655,7 +618,7 @@ func (a *Agent) evaluateDone(ctx context.Context, agentCtx *AgentContext) (*Anal
 		{Role: "user", Content: prompt},
 	}
 
-	result, err := llm.CompleteStructured[AnalysisResult](ctx, a.router, "smart", messages)
+	result, err := llm.CompleteStructured[AnalysisResult](llm.WithPurpose(ctx, "done_eval"), a.router, "smart", messages)
 	if err != nil {
 		return nil, fmt.Errorf("smart LLM: %w", err)
 	}
@@ -684,7 +647,7 @@ func (a *Agent) reviewRaw(ctx context.Context, manifest *tools.ToolManifest, res
 	}
 
 	var rawFindings []RawReviewFinding
-	rawFindings, err := llm.CompleteStructured[[]RawReviewFinding](ctx, a.router, "smart", messages)
+	rawFindings, err := llm.CompleteStructured[[]RawReviewFinding](llm.WithPurpose(ctx, "raw_review"), a.router, "smart", messages)
 	if err != nil {
 		return nil, fmt.Errorf("raw review LLM: %w", err)
 	}

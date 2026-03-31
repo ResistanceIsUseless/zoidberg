@@ -1,81 +1,216 @@
-# Zoidberg - Autonomous Security Agent
+# Zoidberg
 
-Zoidberg is an autonomous security agent that can perform network reconnaissance, penetration testing, and vulnerability scanning without human intervention.
+Autonomous security agent that chains tools, detects signals in output, and pivots without human intervention.
 
-## Features
+## What It Does
 
-- **Autonomous Tool Chaining**: Intelligently selects and chains security tools
-- **Multi-Model LLM Integration**: Works with OpenRouter and local LLM Studio models
-- **Smart Planning**: Uses planning and reflection to optimize security workflows
-- **Comprehensive Reporting**: Generates detailed Markdown reports of findings
-- **Private Network Support**: Enhanced guardrails allow private network pentesting in appropriate modes
-- **Multiple Channel Support**: Discord, iMessage integration for command-driven scans
+Zoidberg runs security reconnaissance and penetration testing autonomously. It selects tools, parses output, identifies gaps in coverage, and iterates until the attack surface is mapped or a budget limit is reached.
 
-## New Features
+The intelligence layer analyzes raw tool output for signals that structural parsers miss (exposed `.git` directories, dangling CNAMEs, default credentials) and spawns follow-up actions automatically.
 
-- **Improved Reporting**: Added comprehensive Markdown report generation
-- **OpenRouter Integration**: Full support for Claude 3.5 Sonnet
-- **Private Network Testing**: Modified guardrail behavior in pentest mode
-- **Vulnerability Scanning**: Enhanced nmap and nuclei tool configurations
-- **Automation Scripts**: Added scan_and_report.sh for automated scanning pipelines
+## Install
 
-## Configuration
+**Requirements:** Go 1.24+, macOS or Linux
 
-The `config.yaml` file can be configured to use various LLM providers:
+```bash
+git clone https://github.com/ResistanceIsUseless/zoidberg.git
+cd zoidberg
+go build -o zoidberg ./cmd/zoidberg
+```
+
+### External Tools
+
+Zoidberg orchestrates external security tools via YAML manifests in `tools/`. Install the ones you need:
+
+```bash
+# ProjectDiscovery suite (Go tools)
+go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
+go install github.com/projectdiscovery/httpx/cmd/httpx@latest
+go install github.com/projectdiscovery/dnsx/cmd/dnsx@latest
+go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
+go install github.com/projectdiscovery/katana/cmd/katana@latest
+
+# Other Go tools
+go install github.com/tomnomnom/waybackurls@latest
+go install github.com/ffuf/ffuf/v2@latest
+
+# System packages (macOS)
+brew install nmap curl
+
+# Python tools (if needed for code_review mode)
+pip install pip-audit semgrep
+
+# trufflehog
+brew install trufflehog
+```
+
+`subscope` and `webscope` are custom tools — install them separately if available. Zoidberg gracefully skips any tool not found in `$PATH`.
+
+### LLM Provider Setup
+
+Zoidberg uses Claude via OAuth (Claude Code credentials). No API key is required if you have Claude Code installed — tokens are read from macOS Keychain automatically.
+
+Run the setup wizard to configure providers:
+
+```bash
+./zoidberg setup
+```
+
+Or edit `config.yaml` directly:
 
 ```yaml
 llm:
   providers:
-    openrouter:
-      api_url: "https://openrouter.ai/api/v1"
-      api_key: "${OPENROUTER_API_KEY}"
-      supports_tool_use: true
-    lmstudio:
-      base_url: "http://192.168.0.30:1234/v1" 
-      supports_tool_use: false
+    claude:
+      base_url: "https://api.anthropic.com/v1"
+      # Uses Claude Code OAuth — no api_key needed
+    # Or use OpenRouter with an API key:
+    # openrouter:
+    #   api_url: "https://openrouter.ai/api/v1"
+    #   api_key: "${OPENROUTER_API_KEY}"
+    #   supports_tool_use: true
 
   tiers:
     cheap:
-      provider: openrouter
-      model: "anthropic/claude-3.5-sonnet"
-      max_tokens: 1024
-      temperature: 0.3
+      provider: claude
+      model: "claude-haiku-4-5"
     smart:
-      provider: openrouter 
-      model: "anthropic/claude-3.5-sonnet"
-      max_tokens: 4096
-      temperature: 0.7
+      provider: claude
+      model: "claude-sonnet-4-5"
 ```
 
 ## Usage
 
-Basic scanning:
-```
-./zoidberg --target example.com --mode recon
-./zoidberg --target 192.168.0.0/24 --mode pentest
+### Natural Language
+
+```bash
+zoidberg "do recon on example.com and find vulnerabilities"
+zoidberg "do a network penetration test of 192.168.0.0/24"
+zoidberg "review the source code at https://github.com/org/repo for p0/p1 bugs"
 ```
 
-Natural language commands:
-```
-./zoidberg "do a network penetration test of 192.168.0.0/24"
-./zoidberg "do recon on example.com and find vulnerabilities"
+### Explicit Flags
+
+```bash
+zoidberg --target example.com --mode recon
+zoidberg --target 192.168.0.0/24 --mode pentest
+zoidberg --target example.com --mode bounty --webui :8080
 ```
 
-Generating reports:
-```
-./zoidberg report latest ./reports
+### Other Commands
+
+```bash
+zoidberg report <session-id|latest> [output-dir]   # Generate markdown report
+zoidberg eval [--provider X] [--quick]              # Benchmark LLM models
+zoidberg --resume <session-id|latest>               # Resume a session
+zoidberg --agent --channel discord                  # Listen on chat channels
 ```
 
-Automated scanning and reporting:
+### Modes
+
+| Mode | Description |
+|------|-------------|
+| `recon` | Passive + active reconnaissance, attack surface mapping |
+| `bounty` | Bug bounty focused — breadth-first, then depth on findings |
+| `pentest` | Network penetration testing, private network support |
+| `ctf` | CTF challenge solving with credential chaining |
+| `code_review` | Static analysis of source code repos |
+
+## Architecture
+
 ```
-./scripts/scan_and_report.sh 192.168.0.1/24 pentest ./reports
+zoidberg
+├── cmd/zoidberg/          CLI entry, eval, report
+├── internal/
+│   ├── agent/             Core agent loop + intelligence layers
+│   │   ├── agent.go       Main agent: tool select → execute → parse → iterate
+│   │   ├── intelligence.go Layer 1: signal detection on raw tool output
+│   │   ├── discovery.go   Layer 2: objective-focused pivot suggestions
+│   │   ├── coordinator.go Parallel coordinator (spawns sub-agents)
+│   │   ├── subagent.go    Scoped sub-agent with own memory + tool set
+│   │   ├── iteration.go   Extracted iteration helpers
+│   │   ├── decider.go     Gap analysis + entity chain heuristics
+│   │   ├── context.go     LLM context builder (tool listing, anti-contamination)
+│   │   ├── planning.go    Strategic planning + revision
+│   │   └── reflection.go  Post-iteration reflection
+│   ├── llm/               Multi-provider LLM client (Claude, OpenRouter, LM Studio)
+│   │   ├── client.go      Router, tier system, cost tracking, call hooks
+│   │   ├── structured.go  CompleteStructured[T] — function calling + JSON fallback
+│   │   └── claude_auth.go OAuth token management (macOS Keychain)
+│   ├── tools/             Tool execution engine
+│   │   ├── registry.go    YAML manifest loading, preset resolution
+│   │   ├── runner.go      Process execution, flag sanitization, decompression
+│   │   └── parser.go      Output parsing (extractors per entity type)
+│   ├── store/             SQLite persistence (sessions, findings, LLM calls)
+│   ├── config/            YAML config loading with env var expansion
+│   ├── channel/           Chat adapters (Discord, Slack, iMessage)
+│   ├── webui/             Web dashboard
+│   └── ratelimit/         Tool execution rate limiting
+├── tools/                 14 YAML tool manifests
+├── config.yaml            All configuration including LLM prompts
+└── docs/                  Design docs + architecture reference
 ```
 
-## Requirements
+### Intelligence Layers
 
-- Go 1.21 or higher
-- For LM Studio integration: LM Studio running with API endpoint
-- For OpenRouter: Valid API key
+The agent has two intelligence layers that run after every tool execution:
+
+**Layer 1 — Signal Detection** analyzes raw tool output using LLM + output-type profiles (8 profiles: `web_crawl`, `http_response`, `port_scan`, `dns_resolve`, `vuln_scan`, `source_analysis`, `fuzz`, `web_screenshot`). Detects signals that structural parsers miss — exposed source control, dangling CNAMEs, default credentials.
+
+**Layer 2 — Discovery Engine** runs when critical signals are found. Suggests objective-focused actions ("dump exposed source code", "test database auth") rather than specific tools. The action queue feeds into tool selection, letting the agent pivot reactively to unexpected discoveries.
+
+### Sub-Agent Architecture
+
+When `subagent.enabled: true` in config, a Coordinator replaces the single Agent:
+
+- Main agent runs the normal loop
+- Coordinator detects reactive gaps (signal-derived entity types with no chain coverage)
+- Sub-agents are spawned as goroutines with scoped tool sets and independent memory
+- Findings bus aggregates results; budget enforcement prevents runaway costs
+
+### LLM Call Logging
+
+Every LLM call is logged to SQLite with purpose annotation (`tool_select`, `signal_analysis`, `discovery`, `raw_review`, `done_eval`, etc.), token counts, cost, and model used. The web UI surfaces session costs from this data.
+
+## Configuration
+
+All LLM prompts (signal analysis, discovery engine, tool selection) are defined in `config.yaml` under the `intelligence:` section. Profiles and prompts are tunable without recompiling.
+
+Key config sections:
+
+| Section | Purpose |
+|---------|---------|
+| `llm.providers` | LLM provider credentials and endpoints |
+| `llm.tiers` | Model assignments per tier (cheap, smart, parse, chat) |
+| `agent` | Max iterations, stagnation threshold, eval interval |
+| `budget` | Per-session cost limits and warning thresholds |
+| `rate_limits` | Concurrent tool limits, per-tool cooldowns |
+| `intelligence` | Signal detection + discovery engine toggles and profiles |
+| `subagent` | Parallel sub-agent settings (disabled by default) |
+| `channels` | Discord, Slack, iMessage adapter config |
+
+## Tools
+
+14 tool manifests included:
+
+| Tool | Category | Description |
+|------|----------|-------------|
+| `nmap` | Port scan | Network discovery and port scanning |
+| `nuclei` | Vuln scan | Template-based vulnerability scanner |
+| `httpx` | HTTP probe | HTTP response analysis and tech detection |
+| `ffuf` | Fuzzing | Web fuzzer for directory/parameter discovery |
+| `katana` | Web crawl | Active web crawler |
+| `waybackurls` | Web crawl | Historical URL discovery via Wayback Machine |
+| `subfinder` | DNS | Passive subdomain enumeration |
+| `dnsx` | DNS | DNS resolution and record queries |
+| `subscope` | DNS/HTTP | Subdomain enum + DNS resolve + HTTP probe |
+| `webscope` | Web crawl | Compound web discovery (crawl + JS + patterns) |
+| `curl` | HTTP | Raw HTTP requests |
+| `trufflehog` | Source | Secret detection in repos |
+| `semgrep` | Source | Static analysis rules engine |
+| `pip-audit` | Source | Python dependency vulnerability audit |
+
+Tool manifests define command templates, presets, output formats, and accepted arguments. Add new tools by dropping a YAML file in `tools/`.
 
 ## License
 

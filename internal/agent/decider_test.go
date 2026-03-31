@@ -98,9 +98,11 @@ func TestIdentifyGap_ZeroCountGap(t *testing.T) {
 	if gap == nil {
 		t.Fatal("expected non-nil gap")
 	}
-	// For a domain target, first in priority chain with zero count should be "domain".
-	if gap.GapType != "domain" {
-		t.Errorf("GapType = %q, want %q", gap.GapType, "domain")
+	// For a domain target with no discoveries, "domain" is implicitly satisfied
+	// by the target itself. "ip" has no producing tools in this registry, so the
+	// gap should skip to "port" (produced by nmap).
+	if gap.GapType != "port" {
+		t.Errorf("GapType = %q, want %q (domain is implicit, ip has no tools)", gap.GapType, "port")
 	}
 	if len(gap.Available) == 0 {
 		t.Error("expected available tools")

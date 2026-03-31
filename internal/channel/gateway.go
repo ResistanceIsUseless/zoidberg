@@ -106,7 +106,7 @@ type ChatIntent struct {
 // ManagedSession wraps a running agent with chat-specific state.
 type ManagedSession struct {
 	SessionID string
-	Agent     *agent.Agent
+	Agent     agent.Runner
 	Channel   Channel
 	ConvID    string
 	Cancel    context.CancelFunc
@@ -257,7 +257,7 @@ func (sr *SessionRouter) startScan(ctx context.Context, ch Channel, msg InboundM
 	}
 
 	// Create a dedicated agent for this session.
-	ag := agent.NewAgent(sr.router, sr.registry, sr.runner, sr.parser, sr.db, sr.cfg)
+	ag := agent.NewRunner(sr.router, sr.registry, sr.runner, sr.parser, sr.db, sr.cfg)
 
 	runCtx, cancel := context.WithCancel(ctx)
 
@@ -351,7 +351,7 @@ func (sr *SessionRouter) relayEvents(ctx context.Context, ms *ManagedSession) {
 			flushBatch()
 			return
 
-		case ev, ok := <-ms.Agent.Events:
+		case ev, ok := <-ms.Agent.EventsChan():
 			if !ok {
 				flushBatch()
 				return

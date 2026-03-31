@@ -358,8 +358,8 @@ func main() {
 		os.Exit(0)
 	}
 
-	// Create agent.
-	ag := agent.NewAgent(router, registry, runner, parser, db, cfg)
+	// Create agent (or coordinator if subagents are enabled).
+	ag := agent.NewRunner(router, registry, runner, parser, db, cfg)
 
 	// Start web UI server or CLI event logger.
 	// Both consume the Events channel, so only one can be active.
@@ -370,7 +370,7 @@ func main() {
 		uiSrv.StartAsync(cfg.WebUI.Listen)
 		fmt.Printf("Web UI:      http://%s\n", cfg.WebUI.Listen)
 	} else {
-		go logEvents(ag.Events)
+		go logEvents(ag.EventsChan())
 	}
 
 	// Run the agent loop.

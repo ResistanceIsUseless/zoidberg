@@ -89,6 +89,22 @@ type Usage struct {
 	EstimatedCost    float64 `json:"estimated_cost"`
 }
 
+// LLMCallRecord captures metadata for a single LLM API call.
+// Used by the call hook to persist calls to the database.
+type LLMCallRecord struct {
+	Tier             string
+	Provider         string
+	Model            string
+	PromptTokens     int
+	CompletionTokens int
+	Cost             float64
+	Purpose          string // e.g. "tool_select", "done_eval", "signal_analysis"
+}
+
+// LLMCallHook is a callback invoked after every LLM API call.
+// Implementations should be non-blocking (fire-and-forget or async).
+type LLMCallHook func(record LLMCallRecord)
+
 // Router manages provider clients and tier-based routing.
 type Router struct {
 	clients   map[string]LLMClient // provider name -> client
@@ -96,8 +112,17 @@ type Router struct {
 	fallbacks map[string]string // provider -> fallback provider
 	cfg       *config.Config
 
-	mu      sync.Mutex
-	session CostSession
+	mu       sync.Mutex
+	session  CostSession
+	callHook LLMCallHook // optional: called after every API call
+}
+
+// SetCallHook registers a callback that fires after every LLM API call.
+// Used by the agent to persist call records to the database.
+func (r *Router) SetCallHook(hook LLMCallHook) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.callHook = hook
 }
 
 // CostSession accumulates per-session cost data.
@@ -231,10 +256,8 @@ func (r *Router) Complete(ctx context.Context, tier string, messages []Message) 
 		}
 	}
 
-	// Track cost.
-	if r.cfg.LLM.CostTracking {
-		r.trackCost(tier, resp.Usage)
-	}
+	// Track cost and fire call hook.
+	r.trackCost(ctx, tier, resp.Model, resp.Usage)
 
 	return resp, nil
 }
@@ -254,8 +277,25 @@ func (r *Router) Parse(ctx context.Context, messages []Message) (*CompletionResp
 	return r.Complete(ctx, "parse", messages)
 }
 
-// trackCost accumulates usage data.
-func (r *Router) trackCost(tier string, usage Usage) {
+// purposeKey is the context key for LLM call purpose tracking.
+type purposeKey struct{}
+
+// WithPurpose returns a context with the LLM call purpose set.
+// The purpose is propagated to LLMCallRecord when the call completes.
+func WithPurpose(ctx context.Context, purpose string) context.Context {
+	return context.WithValue(ctx, purposeKey{}, purpose)
+}
+
+// purposeFromCtx extracts the purpose from a context, or "" if not set.
+func purposeFromCtx(ctx context.Context) string {
+	if v, ok := ctx.Value(purposeKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// trackCost accumulates usage data and fires the call hook if registered.
+func (r *Router) trackCost(ctx context.Context, tier string, model string, usage Usage) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -263,6 +303,25 @@ func (r *Router) trackCost(tier string, usage Usage) {
 	r.session.TotalTokens += usage.TotalTokens
 	r.session.CallCount++
 	r.session.CostByTier[tier] += usage.EstimatedCost
+
+	if r.callHook != nil {
+		// Resolve provider name from tier config.
+		provider := ""
+		if tc, ok := r.tiers[tier]; ok {
+			provider = tc.Provider
+		}
+
+		record := LLMCallRecord{
+			Tier:             tier,
+			Provider:         provider,
+			Model:            model,
+			PromptTokens:     usage.PromptTokens,
+			CompletionTokens: usage.CompletionTokens,
+			Cost:             usage.EstimatedCost,
+			Purpose:          purposeFromCtx(ctx),
+		}
+		r.callHook(record)
+	}
 }
 
 // GetCostSession returns a snapshot of the accumulated cost data.
@@ -305,10 +364,20 @@ func estimateCost(model string, promptTokens, completionTokens int) float64 {
 		"gpt-4o-mini": {0.15, 0.60},
 		"gpt-4o":      {2.50, 10.0},
 		"gpt-4-turbo": {10.0, 30.0},
-		// Anthropic
-		"claude-sonnet-4-20250514":  {3.0, 15.0},
-		"claude-3-5-haiku-20241022": {0.80, 4.0},
-		"claude-3-opus-20240229":    {15.0, 75.0},
+		// Anthropic — aliases and full IDs
+		"claude-opus-4-6":            {5.0, 25.0},
+		"claude-sonnet-4-6":          {3.0, 15.0},
+		"claude-sonnet-4-5":          {3.0, 15.0},
+		"claude-sonnet-4-5-20250929": {3.0, 15.0},
+		"claude-haiku-4-5":           {1.0, 5.0},
+		"claude-haiku-4-5-20251001":  {1.0, 5.0},
+		"claude-sonnet-4-20250514":   {3.0, 15.0},
+		"claude-sonnet-4-0":          {3.0, 15.0},
+		"claude-opus-4-5":            {5.0, 25.0},
+		"claude-opus-4-1":            {15.0, 75.0},
+		"claude-opus-4-0":            {15.0, 75.0},
+		"claude-3-5-haiku-20241022":  {0.80, 4.0},
+		"claude-3-opus-20240229":     {15.0, 75.0},
 		// GLM / Z.AI (approximate; GLM-5 is ~3x the others)
 		"glm-5":       {3.0, 12.0},
 		"glm-4.7":     {1.0, 4.0},

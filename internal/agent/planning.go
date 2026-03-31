@@ -97,7 +97,7 @@ Respond as JSON with this schema:
 		{Role: "user", Content: prompt},
 	}
 
-	plan, err := llm.CompleteStructured[Plan](ctx, a.router, "smart", messages)
+	plan, err := llm.CompleteStructured[Plan](llm.WithPurpose(ctx, "planning"), a.router, "smart", messages)
 	if err != nil {
 		return nil, fmt.Errorf("plan generation failed: %w", err)
 	}
@@ -131,7 +131,7 @@ Respond as JSON with same schema as before.`, serializePlan(plan), lastTool, las
 		{Role: "user", Content: prompt},
 	}
 
-	revisedPlan, err := llm.CompleteStructured[Plan](ctx, a.router, "smart", messages)
+	revisedPlan, err := llm.CompleteStructured[Plan](llm.WithPurpose(ctx, "planning_revision"), a.router, "smart", messages)
 	if err != nil {
 		return nil, fmt.Errorf("plan revision failed: %w", err)
 	}
