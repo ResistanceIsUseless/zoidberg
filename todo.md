@@ -95,11 +95,34 @@ Design doc: `docs/PARALLEL_SUBAGENT_DESIGN.md` (v3 — intelligence-first)
 - [x] Added `cost_tracking: true` to `config.yaml`
 - [x] Updated README with install instructions, architecture, tool list, and intelligence layer docs
 
+### Bug Fixes — Live Test Round 5 (192.168.0.1/24 pentest)
+
+- [x] Guardrail warnings displayed as ERROR — new `EventWarning` type + `"warning"` event + yellow `WARN` display in `iteration.go`, `agent.go`, `main.go`
+- [x] nmap timeout on /24 subnet with no user feedback — new `EventToolTimeout` event type with rich context (tool, args, timeout duration)
+- [x] `ui.ToolTimeout()` formatter: clear box showing target/preset/flags plus 3 actionable tips
+- [x] `RecentRunEntry` now includes `DurationMs` and `Args` fields — timeout history surfaced in LLM tool-select prompt with args
+- [x] Explicit LLM instruction block when timeouts detected: "DO NOT repeat timed-out commands — reduce scope/use faster preset/pick different tool"
+- [x] `executeToolWithRetry` skips retries for timeouts (`isTimeout()` helper in `iteration.go`)
+- [x] nmap manifest timeout increased from 600s to 900s (`tools/nmap.yaml`)
+- [x] `.gitignore` updated: `*.db-shm`, `*.db-wal`, `.claude/`
+
 ### Deferred
 
 - [ ] Reflection integration (under-specified)
 - [ ] Write queue if SQLite contention observed (conditional on real-world load)
 - [ ] Agent memory persistence for session resume (needs real-world testing)
+
+### Terminal UI Styling — Complete
+
+- [x] Added `charmbracelet/lipgloss v1.1.0` dependency to go.mod
+- [x] Created `internal/ui/ui.go` — lipgloss styles, Zoidberg ASCII art banner, all event formatters, lobster spinner, eval helpers
+- [x] Wired styled startup banner into `main.go` (3 variants: prompt extraction, explicit flags, resume session)
+- [x] Wired styled iteration/event output in `logEvents` goroutine (all 12 event types including sub-agent spawn/complete)
+- [x] Wired styled session summary with rounded border box
+- [x] Styled `eval.go` output (score table with color-coded scores, probe results, recommended model)
+- [x] Color palette: lobster red-orange, ocean teal, seafoam green, coral errors, purple discoveries
+- [x] Lobster spinner for long-running operations (animated walk cycle)
+- [x] Build clean, all tests pass
 
 ## Key Design Principles
 

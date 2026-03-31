@@ -82,7 +82,7 @@ func (a *Agent) executeIteration(
 		return result
 	}
 	for _, w := range guardResult.Warnings {
-		a.emit("error", EventError{Tool: decision.Tool, Message: w})
+		a.emit("warning", EventWarning{Tool: decision.Tool, Message: w})
 		log.Printf("[agent] Guardrail warning: %s", w)
 	}
 
@@ -122,10 +122,22 @@ func (a *Agent) executeIteration(
 	if runResult.Error != nil {
 		a.failTracker.RecordFailure(decision.Tool, runResult.Error.Error())
 		a.yieldTracker.RecordZeroYield(decision.Tool, gap.GapType)
-		a.emit("error", EventError{
-			Tool:    decision.Tool,
-			Message: runResult.Error.Error(),
-		})
+
+		// Emit a specific timeout event with actionable context, or a generic error.
+		if isTimeout(runResult) {
+			a.emit("tool_timeout", EventToolTimeout{
+				Tool:       decision.Tool,
+				Args:       decision.Args,
+				TimeoutSec: int(runResult.Duration.Seconds()),
+				Manifest:   manifest.Name,
+			})
+		} else {
+			a.emit("error", EventError{
+				Tool:    decision.Tool,
+				Message: runResult.Error.Error(),
+			})
+		}
+
 		log.Printf("[agent] Tool %s failed after retries: %v", decision.Tool, runResult.Error)
 		a.saveToolRun(sessionID, decision, runResult, 0)
 		result.Error = runResult.Error
@@ -249,6 +261,11 @@ func (a *Agent) executeToolWithRetry(
 			break
 		}
 
+		// Don't retry timeouts — repeating the same command will just timeout again.
+		if isTimeout(result) {
+			break
+		}
+
 		if attempt < maxAttempts {
 			log.Printf("[agent] Tool %s failed (attempt %d/%d): %v — retrying in 2s",
 				decision.Tool, attempt, maxAttempts, result.Error)
@@ -274,4 +291,12 @@ func isHallucination(err error) bool {
 	return strings.Contains(msg, "not in the available set") ||
 		strings.Contains(msg, "not available") ||
 		strings.Contains(msg, "which is not available")
+}
+
+// isTimeout checks if a tool run result represents a timeout.
+func isTimeout(result *tools.RunResult) bool {
+	if result == nil || result.Error == nil {
+		return false
+	}
+	return result.ExitCode == -1 && strings.Contains(result.Error.Error(), "timeout")
 }

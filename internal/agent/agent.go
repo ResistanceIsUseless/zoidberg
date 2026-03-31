@@ -85,6 +85,21 @@ type EventError struct {
 	Message string `json:"message"`
 }
 
+// EventWarning is emitted for non-blocking warnings (guardrails, soft limits).
+type EventWarning struct {
+	Tool    string `json:"tool,omitempty"`
+	Message string `json:"message"`
+}
+
+// EventToolTimeout is emitted when a tool exceeds its configured timeout.
+// Provides actionable context so the user understands what happened and how to fix it.
+type EventToolTimeout struct {
+	Tool       string            `json:"tool"`
+	Args       map[string]string `json:"args"`
+	TimeoutSec int               `json:"timeout_sec"`
+	Manifest   string            `json:"manifest"` // which manifest/preset was used
+}
+
 // ── Runner interface ───────────────────────────────────────────────────────
 
 // Runner is the common interface for anything that can drive an agent session.

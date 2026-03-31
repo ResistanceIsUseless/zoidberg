@@ -21,6 +21,7 @@ import (
 	"github.com/ResistanceIsUseless/zoidberg/internal/ratelimit"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
 	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
+	"github.com/ResistanceIsUseless/zoidberg/internal/ui"
 	"github.com/ResistanceIsUseless/zoidberg/internal/webui"
 	"github.com/ResistanceIsUseless/zoidberg/internal/wizard"
 )
@@ -196,9 +197,7 @@ func main() {
 
 	// ── Extract target/mode/objective from natural language prompt ──
 	if prompt != "" && target == "" {
-		fmt.Printf("Zoidberg v%s\n", version)
-		fmt.Printf("Prompt:      %s\n", prompt)
-		fmt.Println("Parsing prompt...")
+		fmt.Print(ui.PromptInfo(version, prompt, "", ""))
 
 		extracted, err := extractFromPrompt(context.Background(), router, prompt)
 		if err != nil {
@@ -214,7 +213,7 @@ func main() {
 		// nuance that a summary might lose.
 		objective = prompt
 
-		fmt.Printf("Extracted:   target=%s  mode=%s\n", target, mode)
+		fmt.Print(ui.PromptExtracted(target, mode))
 		fmt.Println()
 	}
 
@@ -311,15 +310,11 @@ func main() {
 			log.Fatalf("Failed to update session status: %v", err)
 		}
 
-		fmt.Printf("Zoidberg v%s (RESUMING)\n", version)
-		fmt.Printf("Session:     %s\n", sessionID)
-		fmt.Printf("Target:      %s (%s)\n", target, agent.DetectTargetType(target))
-		fmt.Printf("Mode:        %s\n", cfg.Agent.DefaultMode)
-		fmt.Printf("Objective:   %s\n", objective)
-		fmt.Printf("Iteration:   %d (resuming from here)\n", session.Iteration)
-		fmt.Printf("Prior cost:  $%.4f (%d tokens)\n", session.TotalCost, session.TotalTokens)
-		fmt.Printf("Database:    %s\n", dbPath)
-		fmt.Printf("Tools:       %d manifests from %s\n", registry.ToolCount(), cfg.Tools.Dir)
+		fmt.Print(ui.ResumeInfo(version, sessionID, target,
+			string(agent.DetectTargetType(target)),
+			cfg.Agent.DefaultMode, objective, dbPath, cfg.Tools.Dir,
+			session.Iteration, session.TotalCost, session.TotalTokens,
+			registry.ToolCount()))
 		fmt.Println()
 	} else {
 		// New session.
@@ -337,17 +332,21 @@ func main() {
 
 		// Only print the header if we didn't already print it during prompt extraction.
 		if prompt == "" {
-			fmt.Printf("Zoidberg v%s\n", version)
+			fmt.Print(ui.StartupInfo(version, target, string(targetType), cfg.Agent.DefaultMode,
+				objective, sessionID, dbPath, cfg.Tools.Dir, registry.ToolCount(),
+				cfg.Agent.MaxIterations, cfg.Agent.SmartEvalInterval, cfg.Agent.StagnationThreshold))
+		} else {
+			// Prompt already printed the banner; just print remaining fields.
+			fmt.Print(ui.KV("Target", fmt.Sprintf("%s (%s)", target, targetType)) + "\n")
+			fmt.Print(ui.KV("Mode", cfg.Agent.DefaultMode) + "\n")
+			fmt.Print(ui.KV("Objective", objective) + "\n")
+			fmt.Print(ui.KV("Session", sessionID) + "\n")
+			fmt.Print(ui.KV("Database", dbPath) + "\n")
+			fmt.Print(ui.KV("Tools", fmt.Sprintf("%d manifests from %s", registry.ToolCount(), cfg.Tools.Dir)) + "\n")
+			fmt.Print(ui.KV("Max iter", fmt.Sprintf("%d", cfg.Agent.MaxIterations)) + "\n")
+			fmt.Print(ui.KV("Eval every", fmt.Sprintf("%d iterations", cfg.Agent.SmartEvalInterval)) + "\n")
+			fmt.Print(ui.KV("Stagnation", fmt.Sprintf("%d runs", cfg.Agent.StagnationThreshold)) + "\n")
 		}
-		fmt.Printf("Target:      %s (%s)\n", target, targetType)
-		fmt.Printf("Mode:        %s\n", cfg.Agent.DefaultMode)
-		fmt.Printf("Objective:   %s\n", objective)
-		fmt.Printf("Session:     %s\n", sessionID)
-		fmt.Printf("Database:    %s\n", dbPath)
-		fmt.Printf("Tools:       %d manifests from %s\n", registry.ToolCount(), cfg.Tools.Dir)
-		fmt.Printf("Max iter:    %d\n", cfg.Agent.MaxIterations)
-		fmt.Printf("Eval every:  %d iterations\n", cfg.Agent.SmartEvalInterval)
-		fmt.Printf("Stagnation:  %d runs\n", cfg.Agent.StagnationThreshold)
 		fmt.Println()
 	}
 
@@ -368,14 +367,13 @@ func main() {
 		uiSrv.SetSession(sessionID)
 		uiSrv.SetCancelFunc(cancel)
 		uiSrv.StartAsync(cfg.WebUI.Listen)
-		fmt.Printf("Web UI:      http://%s\n", cfg.WebUI.Listen)
+		fmt.Println(ui.KV("Web UI", fmt.Sprintf("http://%s", cfg.WebUI.Listen)))
 	} else {
 		go logEvents(ag.EventsChan())
 	}
 
 	// Run the agent loop.
-	fmt.Println("Starting agent loop...")
-	fmt.Println(strings.Repeat("─", 60))
+	fmt.Println(ui.StartingLoop(60))
 	if err := ag.Run(ctx, sessionID); err != nil {
 		if errors.Is(err, context.Canceled) {
 			fmt.Println("\nAgent stopped by user.")
@@ -387,20 +385,16 @@ func main() {
 	// Print summary.
 	session, err := db.GetSession(sessionID)
 	if err == nil {
-		fmt.Println(strings.Repeat("─", 60))
-		fmt.Printf("\nSession complete:\n")
-		fmt.Printf("  Iterations: %d\n", session.Iteration)
-		fmt.Printf("  Status:     %s\n", session.Status)
-		fmt.Printf("  Cost:       $%.4f\n", session.TotalCost)
-		fmt.Printf("  Tokens:     %d\n", session.TotalTokens)
+		fmt.Println("\n" + ui.Divider(60))
 
+		findings := make(map[string]int)
 		counts, _ := db.GetEntityCounts(sessionID)
-		if len(counts) > 0 {
-			fmt.Printf("\nFindings:\n")
-			for _, c := range counts {
-				fmt.Printf("  %s: %d\n", c.EntityType, c.Count)
-			}
+		for _, c := range counts {
+			findings[c.EntityType] = c.Count
 		}
+
+		fmt.Println(ui.SessionSummary(session.Iteration, session.Status,
+			session.TotalCost, session.TotalTokens, findings))
 	}
 }
 
@@ -463,7 +457,7 @@ func runAgentMode(
 	router *llm.Router,
 	enabledChannels channelFlags,
 ) {
-	fmt.Printf("Zoidberg v%s — Agent Mode\n", version)
+	fmt.Print(ui.AgentModeInfo(version))
 
 	sr := channel.NewSessionRouter(db, registry, runner, parser, router, cfg)
 
@@ -495,7 +489,7 @@ func runAgentMode(
 			log.Fatalf("Discord adapter: %v", err)
 		}
 		activeChs = append(activeChs, adapter)
-		fmt.Println("Channel:     discord")
+		fmt.Println(ui.KV("Channel", "discord"))
 	}
 
 	if explicit["imessage"] {
@@ -504,16 +498,16 @@ func runAgentMode(
 			log.Fatalf("iMessage adapter: %v", err)
 		}
 		activeChs = append(activeChs, adapter)
-		fmt.Printf("Channel:     imessage (BlueBubbles at %s, poll every %ds)\n",
-			cfg.Channels.IMessage.ServerURL, cfg.Channels.IMessage.PollInterval)
+		fmt.Println(ui.KV("Channel", fmt.Sprintf("imessage (BlueBubbles at %s, poll every %ds)",
+			cfg.Channels.IMessage.ServerURL, cfg.Channels.IMessage.PollInterval)))
 	}
 
 	if len(activeChs) == 0 {
 		log.Fatalf("No channels configured. Use --channel discord, --channel imessage, or enable channels in config.yaml")
 	}
 
-	fmt.Println("Waiting for messages...")
-	fmt.Println(strings.Repeat("─", 60))
+	fmt.Println(ui.HeaderStyle.Render("Waiting for messages..."))
+	fmt.Println(ui.Divider(60))
 
 	var wg sync.WaitGroup
 	for _, ch := range activeChs {
@@ -535,57 +529,65 @@ func runAgentMode(
 	wg.Wait()
 }
 
-// logEvents drains the agent event channel and prints to stdout.
+// logEvents drains the agent event channel and prints styled output to stdout.
 func logEvents(events chan agent.Event) {
 	for ev := range events {
 		switch ev.Type {
 		case "iteration_start":
 			if d, ok := ev.Data.(agent.EventIterationStart); ok {
-				fmt.Printf("\n[iter %d] Gap: %s\n", d.Iteration, d.Gap)
+				fmt.Println(ui.IterationStart(d.Iteration, d.Gap))
 			}
 		case "tool_selected":
 			if d, ok := ev.Data.(agent.EventToolSelected); ok {
-				fmt.Printf("  Tool: %s — %s\n", d.Tool, d.Reason)
+				fmt.Println(ui.ToolSelected(d.Tool, d.Reason))
 			}
 		case "tool_complete":
 			if d, ok := ev.Data.(agent.EventToolComplete); ok {
-				fmt.Printf("  Completed in %dms (exit %d)\n", d.DurationMs, d.ExitCode)
+				fmt.Println(ui.ToolComplete(d.DurationMs, d.ExitCode))
+			}
+		case "tool_timeout":
+			if d, ok := ev.Data.(agent.EventToolTimeout); ok {
+				fmt.Println(ui.ToolTimeout(d.Tool, d.Args, d.TimeoutSec))
 			}
 		case "findings_new":
 			if d, ok := ev.Data.(agent.EventFindingsNew); ok {
-				fmt.Printf("  New findings: %d", d.Count)
-				if len(d.Types) > 0 {
-					parts := make([]string, 0, len(d.Types))
-					for t, c := range d.Types {
-						parts = append(parts, fmt.Sprintf("%s=%d", t, c))
-					}
-					fmt.Printf(" (%s)", strings.Join(parts, ", "))
-				}
-				fmt.Println()
+				fmt.Println(ui.FindingsNew(d.Count, d.Types))
+			}
+		case "signals_detected":
+			if d, ok := ev.Data.(agent.EventSignalsDetected); ok {
+				fmt.Println(ui.SignalsDetected(d.Tool, d.Count))
+			}
+		case "discovery_actions":
+			if d, ok := ev.Data.(agent.EventDiscoveryActions); ok {
+				fmt.Println(ui.DiscoveryActions(d.Count))
 			}
 		case "analysis":
 			if d, ok := ev.Data.(agent.EventAnalysis); ok {
-				if d.Done {
-					fmt.Printf("  Analysis: DONE — %s\n", d.Reason)
-				} else {
-					fmt.Printf("  Analysis: continue — %s\n", d.Reason)
-				}
+				fmt.Println(ui.Analysis(d.Done, d.Reason))
 			}
 		case "cost_update":
 			if d, ok := ev.Data.(agent.EventCostUpdate); ok {
-				fmt.Printf("  Cost: $%.4f (%d tokens)\n", d.SessionTotal, d.Tokens)
+				fmt.Println(ui.CostUpdate(d.SessionTotal, d.Tokens))
 			}
 		case "done":
 			if d, ok := ev.Data.(agent.EventDone); ok {
-				fmt.Printf("\nDone: %s (after %d iterations)\n", d.Reason, d.Iterations)
+				fmt.Println(ui.Done(d.Reason, d.Iterations))
 			}
 		case "error":
 			if d, ok := ev.Data.(agent.EventError); ok {
-				if d.Tool != "" {
-					fmt.Printf("  ERROR [%s]: %s\n", d.Tool, d.Message)
-				} else {
-					fmt.Printf("  ERROR: %s\n", d.Message)
-				}
+				fmt.Println(ui.Error(d.Tool, d.Message))
+			}
+		case "warning":
+			if d, ok := ev.Data.(agent.EventWarning); ok {
+				fmt.Println(ui.Warning(d.Tool, d.Message))
+			}
+		case "subagent_spawn":
+			if d, ok := ev.Data.(agent.EventSubAgentSpawn); ok {
+				fmt.Println(ui.SubAgentSpawn(d.AgentID, d.GapType, d.Tools))
+			}
+		case "subagent_complete":
+			if d, ok := ev.Data.(agent.EventSubAgentComplete); ok {
+				fmt.Println(ui.SubAgentComplete(d.AgentID, d.GapType, d.StopReason, d.Turns))
 			}
 		}
 	}

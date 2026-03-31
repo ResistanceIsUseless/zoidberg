@@ -3,7 +3,7 @@ name: nmap
 description: "Port scanner — discovers open ports, services, and versions on target hosts"
 install: ""  # nmap must be installed via system package manager
 command: "nmap {target} -oX - -sV --top-ports {ports:1000} {flags}"
-timeout: 600
+timeout: 900
 
 requires:
   - ip

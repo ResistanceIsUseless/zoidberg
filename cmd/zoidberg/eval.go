@@ -34,6 +34,7 @@ import (
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 	"github.com/ResistanceIsUseless/zoidberg/internal/llm"
+	"github.com/ResistanceIsUseless/zoidberg/internal/ui"
 )
 
 // structuredRunner is a function that runs a structured output probe.
@@ -530,13 +531,12 @@ func runEval(cfgPath string, providerFilter string, quick bool, setBest bool) er
 		return fmt.Errorf("no providers found (filter=%q)", providerFilter)
 	}
 
-	fmt.Printf("\nZoidberg Model Evaluation\n")
-	fmt.Printf("Probes: %d | Providers: %d", len(probes), len(providers))
-	if quick {
-		fmt.Printf(" | Mode: quick")
-	}
 	fmt.Println()
-	fmt.Println(strings.Repeat("─", 60))
+	fmt.Print(ui.EvalBanner(len(providers), len(probes)))
+	if quick {
+		fmt.Println(ui.WarnStyle.Render("  Mode: quick"))
+	}
+	fmt.Println(ui.Divider(60))
 
 	// Run evaluations.
 	var allResults []evalResult
@@ -582,7 +582,7 @@ func runEval(cfgPath string, providerFilter string, quick bool, setBest bool) er
 		}
 
 		for _, model := range modelsToTest {
-			fmt.Printf("\n  Testing %s / %s ...\n", provName, model)
+			fmt.Println(ui.EvalModelHeader(provName, model))
 			results := runProbesForModel(router, provName, model, probes)
 			allResults = append(allResults, results...)
 		}
@@ -596,7 +596,11 @@ func runEval(cfgPath string, providerFilter string, quick bool, setBest bool) er
 
 	if setBest && len(scores) > 0 {
 		best := scores[0]
-		fmt.Printf("\nBest model: %s / %s (score: %.2f)\n", best.Provider, best.Model, best.OverallScore)
+		fmt.Printf("\n%s %s / %s (score: %.2f)\n",
+			ui.SuccessStyle.Render("Best model:"),
+			ui.ValueStyle.Render(best.Provider),
+			ui.ToolStyle.Render(best.Model),
+			best.OverallScore)
 		fmt.Println("Use --set-best to automatically update config.yaml (not yet implemented — update manually).")
 	}
 
@@ -624,7 +628,7 @@ func runProbesForModel(router *llm.Router, provider, model string, probes []eval
 			if err != nil {
 				result.ErrorMsg = err.Error()
 				result.Score = 0.0
-				fmt.Printf("    ✗ %-30s  ERROR: %s\n", probe.ID, truncate(err.Error(), 60))
+				fmt.Println(ui.ProbeError(probe.ID, truncate(err.Error(), 60)))
 				results = append(results, result)
 				continue
 			}
@@ -633,11 +637,7 @@ func runProbesForModel(router *llm.Router, provider, model string, probes []eval
 			result.Score = score
 			result.Passed = score >= 0.6
 
-			icon := "✓"
-			if !result.Passed {
-				icon = "✗"
-			}
-			fmt.Printf("    %s %-30s  score=%.2f  latency=%dms\n", icon, probe.ID, score, result.LatencyMs)
+			fmt.Println(ui.ProbeResult(probe.ID, result.Passed, score, result.LatencyMs))
 			results = append(results, result)
 			continue
 		}
@@ -652,7 +652,7 @@ func runProbesForModel(router *llm.Router, provider, model string, probes []eval
 		if err != nil {
 			result.ErrorMsg = err.Error()
 			result.Score = 0.0
-			fmt.Printf("    ✗ %-30s  ERROR: %s\n", probe.ID, truncate(err.Error(), 60))
+			fmt.Println(ui.ProbeError(probe.ID, truncate(err.Error(), 60)))
 			results = append(results, result)
 			continue
 		}
@@ -665,11 +665,7 @@ func runProbesForModel(router *llm.Router, provider, model string, probes []eval
 		result.Score = score
 		result.Passed = passed
 
-		icon := "✓"
-		if !passed {
-			icon = "✗"
-		}
-		fmt.Printf("    %s %-30s  score=%.2f  latency=%dms\n", icon, probe.ID, score, result.LatencyMs)
+		fmt.Println(ui.ProbeResult(probe.ID, passed, score, result.LatencyMs))
 
 		results = append(results, result)
 	}
@@ -817,7 +813,7 @@ func aggregateScores(results []evalResult, probes []evalProbe) []modelScore {
 	return out
 }
 
-// printScoreTable renders the eval results as a formatted table.
+// printScoreTable renders the eval results as a styled table.
 func printScoreTable(scores []modelScore) {
 	if len(scores) == 0 {
 		fmt.Println("\nNo results to display.")
@@ -825,30 +821,48 @@ func printScoreTable(scores []modelScore) {
 	}
 
 	fmt.Println()
-	fmt.Println(strings.Repeat("─", 100))
+	fmt.Println(ui.Divider(100))
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "RANK\tPROVIDER/MODEL\tOVERALL\tSTRUCT\tTOOL_USE\tGAP\tJSON\tSECURITY\tLATENCY\tPASSED")
-	fmt.Fprintln(w, "────\t──────────────\t───────\t──────\t────────\t───\t────\t────────\t───────\t──────")
+	fmt.Fprintln(w, ui.EvalHeaderStyle.Render("RANK")+"\t"+
+		ui.EvalHeaderStyle.Render("PROVIDER/MODEL")+"\t"+
+		ui.EvalHeaderStyle.Render("OVERALL")+"\t"+
+		ui.EvalHeaderStyle.Render("STRUCT")+"\t"+
+		ui.EvalHeaderStyle.Render("TOOL_USE")+"\t"+
+		ui.EvalHeaderStyle.Render("GAP")+"\t"+
+		ui.EvalHeaderStyle.Render("JSON")+"\t"+
+		ui.EvalHeaderStyle.Render("SECURITY")+"\t"+
+		ui.EvalHeaderStyle.Render("LATENCY")+"\t"+
+		ui.EvalHeaderStyle.Render("PASSED"))
+	fmt.Fprintln(w, ui.DividerStyle.Render("────")+"\t"+
+		ui.DividerStyle.Render("──────────────")+"\t"+
+		ui.DividerStyle.Render("───────")+"\t"+
+		ui.DividerStyle.Render("──────")+"\t"+
+		ui.DividerStyle.Render("────────")+"\t"+
+		ui.DividerStyle.Render("───")+"\t"+
+		ui.DividerStyle.Render("────")+"\t"+
+		ui.DividerStyle.Render("────────")+"\t"+
+		ui.DividerStyle.Render("───────")+"\t"+
+		ui.DividerStyle.Render("──────"))
 	for i, s := range scores {
-		fmt.Fprintf(w, "%d\t%s/%s\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%dms\t%d/%d\n",
+		fmt.Fprintf(w, "%d\t%s/%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\n",
 			i+1,
 			s.Provider, s.Model,
-			s.OverallScore,
-			s.StructuredScore,
-			s.ToolUseScore,
-			s.GapScore,
-			s.JSONScore,
-			s.SecurityScore,
-			s.AvgLatencyMs,
+			ui.ScoreStyle(s.OverallScore).Render(fmt.Sprintf("%.2f", s.OverallScore)),
+			ui.ScoreStyle(s.StructuredScore).Render(fmt.Sprintf("%.2f", s.StructuredScore)),
+			ui.ScoreStyle(s.ToolUseScore).Render(fmt.Sprintf("%.2f", s.ToolUseScore)),
+			ui.ScoreStyle(s.GapScore).Render(fmt.Sprintf("%.2f", s.GapScore)),
+			ui.ScoreStyle(s.JSONScore).Render(fmt.Sprintf("%.2f", s.JSONScore)),
+			ui.ScoreStyle(s.SecurityScore).Render(fmt.Sprintf("%.2f", s.SecurityScore)),
+			ui.DurationStyle.Render(fmt.Sprintf("%dms", s.AvgLatencyMs)),
 			s.ProbesPassed, s.ProbesTotal,
 		)
 	}
 	w.Flush()
-	fmt.Println(strings.Repeat("─", 100))
+	fmt.Println(ui.Divider(100))
 
 	if len(scores) > 0 {
 		best := scores[0]
-		fmt.Printf("\n✓ Recommended: %s/%s (overall=%.2f)\n\n", best.Provider, best.Model, best.OverallScore)
+		fmt.Print(ui.Recommended(best.Provider, best.Model, best.OverallScore))
 	}
 }
 

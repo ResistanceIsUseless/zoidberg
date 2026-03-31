@@ -10,6 +10,8 @@
 
 # SQLite databases
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 *.sqlite3
 
@@ -46,3 +48,6 @@ __debug_bin*
 *.out
 *.prof
 tmp/
+
+# OpenCode / Claude
+.claude/

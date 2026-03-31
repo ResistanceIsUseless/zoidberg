@@ -63,9 +63,11 @@ type LastToolSummary struct {
 
 // RecentRunEntry is a lightweight record of a recent tool run for LLM context.
 type RecentRunEntry struct {
-	Tool     string
-	Findings int
-	ExitCode int
+	Tool       string
+	Findings   int
+	ExitCode   int
+	DurationMs int64
+	Args       string // JSON string of args used (for timeout feedback)
 }
 
 // ── Context builder ────────────────────────────────────────────────────────
@@ -173,9 +175,11 @@ func (cb *ContextBuilder) Build(session *store.Session) (*AgentContext, error) {
 		for i := 0; i < recentCount; i++ {
 			r := runs[len(runs)-recentCount+i]
 			ctx.RecentRuns[i] = RecentRunEntry{
-				Tool:     r.Tool,
-				Findings: r.FindingsCount,
-				ExitCode: r.ExitCode,
+				Tool:       r.Tool,
+				Findings:   r.FindingsCount,
+				ExitCode:   r.ExitCode,
+				DurationMs: r.DurationMs,
+				Args:       r.Args,
 			}
 		}
 	}
@@ -309,16 +313,35 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 	b.WriteString("\n")
 
 	// --- Tool run history ---
+	hasTimeouts := false
 	if len(ac.RecentRuns) > 0 {
 		b.WriteString("Recent tool runs (newest last):\n")
 		for _, r := range ac.RecentRuns {
-			status := "✓"
-			if r.ExitCode != 0 {
-				status = fmt.Sprintf("exit=%d", r.ExitCode)
+			switch {
+			case r.ExitCode == -1:
+				// Timeout — show duration and args so LLM can avoid repeating.
+				hasTimeouts = true
+				argsSummary := ""
+				if r.Args != "" {
+					argsSummary = fmt.Sprintf(" args=%s", r.Args)
+				}
+				fmt.Fprintf(&b, "  %s → TIMEOUT after %ds%s\n",
+					r.Tool, r.DurationMs/1000, argsSummary)
+			case r.ExitCode != 0:
+				fmt.Fprintf(&b, "  %s → %d findings (exit=%d)\n", r.Tool, r.Findings, r.ExitCode)
+			default:
+				fmt.Fprintf(&b, "  %s → %d findings (%s)\n", r.Tool, r.Findings, "ok")
 			}
-			fmt.Fprintf(&b, "  %s → %d findings (%s)\n", r.Tool, r.Findings, status)
 		}
 		b.WriteString("\n")
+
+		if hasTimeouts {
+			b.WriteString("⚠ TIMEOUT DETECTED: A tool timed out with the arguments shown above.\n")
+			b.WriteString("DO NOT repeat the same tool with the same scope/preset. Instead:\n")
+			b.WriteString("  - Use a faster preset (e.g. 'quick' instead of 'pentest')\n")
+			b.WriteString("  - Reduce the target scope (scan a single host, not a /24)\n")
+			b.WriteString("  - Pick a different tool entirely\n\n")
+		}
 	}
 
 	// --- Stagnation / yield ---
