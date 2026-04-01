@@ -399,14 +399,19 @@ func main() {
 	if err == nil {
 		fmt.Println("\n" + ui.Divider(60))
 
-		findings := make(map[string]int)
-		counts, _ := db.GetEntityCounts(sessionID)
-		for _, c := range counts {
-			findings[c.EntityType] = c.Count
+		allFindings, _ := db.GetAllFindings(sessionID)
+		items := make([]ui.FindingItem, 0, len(allFindings))
+		for _, f := range allFindings {
+			items = append(items, ui.FindingItem{
+				EntityType: f.EntityType,
+				Value:      f.Value,
+				SourceTool: f.SourceTool,
+				Severity:   f.Severity,
+			})
 		}
 
-		fmt.Println(ui.SessionSummary(session.Iteration, session.Status,
-			session.TotalCost, session.TotalTokens, findings))
+		fmt.Println(ui.SessionSummaryInventory(session.Iteration, session.Status,
+			session.TotalCost, session.TotalTokens, items))
 	}
 }
 

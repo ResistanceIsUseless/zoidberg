@@ -8,7 +8,9 @@ package ui
 import (
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -346,6 +348,7 @@ func SubAgentComplete(agentID, gapType, stopReason string, turns int) string {
 // ── Session summary ────────────────────────────────────────────────────────
 
 // SessionSummary formats the end-of-session summary block.
+// This is the legacy summary that shows entity type counts only.
 func SessionSummary(iterations int, status string, cost float64, tokens int, findings map[string]int) string {
 	var b strings.Builder
 
@@ -375,6 +378,356 @@ func SessionSummary(iterations int, status string, cost float64, tokens int, fin
 	}
 
 	return SummaryBoxStyle.Render(b.String())
+}
+
+// ── Host inventory summary ─────────────────────────────────────────────────
+// Flat tree display: each host with its findings grouped underneath.
+
+// FindingItem is a minimal finding representation for the UI layer.
+// Keeps the UI decoupled from the store package.
+type FindingItem struct {
+	EntityType string
+	Value      string
+	SourceTool string
+	Severity   string
+}
+
+// maxItemsPerType is the max findings shown per entity type under a host.
+const maxItemsPerType = 5
+
+// hostEntityTypes are entity types that represent hosts themselves.
+var hostEntityTypes = map[string]bool{
+	"ip":     true,
+	"domain": true,
+}
+
+// SessionSummaryInventory formats the end-of-session summary with a host
+// inventory tree. Findings are grouped by host — endpoints are associated
+// by extracting the hostname from the URL, other findings that can't be
+// associated show under a catch-all group.
+func SessionSummaryInventory(iterations int, status string, cost float64, tokens int, findings []FindingItem) string {
+	var b strings.Builder
+
+	// ── Header: session stats ──
+	b.WriteString(HeaderStyle.Render("Session Complete") + "\n")
+	b.WriteString(KV("Iterations", fmt.Sprintf("%d", iterations)) + "\n")
+
+	statusStr := status
+	switch status {
+	case "completed", "done":
+		statusStr = SuccessStyle.Render(status)
+	case "failed":
+		statusStr = ErrorStyle.Render(status)
+	default:
+		statusStr = WarnStyle.Render(status)
+	}
+	b.WriteString(LabelStyle.Render("Status:") + " " + statusStr + "\n")
+	b.WriteString(KV("Cost", fmt.Sprintf("$%.4f", cost)) + "\n")
+	b.WriteString(KV("Tokens", fmt.Sprintf("%d", tokens)) + "\n")
+
+	if len(findings) == 0 {
+		return SummaryBoxStyle.Render(b.String())
+	}
+
+	// ── Build host inventory ──
+	hosts, unassociated, totals := buildHostInventory(findings)
+
+	// ── Host inventory tree ──
+	if len(hosts) > 0 {
+		b.WriteString("\n" + HeaderStyle.Render("Host Inventory") + "\n")
+
+		hostNames := sortedHostNames(hosts)
+		for i, host := range hostNames {
+			items := hosts[host]
+
+			// Tree connector: ┌ for first, ├ for middle, └ for last
+			var connector string
+			switch {
+			case len(hostNames) == 1:
+				connector = DividerStyle.Render("─")
+			case i == 0:
+				connector = DividerStyle.Render("┌")
+			case i == len(hostNames)-1:
+				connector = DividerStyle.Render("└")
+			default:
+				connector = DividerStyle.Render("├")
+			}
+
+			b.WriteString(fmt.Sprintf("  %s %s\n", connector, ValueStyle.Render(host)))
+
+			// Group items by entity type under this host.
+			byType := groupByEntityType(items)
+			typeNames := sortedKeys(byType)
+
+			// Tree line: │ for non-last hosts, space for last
+			var linePrefix string
+			if i < len(hostNames)-1 {
+				linePrefix = DividerStyle.Render("│")
+			} else {
+				linePrefix = " "
+			}
+
+			for _, typeName := range typeNames {
+				typeItems := byType[typeName]
+				typeLabel := lipgloss.NewStyle().Foreground(colorInk).Width(14).Render(typeName)
+				valuesStr := formatFindingValues(typeItems)
+				b.WriteString(fmt.Sprintf("  %s  %s%s\n", linePrefix, typeLabel, valuesStr))
+			}
+		}
+	}
+
+	// ── Unassociated findings ──
+	if len(unassociated) > 0 {
+		byType := groupByEntityType(unassociated)
+		typeNames := sortedKeys(byType)
+
+		// Only show this section if there's actually useful content
+		hasNonHostTypes := false
+		for _, tn := range typeNames {
+			if !hostEntityTypes[tn] {
+				hasNonHostTypes = true
+				break
+			}
+		}
+
+		if hasNonHostTypes {
+			b.WriteString("\n" + HeaderStyle.Render("Other Findings") + "\n")
+			for _, typeName := range typeNames {
+				if hostEntityTypes[typeName] {
+					continue // hosts already shown above
+				}
+				typeItems := byType[typeName]
+				typeLabel := lipgloss.NewStyle().Foreground(colorInk).Width(14).Render(typeName)
+				valuesStr := formatFindingValues(typeItems)
+				b.WriteString(fmt.Sprintf("  %s%s\n", typeLabel, valuesStr))
+			}
+		}
+	}
+
+	// ── Totals row ──
+	b.WriteString("\n" + HeaderStyle.Render("Totals") + "\n")
+	totalNames := sortedKeys(totals)
+
+	// Format as aligned columns: 3 per row
+	cols := 3
+	for i := 0; i < len(totalNames); i += cols {
+		end := i + cols
+		if end > len(totalNames) {
+			end = len(totalNames)
+		}
+		var parts []string
+		for _, name := range totalNames[i:end] {
+			count := totals[name]
+			parts = append(parts, fmt.Sprintf("%s %s",
+				FindingStyle.Render(fmt.Sprintf("%4d", count)),
+				ValueStyle.Render(fmt.Sprintf("%-14s", name))))
+		}
+		b.WriteString("  " + strings.Join(parts, "  ") + "\n")
+	}
+
+	return SummaryBoxStyle.Render(b.String())
+}
+
+// buildHostInventory groups findings into per-host buckets.
+// Returns: host->findings map, unassociated findings, totals by entity type.
+func buildHostInventory(findings []FindingItem) (
+	hosts map[string][]FindingItem,
+	unassociated []FindingItem,
+	totals map[string]int,
+) {
+	hosts = make(map[string][]FindingItem)
+	totals = make(map[string]int)
+
+	// First pass: collect all known hosts (ip + domain findings).
+	knownHosts := make(map[string]bool)
+	for _, f := range findings {
+		totals[f.EntityType]++
+		if hostEntityTypes[f.EntityType] {
+			knownHosts[f.Value] = true
+		}
+	}
+
+	// Second pass: associate findings with hosts.
+	for _, f := range findings {
+		// Host findings themselves go under their own entry.
+		if hostEntityTypes[f.EntityType] {
+			// Don't list the host as a finding under itself.
+			continue
+		}
+
+		// Try to extract a host from endpoint URLs.
+		if f.EntityType == "endpoint" {
+			if host := extractHostFromURL(f.Value); host != "" {
+				if knownHosts[host] {
+					hosts[host] = append(hosts[host], f)
+					continue
+				}
+				// Host in URL not in our known hosts — still group by it.
+				hosts[host] = append(hosts[host], f)
+				continue
+			}
+		}
+
+		// Try to extract a host from port values like "tcp:80" — no host info.
+		// Try to extract a host from service values like "80:http" — no host info.
+		// These can't be associated. Fall through.
+
+		unassociated = append(unassociated, f)
+	}
+
+	// If we have known hosts that have no associated findings, still list them.
+	for host := range knownHosts {
+		if _, exists := hosts[host]; !exists {
+			hosts[host] = nil // empty slice — host discovered but no child findings
+		}
+	}
+
+	return hosts, unassociated, totals
+}
+
+// extractHostFromURL tries to parse a URL and return the hostname.
+// Works for full URLs (https://example.com/path) and relative paths (returns "").
+func extractHostFromURL(val string) string {
+	// Relative paths have no host.
+	if strings.HasPrefix(val, "/") {
+		return ""
+	}
+
+	// Try to parse as URL.
+	u, err := url.Parse(val)
+	if err != nil {
+		return ""
+	}
+
+	host := u.Hostname()
+	if host == "" {
+		return ""
+	}
+
+	return host
+}
+
+// groupByEntityType groups findings by their entity type.
+func groupByEntityType(items []FindingItem) map[string][]FindingItem {
+	result := make(map[string][]FindingItem)
+	for _, item := range items {
+		result[item.EntityType] = append(result[item.EntityType], item)
+	}
+	return result
+}
+
+// formatFindingValues formats a list of findings into a compact display string.
+// Shows up to maxItemsPerType values, with severity badges for vulns.
+func formatFindingValues(items []FindingItem) string {
+	if len(items) == 0 {
+		return DurationStyle.Render("(none)")
+	}
+
+	// Sort by value for stable output.
+	sorted := make([]FindingItem, len(items))
+	copy(sorted, items)
+	sort.Slice(sorted, func(i, j int) bool {
+		// Sort vulns by severity first (critical > high > medium > low > info).
+		if sorted[i].Severity != sorted[j].Severity {
+			return sevOrder(sorted[i].Severity) < sevOrder(sorted[j].Severity)
+		}
+		return sorted[i].Value < sorted[j].Value
+	})
+
+	show := sorted
+	overflow := 0
+	if len(show) > maxItemsPerType {
+		overflow = len(show) - maxItemsPerType
+		show = show[:maxItemsPerType]
+	}
+
+	var parts []string
+	for _, item := range show {
+		val := item.Value
+		// Truncate long values.
+		if len(val) > 40 {
+			val = val[:37] + "..."
+		}
+		if item.Severity != "" && item.Severity != "info" {
+			val = val + " " + sevBadge(item.Severity)
+		}
+		parts = append(parts, val)
+	}
+
+	result := strings.Join(parts, DividerStyle.Render(", "))
+	if overflow > 0 {
+		result += DurationStyle.Render(fmt.Sprintf(" (+%d more)", overflow))
+	}
+	return result
+}
+
+// sevOrder returns sort priority for severity (lower = more severe).
+func sevOrder(sev string) int {
+	switch strings.ToLower(sev) {
+	case "critical":
+		return 0
+	case "high":
+		return 1
+	case "medium":
+		return 2
+	case "low":
+		return 3
+	case "info":
+		return 4
+	default:
+		return 5
+	}
+}
+
+// sevBadge returns a styled severity label.
+func sevBadge(sev string) string {
+	switch strings.ToLower(sev) {
+	case "critical":
+		return lipgloss.NewStyle().Foreground(colorCoral).Bold(true).Render("[CRIT]")
+	case "high":
+		return lipgloss.NewStyle().Foreground(colorCoral).Render("[HIGH]")
+	case "medium":
+		return lipgloss.NewStyle().Foreground(colorSand).Render("[MED]")
+	case "low":
+		return lipgloss.NewStyle().Foreground(colorInk).Render("[LOW]")
+	default:
+		return ""
+	}
+}
+
+// sortedHostNames returns host names sorted: IPs first (numerically), then domains alphabetically.
+func sortedHostNames(hosts map[string][]FindingItem) []string {
+	var ips, domains []string
+	for host := range hosts {
+		if isIP(host) {
+			ips = append(ips, host)
+		} else {
+			domains = append(domains, host)
+		}
+	}
+	sort.Strings(ips)
+	sort.Strings(domains)
+	return append(ips, domains...)
+}
+
+// isIP returns true if the string looks like an IP address.
+func isIP(s string) bool {
+	for _, c := range s {
+		if c != '.' && c != ':' && !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return strings.Contains(s, ".") || strings.Contains(s, ":")
+}
+
+// sortedKeys returns map keys in sorted order.
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // ── Lobster spinner ────────────────────────────────────────────────────────

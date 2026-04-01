@@ -414,6 +414,38 @@ func (s *Store) GetNotableFindings(sessionID, entityType string, limit int) ([]F
 	return findings, rows.Err()
 }
 
+// GetAllFindings returns all findings for a session, ordered by entity type then value.
+func (s *Store) GetAllFindings(sessionID string) ([]Finding, error) {
+	rows, err := s.db.Query(
+		`SELECT id, session_id, entity_type, value, source_tool, confidence, severity, metadata, created_at
+		 FROM findings WHERE session_id = ?
+		 ORDER BY entity_type, value`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var findings []Finding
+	for rows.Next() {
+		var f Finding
+		var meta, sev sql.NullString
+		if err := rows.Scan(&f.ID, &f.SessionID, &f.EntityType, &f.Value,
+			&f.SourceTool, &f.Confidence, &sev, &meta, &f.CreatedAt); err != nil {
+			return nil, err
+		}
+		if sev.Valid {
+			f.Severity = sev.String
+		}
+		if meta.Valid {
+			f.Metadata = meta.String
+		}
+		findings = append(findings, f)
+	}
+	return findings, rows.Err()
+}
+
 // GetFindingValues returns distinct values for a given entity type in a session.
 // Used to feed discovered entities (e.g. domains) as stdin to downstream tools.
 func (s *Store) GetFindingValues(sessionID, entityType string, limit int) ([]string, error) {
