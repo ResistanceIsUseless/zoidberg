@@ -1,0 +1,219 @@
+# tools/jsrecon.yaml
+# jsRecon — JavaScript static analysis via AST parsing
+# Extracts secrets, API paths, HTTP call patterns, client-side behaviors, GraphQL operations,
+# request parameters, object schemas, route definitions, and vulnerability patterns (XSS,
+# prototype pollution, open redirect, postMessage, CORS).
+# Supports URL monitoring with change detection for continuous JS diffing.
+# Requires jsRecon server running: cd tmp/jsRecon && node src/index.js
+# Server listens on http://localhost:37232 (configurable via JSRECON_PORT)
+name: jsrecon
+description: "JavaScript static analysis — extracts secrets, API endpoints, request parameters, HTTP call patterns, client behaviors, GraphQL operations, vulnerability patterns (DOM XSS, prototype pollution, open redirect, postMessage), and route definitions from JS source via AST parsing. Supports URL monitoring with change detection. Requires jsRecon server running locally."
+install: "cd tmp/jsRecon && npm install && node src/index.js &"
+command: "tools/scripts/jsrecon-analyze.sh {mode:--url} {target} {flags}"
+timeout: 120
+
+requires:
+  - endpoint # needs a JS URL or discovered endpoint
+  - javascript_source # or JS source from katana/waybackurls
+
+produces:
+  - secret
+  - endpoint
+  - path
+  - technology
+  - graphql_operation
+  - call_pattern
+  - vulnerability # XSS sinks, prototype pollution, open redirect, postMessage, CORS
+  - request_param # FormData, URLSearchParams, query string parameters
+  - route_definition # Express/Koa/Hapi/Fastify route definitions
+  - object_schema # request body schemas with body_keys and content_type
+
+tags:
+  [
+    javascript,
+    secrets,
+    static,
+    web,
+    source_analysis,
+    api,
+    graphql,
+    vuln,
+    xss,
+    monitoring,
+  ]
+
+presets:
+  url:
+    flags: ""
+    params:
+      mode: "--url"
+    description: "Analyze JavaScript from a URL (jsRecon fetches it)"
+  file:
+    flags: ""
+    params:
+      mode: "--file"
+    description: "Analyze a local JavaScript file (target is file path)"
+  stdin:
+    flags: ""
+    params:
+      mode: "--stdin"
+    description: "Analyze JavaScript piped via stdin (target ignored)"
+
+accepts_stdin: true
+
+parsing:
+  format: "json"
+
+  extractors:
+    # jsRecon returns { findings: [...] } with each finding having type, subtype, value, confidence, metadata
+    secrets:
+      enabled: true
+      json_path: ".findings[?(@.type=='secret')].value"
+      entity_type: "secret"
+      deduplicate: true
+
+    paths:
+      enabled: true
+      json_path: ".findings[?(@.type=='path')].value"
+      entity_type: "endpoint"
+      deduplicate: true
+      normalize: "strip_param_values"
+
+    call_patterns:
+      enabled: true
+      json_path: ".findings[?(@.type=='call_pattern')]"
+      entity_type: "call_pattern"
+      entity_mappings:
+        - field: "value"
+          entity_type: "endpoint"
+          confidence: "medium"
+        - field: "metadata.body_type"
+          entity_type: "raw"
+          metadata_key: "body_type"
+        - field: "metadata.content_type"
+          entity_type: "raw"
+          metadata_key: "content_type"
+        - field: "metadata.body_keys"
+          entity_type: "request_param"
+          metadata_key: "body_keys"
+      deduplicate: true
+
+    graphql:
+      enabled: true
+      json_path: ".findings[?(@.type=='graphql')].value"
+      entity_type: "endpoint"
+      deduplicate: true
+
+    client_behaviors:
+      enabled: true
+      json_path: ".findings[?(@.type=='client_behavior')].value"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    request_params:
+      enabled: true
+      json_path: ".findings[?(@.type=='request_param')]"
+      entity_type: "request_param"
+      entity_mappings:
+        - field: "value"
+          entity_type: "request_param"
+          confidence: "high"
+        - field: "metadata.source_type"
+          entity_type: "raw"
+          metadata_key: "param_source"
+      deduplicate: true
+
+    object_schemas:
+      enabled: true
+      json_path: ".findings[?(@.type=='object_schema')]"
+      entity_type: "object_schema"
+      entity_mappings:
+        - field: "value"
+          entity_type: "endpoint"
+          confidence: "medium"
+        - field: "metadata.body_keys"
+          entity_type: "request_param"
+          metadata_key: "schema_body_keys"
+        - field: "metadata.content_type"
+          entity_type: "raw"
+          metadata_key: "schema_content_type"
+      deduplicate: true
+
+    route_definitions:
+      enabled: true
+      json_path: ".findings[?(@.type=='route_definition')].value"
+      entity_type: "route_definition"
+      deduplicate: true
+
+    vulnerabilities:
+      enabled: true
+      json_path: ".findings[?(@.type=='vulnerability')]"
+      entity_type: "vulnerability"
+      entity_mappings:
+        - field: "value"
+          entity_type: "vulnerability"
+          confidence: "high"
+        - field: "subtype"
+          entity_type: "raw"
+          metadata_key: "vuln_subtype"
+        - field: "metadata.sink"
+          entity_type: "raw"
+          metadata_key: "vuln_sink"
+        - field: "metadata.source"
+          entity_type: "raw"
+          metadata_key: "vuln_source"
+        - field: "metadata.tainted_var"
+          entity_type: "raw"
+          metadata_key: "tainted_var"
+      deduplicate: true
+
+    custom:
+      enabled: true
+      custom:
+        - name: "aws_keys"
+          pattern: "(AKIA[0-9A-Z]{16})"
+          entity_type: "secret"
+          metadata_key: "aws_access_key"
+
+        - name: "jwt_tokens"
+          pattern: '(eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)'
+          entity_type: "secret"
+          metadata_key: "jwt_token"
+
+        - name: "api_endpoints"
+          pattern: "(?:[\"'])(/?(?:api|v[0-9]+|graphql|rest|auth|oauth|admin)[/\\w.-]*)"
+          entity_type: "endpoint"
+
+        - name: "internal_urls"
+          pattern: '(https?://(?:localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)[:\d/]*\S*)'
+          entity_type: "endpoint"
+          metadata_key: "internal_url"
+
+        - name: "github_tokens"
+          pattern: "(gh[ps]_[A-Za-z0-9]{36,})"
+          entity_type: "secret"
+          metadata_key: "github_token"
+
+        - name: "private_keys"
+          pattern: "(-----BEGIN (?:RSA |DSA |EC )?PRIVATE KEY-----)"
+          entity_type: "secret"
+          metadata_key: "private_key"
+
+  llm_review:
+    enabled: true
+    trigger: "always"
+    sample_strategy: "full"
+    sample_size: 6000
+    prompt: |
+      Review this jsRecon JavaScript analysis output for security context:
+      - VULNERABILITIES: Prioritize any vulnerability findings (DOM XSS source-to-sink, prototype pollution,
+        open redirect, postMessage without origin check, CORS wildcard). For each, assess exploitability
+        and recommend a verification approach (e.g., nuclei template, manual PoC, dynamic test).
+      - SECRETS: Identify highest-risk secrets (active credentials vs example values vs test data).
+      - REQUEST INTELLIGENCE: Review extracted request parameters, body keys, and content types to
+        identify hidden parameters suitable for fuzzing or parameter tampering.
+      - API SURFACE: Note endpoint patterns suggesting hidden admin/debug routes or internal services.
+      - CLIENT BEHAVIORS: Assess postMessage, localStorage, DOM sinks for XSS/data leakage risk.
+      - GRAPHQL: Flag introspection or mutation endpoints allowing unauthorized operations.
+      - ARCHITECTURE: Identify HTTP call patterns revealing backend architecture (internal URLs, microservices).
+      For each finding, provide: severity (critical/high/medium/low), confidence assessment, and actionable next step.

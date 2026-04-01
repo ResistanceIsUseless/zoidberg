@@ -327,9 +327,10 @@ intelligence:
   #   discovery_engine_system: "..."
   #   discovery_engine: "..."
 
-# Sub-agent configuration (Phase 3+ — disabled by default)
+# Sub-agent configuration (Phase 3+)
 subagent:
-  enabled: false
+  enabled: true
+  per_host_enabled: true
   max_concurrent_agents: 2
   per_agent_max_iterations: 10
   tool_select_strategy: "llm"

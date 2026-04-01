@@ -873,6 +873,14 @@ type StatusBar struct {
 	cost       float64
 	findings   int
 	lastLine   string // last rendered line, for clearing
+
+	// Sub-agent tracking.
+	subAgentsActive int // currently running sub-agents
+	subAgentsTotal  int // total spawned (across session)
+
+	// Shard (subprocess) tracking — active during tool splits.
+	shardsComplete int // shards finished so far
+	shardsTotal    int // total shards in current split (0 = no active split)
 }
 
 // NewStatusBar creates a status bar writing to the given writer.
@@ -993,12 +1001,49 @@ func (sb *StatusBar) GetFindings() int {
 	return sb.findings
 }
 
+// SetSubAgents updates the sub-agent tracking counters.
+func (sb *StatusBar) SetSubAgents(active, total int) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	sb.subAgentsActive = active
+	sb.subAgentsTotal = total
+}
+
+// SetShards updates the shard (subprocess) progress for the current tool split.
+func (sb *StatusBar) SetShards(complete, total int) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	sb.shardsComplete = complete
+	sb.shardsTotal = total
+}
+
+// ClearShards resets shard tracking (call when a split tool completes).
+func (sb *StatusBar) ClearShards() {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	sb.shardsComplete = 0
+	sb.shardsTotal = 0
+}
+
 // render draws the current status bar state. Called by the ticker goroutine.
 func (sb *StatusBar) render(frame int) {
 	sb.mu.Lock()
 	defer sb.mu.Unlock()
 
 	lobster := lobsterSpinFrames[frame%len(lobsterSpinFrames)]
+
+	// Build optional suffix segments.
+	var suffix string
+	if sb.subAgentsActive > 0 {
+		suffix += fmt.Sprintf("  %s",
+			lipgloss.NewStyle().Foreground(colorPurple).Render(
+				fmt.Sprintf("%d agents", sb.subAgentsActive)))
+	}
+	if sb.shardsTotal > 0 {
+		suffix += fmt.Sprintf("  %s",
+			lipgloss.NewStyle().Foreground(colorOcean).Render(
+				fmt.Sprintf("%d/%d shards", sb.shardsComplete, sb.shardsTotal)))
+	}
 
 	var content string
 	if sb.active {
@@ -1024,7 +1069,7 @@ func (sb *StatusBar) render(frame int) {
 				remainStyled = lipgloss.NewStyle().Foreground(colorCoral).Bold(true).Render(remainStr)
 			}
 
-			content = fmt.Sprintf("%s  %s  %s elapsed  %s remaining  iter %d  $%.4f  %d findings",
+			content = fmt.Sprintf("%s  %s  %s elapsed  %s remaining  iter %d  $%.4f  %d findings%s",
 				lobster,
 				lipgloss.NewStyle().Foreground(colorClaw).Bold(true).Render(sb.tool),
 				lipgloss.NewStyle().Foreground(colorInk).Render(elapsedStr),
@@ -1032,23 +1077,26 @@ func (sb *StatusBar) render(frame int) {
 				sb.iteration,
 				sb.cost,
 				sb.findings,
+				suffix,
 			)
 		} else {
-			content = fmt.Sprintf("%s  %s  %s elapsed  iter %d  $%.4f  %d findings",
+			content = fmt.Sprintf("%s  %s  %s elapsed  iter %d  $%.4f  %d findings%s",
 				lobster,
 				lipgloss.NewStyle().Foreground(colorClaw).Bold(true).Render(sb.tool),
 				lipgloss.NewStyle().Foreground(colorInk).Render(elapsedStr),
 				sb.iteration,
 				sb.cost,
 				sb.findings,
+				suffix,
 			)
 		}
 	} else {
-		content = fmt.Sprintf("%s  idle  iter %d  $%.4f  %d findings",
+		content = fmt.Sprintf("%s  idle  iter %d  $%.4f  %d findings%s",
 			lobster,
 			sb.iteration,
 			sb.cost,
 			sb.findings,
+			suffix,
 		)
 	}
 
@@ -1125,6 +1173,121 @@ func formatDuration(d time.Duration) string {
 		return fmt.Sprintf("%dm%ds", s/60, s%60)
 	}
 	return fmt.Sprintf("%ds", s)
+}
+
+// ── Recon tree display ─────────────────────────────────────────────────────
+// Styled hierarchical recon tree for terminal display. Shows the attack
+// surface as a tree with color-coded node types and expansion markers.
+
+// TreeNode is a minimal tree node for the UI layer. Keeps the UI decoupled
+// from the store package.
+type TreeNode struct {
+	NodeType   string
+	Value      string
+	Expanded   bool
+	ExpandedBy string
+	SourceTool string
+	Children   []*TreeNode
+}
+
+// nodeTypeColor returns the display color for a given node type.
+func nodeTypeColor(nodeType string) lipgloss.Color {
+	switch nodeType {
+	case "ip":
+		return colorWhite
+	case "domain":
+		return colorOcean
+	case "subdomain":
+		return colorOcean
+	case "port":
+		return colorClaw
+	case "service":
+		return colorSeafoam
+	case "technology":
+		return colorPurple
+	case "url", "endpoint":
+		return colorSand
+	case "vulnerability":
+		return colorCoral
+	default:
+		return colorInk
+	}
+}
+
+// ReconTree formats the hierarchical recon tree for terminal display.
+// Shows expanded (✓) and unexpanded (○) markers with styled node types.
+func ReconTree(roots []*TreeNode) string {
+	if len(roots) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString(HeaderStyle.Render("Recon Tree") + "\n")
+
+	total, expanded, unexpanded := countTreeNodes(roots)
+	stats := fmt.Sprintf("%d nodes (%s probed, %s remaining)",
+		total,
+		FindingStyle.Render(fmt.Sprintf("%d", expanded)),
+		WarnStyle.Render(fmt.Sprintf("%d", unexpanded)))
+	b.WriteString("  " + stats + "\n\n")
+
+	for _, root := range roots {
+		renderStyledNode(&b, root, 0)
+	}
+
+	return b.String()
+}
+
+// renderStyledNode recursively renders a tree node with styled output.
+func renderStyledNode(b *strings.Builder, node *TreeNode, depth int) {
+	indent := strings.Repeat("  ", depth+1) // +1 for base indentation
+
+	// Expansion marker.
+	var marker string
+	if node.Expanded {
+		marker = FindingStyle.Render("✓")
+	} else {
+		marker = WarnStyle.Render("○")
+	}
+
+	// Node type label with type-specific color.
+	typeStyle := lipgloss.NewStyle().Foreground(nodeTypeColor(node.NodeType))
+	typeLabel := lipgloss.NewStyle().Foreground(colorInk).Render(node.NodeType + ":")
+
+	// Node value.
+	value := typeStyle.Render(node.Value)
+
+	// Source tool annotation.
+	source := ""
+	if node.SourceTool != "" {
+		source = " " + DurationStyle.Render("("+node.SourceTool+")")
+	}
+
+	fmt.Fprintf(b, "%s%s %s %s%s\n", indent, marker, typeLabel, value, source)
+
+	for _, child := range node.Children {
+		renderStyledNode(b, child, depth+1)
+	}
+}
+
+// countTreeNodes counts total, expanded, and unexpanded nodes in the tree.
+func countTreeNodes(roots []*TreeNode) (total, expanded, unexpanded int) {
+	for _, root := range roots {
+		countNode(root, &total, &expanded, &unexpanded)
+	}
+	return
+}
+
+func countNode(node *TreeNode, total, expanded, unexpanded *int) {
+	*total++
+	if node.Expanded {
+		*expanded++
+	} else {
+		*unexpanded++
+	}
+	for _, child := range node.Children {
+		countNode(child, total, expanded, unexpanded)
+	}
 }
 
 // ── Eval table helpers ─────────────────────────────────────────────────────
@@ -1264,6 +1427,7 @@ type TierModel struct {
 	Tier     string
 	Provider string
 	Model    string
+	Fallback bool // true if this is a fallback (primary was unavailable)
 }
 
 // ModelInfo formats the LLM tier/model table for the startup banner.
@@ -1298,9 +1462,61 @@ func ModelInfo(tiers []TierModel) string {
 
 	for _, t := range sorted {
 		tierLabel := lipgloss.NewStyle().Foreground(colorOcean).Width(8).Render(t.Tier)
-		provider := lipgloss.NewStyle().Foreground(colorInk).Render(t.Provider + "/")
-		model := lipgloss.NewStyle().Foreground(colorWhite).Bold(true).Render(t.Model)
-		b.WriteString(fmt.Sprintf("  %s %s%s\n", tierLabel, provider, model))
+		if t.Provider == "none" {
+			// All providers failed for this tier.
+			errMsg := lipgloss.NewStyle().Foreground(colorCoral).Render("no provider available")
+			b.WriteString(fmt.Sprintf("  %s %s\n", tierLabel, errMsg))
+		} else if t.Fallback {
+			// Fallback provider — show with annotation.
+			provider := lipgloss.NewStyle().Foreground(colorInk).Render(t.Provider + "/")
+			model := lipgloss.NewStyle().Foreground(colorWhite).Bold(true).Render(t.Model)
+			tag := lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(" (fallback)")
+			b.WriteString(fmt.Sprintf("  %s %s%s%s\n", tierLabel, provider, model, tag))
+		} else {
+			provider := lipgloss.NewStyle().Foreground(colorInk).Render(t.Provider + "/")
+			model := lipgloss.NewStyle().Foreground(colorWhite).Bold(true).Render(t.Model)
+			b.WriteString(fmt.Sprintf("  %s %s%s\n", tierLabel, provider, model))
+		}
+	}
+
+	return b.String()
+}
+
+// ProbeResultInfo holds display info for a single provider probe result.
+type ProbeResultInfo struct {
+	Provider string
+	Model    string
+	OK       bool
+	Error    string
+	Latency  time.Duration
+}
+
+// ProbeInfo formats the provider probe results for the startup banner.
+// Shows which providers were tested and their status.
+func ProbeInfo(results []ProbeResultInfo) string {
+	if len(results) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString(HeaderStyle.Render("Providers") + "\n")
+
+	for _, r := range results {
+		name := lipgloss.NewStyle().Foreground(colorInk).Width(14).Render(r.Provider)
+		if r.OK {
+			status := lipgloss.NewStyle().Foreground(colorSeafoam).Render("OK")
+			latency := lipgloss.NewStyle().Foreground(colorDeep).Render(
+				fmt.Sprintf("(%s)", r.Latency.Round(time.Millisecond)))
+			b.WriteString(fmt.Sprintf("  %s %s %s\n", name, status, latency))
+		} else {
+			status := lipgloss.NewStyle().Foreground(colorCoral).Render("FAIL")
+			errMsg := r.Error
+			if len(errMsg) > 60 {
+				errMsg = errMsg[:57] + "..."
+			}
+			errStr := lipgloss.NewStyle().Foreground(colorDeep).Render(errMsg)
+			b.WriteString(fmt.Sprintf("  %s %s %s\n", name, status, errStr))
+		}
 	}
 
 	return b.String()

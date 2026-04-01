@@ -179,6 +179,82 @@ Design doc: `docs/PARALLEL_SUBAGENT_DESIGN.md` (v3 — intelligence-first)
 - [x] **After**: first call hits 401, disables Claude, tells user to run `claude /login`. All subsequent calls skip Claude and go straight to fallback. After 5 minutes, retries in case user refreshed.
 - [x] Build clean, all tests pass
 
+### LLM Provider Health Management — Complete
+
+- [x] **`FailureKind` enum + `classifyError()`** — replaces `isAuthError()` with comprehensive error classification: `FailureAuth` (401, expired tokens), `FailureRateLimit` (429, rate_limit_error), `FailureSchema` (400 + tool/schema keywords, tool_use_failed), `FailureTransient` (5xx, timeouts, connection errors). `isAuthError()` kept as backward-compat wrapper.
+- [x] **`providerHealth` struct** — replaces simple `map[string]time.Time` with rich health tracking: `DisabledAt`, `Kind`, `Cooldown`, `FailureCount`, `LastError`, `Warned` fields per provider
+- [x] **Adaptive cooldowns via `cooldownFor()`** — auth: 5min (user must fix), rate limit: 45s (clears quickly), schema: 24h (session-permanent, won't self-heal), transient: 30s. Escalation: >2 consecutive failures doubles the cooldown (capped at 2x base).
+- [x] **`markProviderFailed()` replaces `disableProvider()`** — accepts `FailureKind`, logs context-aware messages once per disable cycle (auth: "run claude /login" or "check API key"; rate limit: "will retry in X"; schema: "disabled for session"; transient: "will retry in X")
+- [x] **`markProviderHealthy()`** — resets health state on successful call, clears failure count so provider starts fresh after recovery
+- [x] **Provider promotion** — `promotedProviders map[string]FallbackEntry` on Router; when a fallback succeeds, `promoteProvider()` records it as the effective primary for that tier. `ClientForTier()` checks promoted provider first (before configured primary), skipping the failing provider entirely on subsequent calls. `demoteProvider()` clears promotion when promoted provider itself fails.
+- [x] **`Complete()` and `CompleteRaw()` fully refactored** — both now: classify all errors (not just auth), mark failures with appropriate kind, demote promoted providers on failure, promote successful fallbacks, mark providers healthy on success. Reduced log verbosity: no more per-fallback "Trying fallback 1/4" spam.
+- [x] **10 unit tests in `health_test.go`** — `TestClassifyError` (22 subtests covering all error patterns), `TestCooldownDurations`, `TestFailureKindString`, `TestMarkProviderFailed_AdaptiveCooldown` (escalation), `TestIsProviderDisabled_CooldownExpiry` (auto-re-enable), `TestIsProviderDisabled_StillCoolingDown`, `TestMarkProviderHealthy_ClearsState`, `TestProviderPromotion`, `TestHandleProviderError_FailureNone`, `TestIsAuthError_BackwardCompat`
+- [x] Build clean, all tests pass
+
+### Per-Host Sub-Agent Spawning — Complete
+
+- [x] **`PerHostEnabled` config field** — `SubAgentConfig` gains `per_host_enabled` bool; requires `enabled: true`; Go zero-value `false` is the correct default (`config.go`)
+- [x] **`config.yaml` updated** — `subagent.enabled: true`, `subagent.per_host_enabled: true`
+- [x] **`SubAgent.target` field** — scopes each sub-agent to a specific host IP; empty string falls back to session target (`subagent.go`)
+- [x] **`newSubAgent()` gains `target` param** — 8th arg; per-host agents pass `hostIP`, gap agents pass `""`; routes to `toolsForHostAgent()` or `toolsForSubAgent()` based on gap type (`subagent.go`)
+- [x] **`toolsForHostAgent()`** — returns broad toolset for full host investigation: httpx, katana, nuclei, ffuf, nikto, curl, waybackurls, nmap, gobuster, feroxbuster, wfuzz, trufflehog, semgrep, jsrecon. Efficiency filter, not permissions (`subagent.go`)
+- [x] **Target override in tool execution** — `SubAgent.Run()` uses `sa.target` when set instead of querying session target, so per-host agents always scan their assigned IP (`subagent.go`)
+- [x] **`buildScopedContext()` host awareness** — per-host agents get `Target=<hostIP>` and descriptive objective in their LLM context (`subagent.go`)
+- [x] **`Coordinator.spawnedHosts` tracking** — `map[string]bool` prevents duplicate sub-agents for the same host IP; initialized in `NewCoordinator()` (`coordinator.go`)
+- [x] **`checkAndSpawnHostAgents()`** — queries `entity_type=ip` findings, filters already-spawned hosts, respects `max_concurrent_agents` cap (shared with gap agents), calls `spawnHostSubAgent()` (`coordinator.go`)
+- [x] **`spawnHostSubAgent()`** — creates per-host sub-agent with `gapType="host"`, `target=hostIP`, agent ID `sa-N-host-<IP>`, task ID `host:<IP>`; runs in goroutine with panic recovery (`coordinator.go`)
+- [x] **Wired into `Run()` loop** — `checkAndSpawnHostAgents()` called after each main agent iteration when both `Enabled` and `PerHostEnabled` are true (`coordinator.go`)
+- [x] Build clean, all tests pass, binary rebuilt
+
+### Progressive Scope Narrowing for Port Scanning — Complete
+
+- [x] **Prompt fix (`portScanStrategy()`)** — rewritten with two modes: pre-discovery (staged approach with explicit "NARROW the scope" instructions) and post-discovery (directive: "Target ONLY the discovered live IPs. Do NOT re-scan the full subnet/CIDR") (`context.go`)
+- [x] **Programmatic safety net (`resolveTargetForTool()`)** — new Case 2: when tool requires `ip`, target is a CIDR, and there are discovered `ip` findings → replaces CIDR with comma-separated list of live IPs. Even if LLM ignores prompt, code narrows automatically. First scan (no IPs yet) leaves CIDR intact (`agent.go`)
+- [x] Build clean, all tests pass, binary rebuilt
+
+### Startup Provider Probe + Effective Model Display — Complete
+
+- [x] **`ProbeProviders()` method on Router** — sends minimal completion request ("Respond with exactly: OK", MaxTokens=4) to each unique provider (tiers + fallback chains) in parallel with 15s timeout. Marks failures via `markProviderFailed()` (triggers health/cooldown system), marks successes via `markProviderHealthy()`. Returns `[]ProbeResult` with provider, model, OK, error, latency (`client.go`)
+- [x] **`GetEffectiveTierInfo()` method on Router** — calls `ClientForTier()` per tier to resolve the *actual* provider+model that will be used (respects health state, fallback promotions, disabled providers). Returns `[]TierInfo` with `Fallback bool` flag indicating fallback usage (`client.go`)
+- [x] **`TierInfo.Fallback` field** — new bool field on `TierInfo` struct, propagated through `TierModel` in UI (`client.go`, `ui.go`)
+- [x] **`ProbeInfo()` UI formatter** — "Providers" section showing each probed provider with OK/FAIL status, latency for successes, truncated error for failures. Uses seafoam green for OK, coral for FAIL (`ui.go`)
+- [x] **`ModelInfo()` updated** — fallback tiers annotated with orange "(fallback)" tag; all-failed tiers show coral "no provider available" message (`ui.go`)
+- [x] **`tierModelInfo()` in main.go rewritten** — calls `ProbeProviders()` first, then `GetEffectiveTierInfo()`, displays both provider probe results and effective tier assignments
+- [x] Build clean, all tests pass, binary rebuilt
+
+### Entity-Driven Sub-Agent Tool Selection — Complete
+
+- [x] **`entityToolMapping` var** — maps entity_type → tool names. IP unlocks nmap/naabu; port unlocks nmap (service scan); service unlocks httpx/katana/ffuf/feroxbuster/nuclei/curl/nikto/gobuster/wfuzz/nmap; domain unlocks dnsx/waybackurls; endpoint unlocks curl/nuclei/ffuf; javascript_source unlocks jsrecon; source_file unlocks trufflehog/semgrep; technology unlocks nuclei (`subagent.go`)
+- [x] **`entityDrivenTools()`** — computes available tools from entity counts + mapping, filtered to tools that exist in the registry. IP is always implicitly present for per-host agents (`subagent.go`)
+- [x] **`refreshToolsFromFindings()`** — called at start of each turn for per-host agents; recomputes toolset from current entity counts, preserves pruning (blacklisted/exhausted tools stay removed), logs newly unlocked tools (`subagent.go`)
+- [x] **`buildHostObjective()`** — stage-aware objective string: "Discover open ports" → "Identify services" → "Probe services, crawl web" → "Deep analysis, scan for vulnerabilities" → "Continue investigating" based on entity count progression (`subagent.go`)
+- [x] **Static `toolsForHostAgent()` deprecated** — kept as fallback but no longer called; replaced by `entityDrivenTools()` in `newSubAgent()` constructor
+- [x] **Removed inappropriate tools** — waybackurls (needs domain, not IP), semgrep (needs source code), trufflehog (needs repos) no longer in initial toolset; only unlocked when relevant entity types are discovered
+- [x] **Spawn log now shows initial tools** — `[nmap naabu]` instead of 14 tools, grows progressively
+- [x] Build clean, all tests pass, binary rebuilt
+
+### Hierarchical Recon Tree — Complete
+
+- [x] **Schema: `recon_nodes` table** — `(id, session_id, node_type, value, parent_id, expanded, expanded_at, expanded_by, metadata, source_tool, created_at)` with self-referencing `parent_id` FK. Expression-based unique index `COALESCE(parent_id, 0)` to handle NULL parent dedup (`store.go`)
+- [x] **CRUD operations** — `UpsertReconNode()` (insert-or-ignore + fetch existing), `MarkNodeExpanded()`, `MarkNodeExpandedByValue()`, `GetReconNode()`, `FindReconNode()`, `GetChildNodes()`, `GetRootNodes()` (`recontree.go`)
+- [x] **Tree queries** — `GetReconTree()` (full hierarchical JSON via in-memory tree building from flat query), `GetUnexpandedNodes()` (filtered by node type, with parent context JOIN), `GetNodeCounts()`, `GetNodeTypeCounts()` (`recontree.go`)
+- [x] **Ingestion bridge** — `IngestFindingsToTree()` maps flat findings to tree nodes with correct parent-child relationships: IP→root, port→under IP, service→under port, technology→under service, subdomain→under domain, endpoint/url→root, vulnerability→root. Handles value parsing (`tcp:80` → `80/tcp`, `80:http` → service under port) (`recontree.go`)
+- [x] **Wired into both save paths** — `IngestFindingsToTree()` called after `SaveFindings()` in `executeIteration()` (main agent) and `SubAgent.Run()` (sub-agents) (`iteration.go`, `subagent.go`)
+- [x] **Text rendering for LLM context** — `RenderTreeText()` produces compact tree with `✓` (expanded) and `○` (unexpanded) markers, indented hierarchy, source tool annotations, configurable max nodes with truncation (`recontree.go`)
+- [x] **Tree-aware sub-agent objectives** — `buildHostObjective()` uses `GetUnexpandedNodes()` to generate precise objectives like "Probe 3 unexplored service(s)" instead of generic entity-count-based objectives. Falls back to flat counts when tree is empty (`subagent.go`)
+- [x] **Tree-aware tool refresh** — `refreshToolsFromFindings()` uses `GetNodeTypeCounts()` from recon tree when available, falls back to `GetEntityCounts()` from flat findings. Ensures tools unlock based on what's been discovered in the tree (`subagent.go`)
+- [x] **Tree summary in LLM context** — `AgentContext.ReconTreeSummary` field populated by `buildScopedContext()` for per-host agents; injected into `FormatToolSelect()` prompt as "Attack surface tree" section (`context.go`, `subagent.go`)
+- [x] **16 unit tests** — CRUD (insert, dedup, parent-child, expand, find, roots), tree queries (full tree build, unexpanded filtering, node counts, type counts), ingestion (IP+ports+services, domain+subdomains, idempotency), rendering (markers, empty tree, truncation) (`recontree_test.go`)
+- [x] Build clean, all tests pass (full suite)
+
+### Recon Tree Polish — Complete
+
+- [x] **Parent node auto-expansion** — `IngestFindingsToTree()` now marks parent nodes as expanded when children are attached. Ingestion helpers (`ingestPort`, `ingestService`, `ingestTechnology`, `ingestSubdomain`) return parent IDs; collected in `parentsExpanded` map and marked expanded at end of ingestion cycle. Example: when nmap discovers ports on an IP, the IP gets `expanded=true, expanded_by=nmap` (`recontree.go`)
+- [x] **Main agent recon tree context** — `ContextBuilder.Build()` now calls `store.RenderTreeText()` to populate `AgentContext.ReconTreeSummary`. Previously only sub-agents got tree context via `buildScopedContext()`; now the main agent also sees the hierarchical attack surface in its `FormatToolSelect()` prompt (`context.go`)
+- [x] **Recon tree terminal UI** — `ui.ReconTree()` function renders styled hierarchical tree with color-coded node types (white=IP, ocean=domain, claw=port, seafoam=service, purple=technology, coral=vulnerability), expansion markers (green ✓/yellow ○), source tool annotations, and node count stats. `ui.TreeNode` type keeps UI decoupled from store. Wired into session summary in `main.go` after `SessionSummaryInventory` via `convertReconTreeNodes()` bridge (`ui.go`, `main.go`)
+- [x] **5 new tests** — IP expanded when ports added, port expanded when service added, domain expanded when subdomains added, root-only nodes stay unexpanded, service expanded when technology added (`recontree_test.go`)
+- [x] Build clean, all tests pass (21 recon tree tests total)
+
 ### Deferred
 
 - [ ] Write queue if SQLite contention observed (conditional on real-world load)
@@ -197,7 +273,13 @@ Design doc: `docs/PARALLEL_SUBAGENT_DESIGN.md` (v3 — intelligence-first)
 - [x] **`portScanStrategy()` correctly handles all 3 security modes** — `pentest`, `recon`, `bounty` (note: mode is `bounty`, not `bugbounty`)
 - [x] **Auth error disabling is provider-scoped, not mode-scoped** — no mode references in `client.go`
 
-### Historical Intelligence — Complete
+### jsRecon + reposentry Tool Manifests — Complete
+
+- [x] **`tools/scripts/jsrecon-analyze.sh` created** — wrapper script for jsRecon REST API; supports `--url`, `--file`, and `--stdin` modes; uses `jq` for JSON payload construction, `curl` for API calls; respects `JSRECON_HOST` and `JSRECON_API_KEY` env vars
+- [x] **`tools/jsrecon.yaml` created** — JavaScript AST analysis tool manifest; 3 presets (url, file, stdin); produces secret, endpoint, path, technology, graphql_operation, call_pattern; JSON parsing with `json_path` filters per finding type + custom regex extractors for AWS keys, JWT, API endpoints, internal URLs, GitHub tokens, private keys; LLM review for security context
+- [x] **`tools/reposentry.yaml` created** — GitHub/Bitbucket org security scanner manifest; 8 presets (quick, standard, deep, secrets_only, deps_only, report, recent, critical); two-step command (`scan --no-progress && report --json`); produces secret, vulnerability, source_file; JSON parsing with extractors for secrets, vulns, dependency vulns, AI findings, file paths, repos, severity; custom regex extractors for AWS keys, GitHub tokens, JWT, private keys, CVE/CWE IDs; LLM review for organizational risk
+- [x] **README updated** — tools table: 15 → 17 tools, added jsrecon and reposentry entries
+- [x] Build clean, all tests pass
 
 - [x] **Feature 1: Cross-session memory** — `MemoryStore` wired into `ContextBuilder`, previous sessions + historical entity counts + guidance rendered in `FormatToolSelect()` and `FormatAnalysis()` prompts (`context.go`, `store/memory.go`)
 - [x] **Feature 2: Tool effectiveness metrics** — `GetToolMetrics(target)` aggregates per-tool success rate, avg yield, timeouts, avg duration from `tool_runs JOIN sessions`; rendered in tool-select prompt (`store.go`, `context.go`)
@@ -278,7 +360,9 @@ Entrypoints (main.go, gateway.go)
            ├── Main Agent (regular Agent loop)
            ├── findReactiveGaps() → signal-derived entity types
            ├── spawnSubAgent() → goroutine per gap
-           │   └── SubAgent (scoped tools, own memory, own action queue)
+           │   └── SubAgent (gap-scoped tools, own memory, own action queue)
+           ├── checkAndSpawnHostAgents() → per-host sub-agents
+           │   └── SubAgent (broad toolset, target=host IP, full recon)
            ├── monitorFindings() → findings bus, budget enforcement
            └── TaskRegistry → CRUD lifecycle for all agents
 ```

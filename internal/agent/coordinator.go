@@ -48,10 +48,11 @@ type Coordinator struct {
 	Events chan Event
 
 	// Sub-agent tracking.
-	mu        sync.Mutex
-	subAgents map[string]*SubAgent
-	agentSeq  int
-	wg        sync.WaitGroup // tracks running sub-agents
+	mu           sync.Mutex
+	subAgents    map[string]*SubAgent
+	spawnedHosts map[string]bool // hosts with existing per-host sub-agents
+	agentSeq     int
+	wg           sync.WaitGroup // tracks running sub-agents
 }
 
 // FindingEvent is sent on the findings bus when a sub-agent discovers something.
@@ -117,6 +118,7 @@ func NewCoordinator(
 		findingsBus:  make(chan FindingEvent, 100),
 		Events:       make(chan Event, 100),
 		subAgents:    make(map[string]*SubAgent),
+		spawnedHosts: make(map[string]bool),
 	}
 }
 
@@ -270,6 +272,11 @@ func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
 			c.checkAndSpawnSubAgents(ctx, sessionID, agentCtx)
 		}
 
+		// Check for newly discovered hosts and spawn per-host sub-agents.
+		if c.config.SubAgent.Enabled && c.config.SubAgent.PerHostEnabled {
+			c.checkAndSpawnHostAgents(ctx, sessionID)
+		}
+
 		c.store.IncrementIteration(sessionID)
 
 		// Emit status update.
@@ -408,7 +415,7 @@ func (c *Coordinator) spawnSubAgent(ctx context.Context, sessionID string, gap *
 	c.taskRegistry.TaskSetCancel(taskID, saCancel)
 
 	// Create the sub-agent.
-	sa := newSubAgent(agentID, taskID, gap.GapType, sessionID, c, saCtx, saCancel)
+	sa := newSubAgent(agentID, taskID, gap.GapType, sessionID, c, saCtx, saCancel, "")
 
 	c.mu.Lock()
 	c.subAgents[agentID] = sa
@@ -421,6 +428,107 @@ func (c *Coordinator) spawnSubAgent(ctx context.Context, sessionID string, gap *
 		AgentID: agentID,
 		TaskID:  taskID,
 		GapType: gap.GapType,
+		Tools:   sa.tools,
+	})
+
+	// Run sub-agent in a goroutine.
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[coordinator] Sub-agent %s panicked: %v", agentID, r)
+				c.taskRegistry.TaskStop(taskID, StopError)
+			}
+		}()
+
+		if err := sa.Run(); err != nil {
+			log.Printf("[coordinator] Sub-agent %s error: %v", agentID, err)
+		}
+
+		// Clean up.
+		c.mu.Lock()
+		delete(c.subAgents, agentID)
+		c.mu.Unlock()
+	}()
+}
+
+// ── Per-host sub-agent spawning ────────────────────────────────────────────
+
+// checkAndSpawnHostAgents queries for newly discovered host IPs and spawns
+// a dedicated per-host sub-agent for each one. Each host agent runs the full
+// web recon toolchain autonomously, emulating how a pentest team assigns
+// one person per host.
+func (c *Coordinator) checkAndSpawnHostAgents(ctx context.Context, sessionID string) {
+	maxConcurrent := c.config.SubAgent.MaxConcurrentAgents
+	if maxConcurrent <= 0 {
+		maxConcurrent = 2
+	}
+
+	// Query discovered hosts from findings (entity_type=ip).
+	findings, err := c.store.GetNotableFindings(sessionID, "ip", 50)
+	if err != nil {
+		log.Printf("[coordinator] Failed to query host IPs: %v", err)
+		return
+	}
+
+	for _, f := range findings {
+		hostIP := f.Value
+		if hostIP == "" {
+			continue
+		}
+
+		// Skip hosts that already have a sub-agent.
+		c.mu.Lock()
+		alreadySpawned := c.spawnedHosts[hostIP]
+		c.mu.Unlock()
+		if alreadySpawned {
+			continue
+		}
+
+		// Respect max concurrent agents cap (shared with gap agents).
+		if c.taskRegistry.ActiveCount() >= maxConcurrent {
+			log.Printf("[coordinator] At max concurrent agents (%d), deferring host %s",
+				maxConcurrent, hostIP)
+			break
+		}
+
+		c.spawnHostSubAgent(ctx, sessionID, hostIP)
+	}
+}
+
+// spawnHostSubAgent creates and starts a per-host sub-agent for a specific IP.
+// The sub-agent starts with port scanning tools (nmap/naabu) and progressively
+// unlocks more tools as entity types are discovered (services → web tools,
+// domains → DNS tools, JS sources → jsrecon, etc.).
+func (c *Coordinator) spawnHostSubAgent(ctx context.Context, sessionID, hostIP string) {
+	c.mu.Lock()
+	c.agentSeq++
+	agentID := fmt.Sprintf("sa-%d-host-%s", c.agentSeq, hostIP)
+	c.spawnedHosts[hostIP] = true
+	c.mu.Unlock()
+
+	// Create task in registry (gap type includes host IP for identification).
+	taskID := c.taskRegistry.TaskCreate("host:" + hostIP)
+
+	// Create cancellable context for this sub-agent.
+	saCtx, saCancel := context.WithCancel(ctx)
+	c.taskRegistry.TaskSetCancel(taskID, saCancel)
+
+	// Create the sub-agent with host target scoping.
+	sa := newSubAgent(agentID, taskID, "host", sessionID, c, saCtx, saCancel, hostIP)
+
+	c.mu.Lock()
+	c.subAgents[agentID] = sa
+	c.mu.Unlock()
+
+	log.Printf("[coordinator] Spawning per-host sub-agent %s for %s (tools: %v)",
+		agentID, hostIP, sa.tools)
+
+	c.emitEvent("subagent_spawn", EventSubAgentSpawn{
+		AgentID: agentID,
+		TaskID:  taskID,
+		GapType: "host:" + hostIP,
 		Tools:   sa.tools,
 	})
 

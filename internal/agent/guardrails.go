@@ -49,32 +49,6 @@ func defaultGuardrails() []Guardrail {
 			Severity: "high",
 		},
 		{
-			Name: "scope_enforcement",
-			Check: func(d *ToolDecision) (bool, string) {
-				if d.Args == nil {
-					return true, ""
-				}
-				if target, ok := d.Args["target"]; ok {
-					target = strings.ToLower(target)
-					dangerousPrivateRanges := []string{
-						"10.", "172.16.", "172.17.", "172.18.", "172.19.",
-						"172.20.", "172.21.", "172.22.", "172.23.", "172.24.",
-						"172.25.", "172.26.", "172.27.", "172.28.", "172.29.",
-						"172.30.", "172.31.", "192.168.", "127.", "localhost",
-						"169.254.", // link-local
-					}
-					for _, private := range dangerousPrivateRanges {
-						if strings.HasPrefix(target, private) {
-							return false, fmt.Sprintf("target appears to be private network: %s", target)
-						}
-					}
-				}
-				return true, ""
-			},
-			Action:   GuardrailWarn,
-			Severity: "medium",
-		},
-		{
 			// Block long high-entropy secrets (API keys, tokens) from being
 			// passed as tool arguments — these likely indicate misconfiguration.
 			// Legitimate HTTP Basic Auth (-u user:pass) and header flags are
@@ -153,15 +127,10 @@ func ApplyGuardrails(decision *ToolDecision, guardrails []Guardrail, ctx *AgentC
 		if !passed {
 			switch g.Action {
 			case GuardrailBlock:
-				// Exception for scope_enforcement in pentest mode
-				if g.Name == "scope_enforcement" && ctx.Mode == "pentest" {
-					result.Warnings = append(result.Warnings, fmt.Sprintf("[%s] %s (allowed in pentest mode)", g.Name, reason))
-				} else {
-					result.Passed = false
-					result.Blocked = true
-					result.BlockedBy = g.Name
-					return result
-				}
+				result.Passed = false
+				result.Blocked = true
+				result.BlockedBy = g.Name
+				return result
 			case GuardrailWarn:
 				result.Warnings = append(result.Warnings, fmt.Sprintf("[%s] %s", g.Name, reason))
 			case GuardrailLog:

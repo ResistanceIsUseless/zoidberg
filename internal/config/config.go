@@ -201,7 +201,11 @@ type IntelligencePrompts struct {
 type SubAgentConfig struct {
 	// Master switch — false means sequential with intelligence layers only.
 	Enabled bool `yaml:"enabled"`
-	// Maximum sub-agents running simultaneously.
+	// Per-host sub-agents — spawn a dedicated sub-agent per discovered host IP.
+	// Requires Enabled=true. When a port scan discovers new hosts (entity_type=ip),
+	// each gets its own sub-agent running the full web recon toolchain.
+	PerHostEnabled bool `yaml:"per_host_enabled"`
+	// Maximum sub-agents running simultaneously (host + gap combined).
 	MaxConcurrentAgents int `yaml:"max_concurrent_agents"`
 	// Maximum tool runs per sub-agent before forced stop.
 	PerAgentMaxIterations int `yaml:"per_agent_max_iterations"`

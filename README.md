@@ -234,7 +234,7 @@ Key config sections:
 
 ## Tools
 
-15 tool manifests included:
+17 tool manifests included:
 
 | Tool | Category | Description |
 |------|----------|-------------|
@@ -253,6 +253,8 @@ Key config sections:
 | `trufflehog` | Source | Secret detection in repos |
 | `semgrep` | Source | Static analysis rules engine |
 | `pip-audit` | Source | Python dependency vulnerability audit |
+| `jsrecon` | Source | JavaScript AST analysis for secrets, API paths, GraphQL ops |
+| `reposentry` | Source | GitHub/Bitbucket org scanner for secrets, vulns, SAST |
 
 Tool manifests define command templates, presets, output formats, and accepted arguments. Add new tools by dropping a YAML file in `tools/`.
 

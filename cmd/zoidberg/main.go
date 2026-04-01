@@ -421,6 +421,13 @@ func main() {
 
 		fmt.Println(ui.SessionSummaryInventory(session.Iteration, session.Status,
 			session.TotalCost, session.TotalTokens, items))
+
+		// Show recon tree if available.
+		reconTree, treeErr := db.GetReconTree(sessionID)
+		if treeErr == nil && len(reconTree) > 0 {
+			uiNodes := convertReconTreeNodes(reconTree)
+			fmt.Println(ui.ReconTree(uiNodes))
+		}
 	}
 }
 
@@ -555,24 +562,47 @@ func runAgentMode(
 	wg.Wait()
 }
 
-// tierModelInfo builds the model info display from the router's tier config.
+// tierModelInfo probes all LLM providers, then displays effective tier
+// assignments (post-probe, accounting for health and fallbacks).
 func tierModelInfo(router *llm.Router) string {
-	tiers := router.GetTierInfo()
+	// Probe all providers in parallel — marks failures in health system.
+	probeResults := router.ProbeProviders()
+
+	// Show probe results.
+	var probes []ui.ProbeResultInfo
+	for _, r := range probeResults {
+		pr := ui.ProbeResultInfo{
+			Provider: r.Provider,
+			Model:    r.Model,
+			OK:       r.OK,
+			Latency:  r.Latency,
+		}
+		if r.Error != nil {
+			pr.Error = r.Error.Error()
+		}
+		probes = append(probes, pr)
+	}
+
+	// Get effective tier assignments (post-probe).
+	tiers := router.GetEffectiveTierInfo()
 	var models []ui.TierModel
 	for _, t := range tiers {
 		models = append(models, ui.TierModel{
 			Tier:     t.Tier,
 			Provider: t.Provider,
 			Model:    t.Model,
+			Fallback: t.Fallback,
 		})
 	}
-	return ui.ModelInfo(models)
+
+	return ui.ProbeInfo(probes) + ui.ModelInfo(models)
 }
 
 // logEvents drains the agent event channel and prints styled output to stdout.
 // It uses the StatusBar for output so that log lines don't interleave with the
 // persistent status bar at the bottom of the terminal.
 func logEvents(events chan agent.Event, sb *ui.StatusBar) {
+	var subAgentsActive, subAgentsTotal int
 	for ev := range events {
 		switch ev.Type {
 		case "iteration_start":
@@ -588,16 +618,23 @@ func logEvents(events chan agent.Event, sb *ui.StatusBar) {
 		case "tool_complete":
 			if d, ok := ev.Data.(agent.EventToolComplete); ok {
 				sb.SetIdle()
+				sb.ClearShards()
 				sb.Println(ui.ToolComplete(d.DurationMs, d.ExitCode))
 			}
 		case "tool_timeout":
 			if d, ok := ev.Data.(agent.EventToolTimeout); ok {
 				sb.SetIdle()
+				sb.ClearShards()
 				sb.Println(ui.ToolTimeout(d.Tool, d.Args, d.TimeoutSec))
 			}
 		case "tool_split":
 			if d, ok := ev.Data.(agent.EventToolSplit); ok {
+				sb.SetShards(0, d.ShardCount)
 				sb.Println(ui.ToolSplit(d.Tool, d.Target, d.Strategy, d.ShardCount, d.MaxParallel))
+			}
+		case "shard_progress":
+			if d, ok := ev.Data.(agent.EventShardProgress); ok {
+				sb.SetShards(d.Complete, d.Total)
 			}
 		case "findings_new":
 			if d, ok := ev.Data.(agent.EventFindingsNew); ok {
@@ -637,12 +674,49 @@ func logEvents(events chan agent.Event, sb *ui.StatusBar) {
 			}
 		case "subagent_spawn":
 			if d, ok := ev.Data.(agent.EventSubAgentSpawn); ok {
+				subAgentsActive++
+				subAgentsTotal++
+				sb.SetSubAgents(subAgentsActive, subAgentsTotal)
 				sb.Println(ui.SubAgentSpawn(d.AgentID, d.GapType, d.Tools))
 			}
 		case "subagent_complete":
 			if d, ok := ev.Data.(agent.EventSubAgentComplete); ok {
+				subAgentsActive--
+				if subAgentsActive < 0 {
+					subAgentsActive = 0
+				}
+				sb.SetSubAgents(subAgentsActive, subAgentsTotal)
 				sb.Println(ui.SubAgentComplete(d.AgentID, d.GapType, d.StopReason, d.Turns))
+			}
+		case "coordinator_status":
+			if d, ok := ev.Data.(agent.EventCoordinatorStatus); ok {
+				subAgentsActive = d.ActiveAgents
+				sb.SetSubAgents(subAgentsActive, subAgentsTotal)
+				_ = d // authoritative count from coordinator
 			}
 		}
 	}
+}
+
+// convertReconTreeNodes converts store.ReconTreeNode to ui.TreeNode for display.
+func convertReconTreeNodes(nodes []*store.ReconTreeNode) []*ui.TreeNode {
+	result := make([]*ui.TreeNode, 0, len(nodes))
+	for _, n := range nodes {
+		result = append(result, convertOneTreeNode(n))
+	}
+	return result
+}
+
+func convertOneTreeNode(n *store.ReconTreeNode) *ui.TreeNode {
+	uiNode := &ui.TreeNode{
+		NodeType:   n.NodeType,
+		Value:      n.Value,
+		Expanded:   n.Expanded,
+		ExpandedBy: n.ExpandedBy,
+		SourceTool: n.SourceTool,
+	}
+	for _, child := range n.Children {
+		uiNode.Children = append(uiNode.Children, convertOneTreeNode(child))
+	}
+	return uiNode
 }

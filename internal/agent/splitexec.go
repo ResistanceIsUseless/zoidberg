@@ -187,8 +187,9 @@ func (a *Agent) executeShards(
 				withOutput.Add(1)
 			}
 
+			failed := withErrors.Load()
 			if runResult.Error != nil {
-				withErrors.Add(1)
+				failed = withErrors.Add(1)
 				// Always log failures — they're actionable.
 				log.Printf("[split] Shard %d/%d %s target=%s failed in %dms: %v",
 					idx+1, len(shards), decision.Tool, s.Target,
@@ -200,6 +201,14 @@ func (a *Agent) executeShards(
 					elapsed.Milliseconds(), len(runResult.Stdout))
 			}
 			// Silent shards (0 bytes, no error) are NOT logged individually.
+
+			// Emit shard progress event for status bar.
+			a.emit("shard_progress", EventShardProgress{
+				Tool:     decision.Tool,
+				Complete: int(done),
+				Total:    int(total),
+				Failed:   int(failed),
+			})
 
 			// Periodic progress summary (not on last shard — final summary comes from mergeShardResults).
 			if done < total && done%progressInterval == 0 {

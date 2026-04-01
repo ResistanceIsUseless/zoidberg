@@ -29,6 +29,7 @@ type SubAgent struct {
 	taskID    string
 	gapType   string
 	sessionID string
+	target    string // scoped target (host IP for per-host agents; empty = use session target)
 
 	// Parent infrastructure (shared, thread-safe)
 	coordinator *Coordinator
@@ -181,7 +182,8 @@ func (m *AgentMemory) RecentRuns() []RecentRunEntry {
 // ── SubAgent construction ──────────────────────────────────────────────────
 
 // newSubAgent creates a sub-agent for investigating a specific gap type.
-// The sub-agent receives only tools relevant to its gap type.
+// The sub-agent receives only tools relevant to its gap type (or a broad
+// toolset for per-host agents when target is non-empty and gapType is "host").
 func newSubAgent(
 	id string,
 	taskID string,
@@ -190,6 +192,7 @@ func newSubAgent(
 	coordinator *Coordinator,
 	ctx context.Context,
 	cancel context.CancelFunc,
+	target string,
 ) *SubAgent {
 	maxTurns := coordinator.config.SubAgent.PerAgentMaxIterations
 	if maxTurns <= 0 {
@@ -201,14 +204,22 @@ func newSubAgent(
 		compactAfter = 8
 	}
 
-	// Filter tools to those relevant to this gap type.
-	availableTools := toolsForSubAgent(gapType, coordinator.registry)
+	// Per-host agents get entity-driven tools; gap agents get filtered tools.
+	var availableTools []string
+	if target != "" && gapType == "host" {
+		// Start with just port scanning tools — will be expanded each turn
+		// as new entity types are discovered via entityDrivenTools().
+		availableTools = entityDrivenTools(nil, coordinator.registry)
+	} else {
+		availableTools = toolsForSubAgent(gapType, coordinator.registry)
+	}
 
 	return &SubAgent{
 		id:           id,
 		taskID:       taskID,
 		gapType:      gapType,
 		sessionID:    sessionID,
+		target:       target,
 		coordinator:  coordinator,
 		memory:       NewAgentMemory(compactAfter),
 		actionQueue:  NewActionQueue(),
@@ -230,6 +241,114 @@ func toolsForSubAgent(gapType string, registry *tools.Registry) []string {
 	for i, t := range available {
 		names[i] = t.Name
 	}
+	return names
+}
+
+// toolsForHostAgent returns a broad set of tools suitable for investigating
+// a single host. Per-host sub-agents do full recon on their assigned IP:
+// web probing, crawling, vuln scanning, fuzzing, service enumeration.
+// This is an efficiency filter, not permissions — all tools that make sense
+// pointed at a single host IP.
+//
+// DEPRECATED: Replaced by entityDrivenTools() which dynamically selects tools
+// based on what entity types have been discovered for the host. Kept as
+// fallback if entity counts can't be fetched.
+func toolsForHostAgent(registry *tools.Registry) []string {
+	hostTools := map[string]bool{
+		// Web probing & crawling
+		"httpx": true, "katana": true, "curl": true,
+		// Vulnerability scanning
+		"nuclei": true, "nikto": true,
+		// Directory/path fuzzing
+		"ffuf": true, "gobuster": true, "feroxbuster": true, "wfuzz": true,
+		// Service enumeration (targeted, not broad scans)
+		"nmap": true,
+	}
+
+	all := registry.ListTools()
+	var names []string
+	for _, t := range all {
+		if hostTools[strings.ToLower(t.Name)] {
+			names = append(names, t.Name)
+		}
+	}
+	return names
+}
+
+// entityToolMapping defines which tools become available when specific entity
+// types are discovered. This is the core of the objective-driven approach:
+// start with an IP, discover ports, discover services, then probe those services
+// with appropriate tools.
+//
+// The mapping is entity_type → list of tool names. A tool appears in the
+// sub-agent's available set only if at least one of its prerequisite entity
+// types has been discovered.
+var entityToolMapping = map[string][]string{
+	// Starting point: we have an IP, discover what ports/services it has.
+	"ip": {"nmap", "naabu"},
+
+	// We found open ports — need service identification.
+	"port": {"nmap"},
+
+	// We found web services (HTTP/HTTPS) — full web recon toolkit.
+	"service": {"httpx", "katana", "ffuf", "feroxbuster", "nuclei", "curl",
+		"nikto", "gobuster", "wfuzz", "nmap"},
+
+	// We found a domain/hostname on the host — DNS + historical tools.
+	"domain": {"dnsx", "waybackurls"},
+
+	// We found endpoints — deeper probing.
+	"endpoint": {"curl", "nuclei", "ffuf"},
+
+	// We found JavaScript sources — JS analysis.
+	"javascript_source": {"jsrecon"},
+
+	// We found source code or a repo — static analysis.
+	"source_file": {"trufflehog", "semgrep"},
+	"secret":      {"trufflehog"},
+
+	// We found technologies — targeted vuln scanning.
+	"technology": {"nuclei"},
+}
+
+// entityDrivenTools returns the set of tools appropriate for a per-host
+// sub-agent based on what entity types have been discovered so far.
+// On the first turn (no findings yet), returns just port scanning tools
+// since all we know is the IP.
+func entityDrivenTools(entityCounts map[string]int, registry *tools.Registry) []string {
+	available := registry.ListTools()
+	registrySet := make(map[string]string, len(available)) // lowercase → actual name
+	for _, t := range available {
+		registrySet[strings.ToLower(t.Name)] = t.Name
+	}
+
+	// Collect all tools unlocked by discovered entity types.
+	toolSet := make(map[string]bool)
+
+	// IP is always implicitly present for a per-host agent.
+	for _, name := range entityToolMapping["ip"] {
+		toolSet[strings.ToLower(name)] = true
+	}
+
+	for entityType, count := range entityCounts {
+		if count <= 0 {
+			continue
+		}
+		if toolNames, ok := entityToolMapping[entityType]; ok {
+			for _, name := range toolNames {
+				toolSet[strings.ToLower(name)] = true
+			}
+		}
+	}
+
+	// Filter to tools that actually exist in the registry.
+	var names []string
+	for toolLower := range toolSet {
+		if actual, ok := registrySet[toolLower]; ok {
+			names = append(names, actual)
+		}
+	}
+
 	return names
 }
 
@@ -275,6 +394,12 @@ func (sa *SubAgent) Run() error {
 
 		sa.turnCount++
 
+		// Per-host agents: refresh available tools based on discovered entity types.
+		// As findings accumulate (ports → services → endpoints), new tools unlock.
+		if sa.target != "" && sa.gapType == "host" {
+			sa.refreshToolsFromFindings()
+		}
+
 		// Build scoped context for this sub-agent.
 		agentCtx, err := sa.buildScopedContext()
 		if err != nil {
@@ -302,14 +427,19 @@ func (sa *SubAgent) Run() error {
 			continue
 		}
 
-		// Ensure target is set.
+		// Ensure target is set — per-host agents use their scoped target,
+		// gap agents fall back to the session target.
 		if decision.Args == nil {
 			decision.Args = make(map[string]string)
 		}
 		if _, ok := decision.Args["target"]; !ok {
-			session, _ := sa.coordinator.store.GetSession(sa.sessionID)
-			if session != nil {
-				decision.Args["target"] = session.Target
+			if sa.target != "" {
+				decision.Args["target"] = sa.target
+			} else {
+				session, _ := sa.coordinator.store.GetSession(sa.sessionID)
+				if session != nil {
+					decision.Args["target"] = session.Target
+				}
 			}
 		}
 
@@ -369,6 +499,13 @@ func (sa *SubAgent) Run() error {
 		inserted, saveErr := sa.coordinator.store.SaveFindings(sa.sessionID, findings)
 		if saveErr != nil {
 			log.Printf("[subagent:%s] Failed to save findings: %v", sa.id, saveErr)
+		}
+
+		// Ingest findings into the recon tree (hierarchical overlay).
+		if len(findings) > 0 {
+			if treeErr := sa.coordinator.store.IngestFindingsToTree(sa.sessionID, findings, decision.Tool); treeErr != nil {
+				log.Printf("[subagent:%s] Failed to ingest findings to recon tree: %v", sa.id, treeErr)
+			}
 		}
 
 		entry.Findings = inserted
@@ -662,15 +799,34 @@ func (sa *SubAgent) buildScopedContext() (*AgentContext, error) {
 		}
 	}
 
+	// Per-host agents use their scoped target; gap agents use the session target.
+	target := session.Target
+	objective := fmt.Sprintf("Investigate %s findings", sa.gapType)
+	if sa.target != "" {
+		target = sa.target
+		// Build objective based on current discovery stage.
+		objective = sa.buildHostObjective(entityCounts)
+	}
+
 	ctx := &AgentContext{
-		Target:       session.Target,
+		Target:       target,
 		Mode:         session.Mode,
-		Objective:    fmt.Sprintf("Investigate %s findings", sa.gapType),
+		Objective:    objective,
 		Iteration:    sa.turnCount,
 		MaxIter:      sa.maxTurns,
 		EntityCounts: entityCounts,
 		ToolIndex:    toolIndex,
 		RecentRuns:   sa.memory.RecentRuns(),
+	}
+
+	// Add recon tree summary for per-host agents (shows attack surface hierarchy).
+	if sa.target != "" && sa.gapType == "host" {
+		treeSummary, treeErr := sa.coordinator.store.RenderTreeText(sa.sessionID, 60)
+		if treeErr != nil {
+			log.Printf("[subagent:%s] Failed to render recon tree: %v", sa.id, treeErr)
+		} else if treeSummary != "" {
+			ctx.ReconTreeSummary = treeSummary
+		}
 	}
 
 	// Add stagnation info from yield tracker.
@@ -709,6 +865,130 @@ func (sa *SubAgent) notifyFindings(toolName string, findings []store.Finding, si
 		default:
 			log.Printf("[subagent:%s] Findings bus full, dropping event for %s", sa.id, entityType)
 		}
+	}
+}
+
+// refreshToolsFromFindings recomputes the per-host sub-agent's available tools
+// based on what entity types have been discovered so far. Called at the start
+// of each turn so the toolset grows as the agent discovers new data.
+//
+// When the recon tree is available, uses unexpanded node types to determine
+// what tools are needed (precision). Falls back to flat entity counts.
+func (sa *SubAgent) refreshToolsFromFindings() {
+	// Try recon tree first — it tells us what's unexpanded.
+	unexpanded, treeErr := sa.coordinator.store.GetUnexpandedNodes(sa.sessionID)
+	var entityCounts map[string]int
+
+	if treeErr == nil && len(unexpanded) > 0 {
+		// Build entity counts from unexpanded nodes + all known node types.
+		// We need both: tools for probing unexpanded nodes AND tools unlocked
+		// by already-expanded entity types.
+		typeCounts, tcErr := sa.coordinator.store.GetNodeTypeCounts(sa.sessionID)
+		if tcErr == nil {
+			entityCounts = make(map[string]int, len(typeCounts))
+			for _, tc := range typeCounts {
+				entityCounts[tc.NodeType] = tc.Total
+			}
+		}
+	}
+
+	// Fallback to flat entity counts from findings table.
+	if entityCounts == nil {
+		entityCountSlice, err := sa.coordinator.store.GetEntityCounts(sa.sessionID)
+		if err != nil {
+			log.Printf("[subagent:%s] Failed to get entity counts for tool refresh: %v", sa.id, err)
+			return
+		}
+
+		entityCounts = make(map[string]int, len(entityCountSlice))
+		for _, ec := range entityCountSlice {
+			entityCounts[ec.EntityType] = ec.Count
+		}
+	}
+
+	newTools := entityDrivenTools(entityCounts, sa.coordinator.registry)
+
+	// Preserve pruning — don't re-add blacklisted or exhausted tools.
+	var filtered []string
+	for _, name := range newTools {
+		if sa.failTracker.IsBlacklisted(name) {
+			continue
+		}
+		if sa.yieldTracker.IsExhausted(name, sa.gapType) {
+			continue
+		}
+		filtered = append(filtered, name)
+	}
+
+	// Log if new tools were unlocked.
+	oldSet := make(map[string]bool, len(sa.tools))
+	for _, t := range sa.tools {
+		oldSet[strings.ToLower(t)] = true
+	}
+	var added []string
+	for _, t := range filtered {
+		if !oldSet[strings.ToLower(t)] {
+			added = append(added, t)
+		}
+	}
+	if len(added) > 0 {
+		log.Printf("[subagent:%s] New tools unlocked: %v", sa.id, added)
+	}
+
+	sa.tools = filtered
+}
+
+// buildHostObjective returns a stage-aware objective string for a per-host
+// sub-agent based on what has been discovered so far about the host.
+// Uses the recon tree's unexpanded nodes when available for precision.
+func (sa *SubAgent) buildHostObjective(entityCounts map[string]int) string {
+	// Try to use recon tree unexpanded nodes for precision.
+	unexpanded, err := sa.coordinator.store.GetUnexpandedNodes(sa.sessionID)
+	if err == nil && len(unexpanded) > 0 {
+		// Group unexpanded by type.
+		byType := make(map[string]int)
+		for _, n := range unexpanded {
+			byType[n.NodeType]++
+		}
+
+		// Build objective from unexpanded nodes — prioritize by investigation order.
+		switch {
+		case byType["ip"] > 0:
+			return fmt.Sprintf("Discover open ports and services on host %s (%d unexplored IP nodes)", sa.target, byType["ip"])
+		case byType["port"] > 0:
+			return fmt.Sprintf("Identify services on %d unexplored port(s) on host %s", byType["port"], sa.target)
+		case byType["service"] > 0:
+			return fmt.Sprintf("Probe %d unexplored service(s) on host %s — crawl web content, discover endpoints, check for vulnerabilities", byType["service"], sa.target)
+		case byType["subdomain"] > 0 || byType["domain"] > 0:
+			return fmt.Sprintf("Investigate %d unexplored domain/subdomain(s) on host %s — DNS resolution, web probing", byType["subdomain"]+byType["domain"], sa.target)
+		case byType["url"] > 0 || byType["endpoint"] > 0:
+			return fmt.Sprintf("Deep-probe %d unexplored endpoint(s) on host %s — fuzz paths, scan for vulnerabilities", byType["url"]+byType["endpoint"], sa.target)
+		case byType["technology"] > 0:
+			return fmt.Sprintf("Investigate %d unexplored technologies on host %s — targeted vulnerability scanning", byType["technology"], sa.target)
+		default:
+			// Unexpanded nodes exist but in unrecognized types — generic objective.
+			total := len(unexpanded)
+			return fmt.Sprintf("Continue investigating host %s — %d unexplored nodes remain in the attack surface", sa.target, total)
+		}
+	}
+
+	// Fallback: use flat entity counts when recon tree is unavailable.
+	ports := entityCounts["port"]
+	services := entityCounts["service"]
+	endpoints := entityCounts["endpoint"]
+	vulns := entityCounts["vulnerability"]
+
+	switch {
+	case ports == 0:
+		return fmt.Sprintf("Discover open ports and services on host %s", sa.target)
+	case services == 0:
+		return fmt.Sprintf("Identify services running on %d open port(s) on host %s", ports, sa.target)
+	case endpoints == 0:
+		return fmt.Sprintf("Probe %d service(s) on host %s — crawl web content, discover endpoints, check for vulnerabilities", services, sa.target)
+	case vulns == 0:
+		return fmt.Sprintf("Deep analysis of host %s — %d endpoint(s) found, scan for vulnerabilities, fuzz paths, check configurations", sa.target, endpoints)
+	default:
+		return fmt.Sprintf("Continue investigating host %s — %d vuln(s) found, explore remaining attack surface", sa.target, vulns)
 	}
 }
 

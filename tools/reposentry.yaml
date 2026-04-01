@@ -1,0 +1,156 @@
+# tools/reposentry.yaml
+# reposentry — GitHub/Bitbucket org security scanner
+# Discovers repos, clones incrementally, runs secret scanners, dependency analyzers,
+# SAST tools, and AI code review. Two-step workflow: scan → report.
+# Binary: reposentry (Go, single binary)
+# Config: ~/Library/Application Support/reposentry/config.yaml (supports ${ENV_VAR})
+name: reposentry
+description: "Repository security scanner — monitors GitHub/Bitbucket orgs for leaked secrets, dependency vulnerabilities, code vulnerabilities (SAST), and AI-detected issues. Scans repos incrementally and generates structured reports. Requires pre-configured org access in reposentry config."
+install: "go install github.com/ResistanceIsUseless/reposentry@latest"
+command: "reposentry scan --no-progress {flags} && reposentry report --json {report_flags}"
+timeout: 1800
+
+requires: []   # org config is in reposentry's own config file, not from zoidberg entities
+
+produces:
+  - secret
+  - vulnerability
+  - source_file
+
+tags: [secrets, code_review, static, dependencies, sast, source_analysis, github, supply_chain]
+
+presets:
+  quick:
+    flags: "--recent 5 --updated-since 24h"
+    params:
+      report_flags: "--severity critical,high"
+    description: "Quick scan — last 5 updated repos from past 24h, critical/high findings only"
+  standard:
+    flags: ""
+    params:
+      report_flags: ""
+    description: "Standard full org scan with all findings"
+  deep:
+    flags: "--force --deep-ai"
+    params:
+      report_flags: ""
+    description: "Deep scan — force re-scan all repos with AI code review enabled"
+  secrets_only:
+    flags: ""
+    params:
+      report_flags: "--scanner secrets"
+    description: "Report only secret/credential findings from latest scan"
+  deps_only:
+    flags: ""
+    params:
+      report_flags: "--scanner dependencies"
+    description: "Report only dependency vulnerability findings"
+  report:
+    flags: ""
+    params:
+      report_flags: ""
+    description: "Skip scan, just generate report from last scan (fast, no network)"
+  recent:
+    flags: "--recent 10 --updated-since 7d"
+    params:
+      report_flags: ""
+    description: "Scan repos updated in the last week (max 10)"
+  critical:
+    flags: ""
+    params:
+      report_flags: "--severity critical"
+    description: "Report only critical severity findings"
+
+parsing:
+  format: "json"
+
+  extractors:
+    secrets:
+      enabled: true
+      json_path: ".findings[?(@.type=='secret')].description"
+      entity_type: "secret"
+      deduplicate: true
+
+    vulnerabilities:
+      enabled: true
+      json_path: ".findings[?(@.type=='vulnerability')].description"
+      entity_type: "vulnerability"
+      deduplicate: true
+
+    dependency_vulns:
+      enabled: true
+      json_path: ".findings[?(@.type=='dependency')].description"
+      entity_type: "vulnerability"
+      deduplicate: true
+
+    ai_findings:
+      enabled: true
+      json_path: ".findings[?(@.type=='ai_review')].description"
+      entity_type: "vulnerability"
+      store_as: "metadata"
+
+    file_paths:
+      enabled: true
+      json_path: ".findings[].file"
+      entity_type: "source_file"
+      deduplicate: true
+
+    repos:
+      enabled: true
+      json_path: ".findings[].repo"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    severity:
+      enabled: true
+      json_path: ".findings[].severity"
+      entity_type: "raw"
+      store_as: "metadata"
+
+    custom:
+      enabled: true
+      custom:
+        - name: "aws_keys"
+          pattern: '(AKIA[0-9A-Z]{16})'
+          entity_type: "secret"
+          metadata_key: "aws_access_key"
+
+        - name: "github_tokens"
+          pattern: '(gh[ps]_[A-Za-z0-9]{36,})'
+          entity_type: "secret"
+          metadata_key: "github_token"
+
+        - name: "jwt_tokens"
+          pattern: '(eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)'
+          entity_type: "secret"
+          metadata_key: "jwt_token"
+
+        - name: "private_keys"
+          pattern: '(-----BEGIN (?:RSA |DSA |EC )?PRIVATE KEY-----)'
+          entity_type: "secret"
+          metadata_key: "private_key"
+
+        - name: "cve_ids"
+          pattern: '(CVE-\d{4}-\d{4,})'
+          entity_type: "vulnerability"
+          metadata_key: "cve_id"
+
+        - name: "cwe_ids"
+          pattern: '(CWE-\d+)'
+          entity_type: "vulnerability"
+          metadata_key: "cwe_id"
+
+  llm_review:
+    enabled: true
+    trigger: "always"
+    sample_strategy: "head_tail"
+    sample_size: 3000
+    prompt: |
+      Review this reposentry security scan output for organizational risk:
+      - Identify the most critical findings (active leaked credentials, exploitable CVEs)
+      - Note patterns suggesting systemic issues (same secret type across repos, widespread vulnerable dependency)
+      - Flag credentials that could grant lateral movement (cloud keys, CI/CD tokens, database credentials)
+      - Assess dependency vulnerabilities by exploitability (known exploits vs theoretical)
+      - Highlight AI-detected code issues that static scanners missed
+      - Identify repos with the highest concentration of findings (risk hotspots)
+      Prioritize findings by immediate organizational impact.

@@ -110,6 +110,14 @@ type EventToolSplit struct {
 	Strategy    string `json:"strategy"`     // "per_host" or "per_target"
 }
 
+// EventShardProgress is emitted as shards complete during a tool split.
+type EventShardProgress struct {
+	Tool     string `json:"tool"`
+	Complete int    `json:"complete"` // shards finished so far
+	Total    int    `json:"total"`    // total shards
+	Failed   int    `json:"failed"`   // shards that errored
+}
+
 // ── Runner interface ───────────────────────────────────────────────────────
 
 // Runner is the common interface for anything that can drive an agent session.
@@ -1066,7 +1074,11 @@ func (a *Agent) restoreMemory(sessionID string) bool {
 //     discovered service findings (e.g. "http://192.168.0.30:80,https://192.168.0.30:443").
 //     Falls back to "http://{ip}" for each discovered IP if no services are known yet.
 //
-//  2. For tools requiring "ip" with a domain target: substitute the first
+//  2. For tools requiring "ip" with a CIDR target: if we already have discovered
+//     live hosts, narrow the CIDR to only those IPs. This prevents re-scanning
+//     an entire /24 when a ping sweep already found the live hosts.
+//
+//  3. For tools requiring "ip" with a domain target: substitute the first
 //     resolved IP from findings so tools like nmap don't fail DNS resolution.
 func (a *Agent) resolveTargetForTool(sessionID string, manifest *tools.ToolManifest, args map[string]string) {
 	target := args["target"]
@@ -1097,7 +1109,24 @@ func (a *Agent) resolveTargetForTool(sessionID string, manifest *tools.ToolManif
 		// No endpoints discovered yet — fall through to IP substitution or leave as-is.
 	}
 
-	// ── Case 2: tool needs IP and target is a domain ─────────────────────────
+	// ── Case 2: tool needs IP and target is a CIDR — narrow to live hosts ───
+	// After host discovery (ping sweep), we know which IPs are alive. Replace
+	// the broad CIDR with just those IPs so port/service scans don't waste
+	// time on the entire range. This is the programmatic safety net — even if
+	// the LLM fails to narrow, we do it here.
+	if requiresIP && strings.Contains(target, "/") {
+		ips, err := a.store.GetFindingValues(sessionID, "ip", 254)
+		if err == nil && len(ips) > 0 {
+			narrowed := strings.Join(ips, ",")
+			log.Printf("[agent] Narrowing CIDR %q to %d discovered live hosts for %s: %s",
+				target, len(ips), manifest.Name, narrowed)
+			args["target"] = narrowed
+			return
+		}
+		// No hosts discovered yet — first scan, leave CIDR intact for host discovery.
+	}
+
+	// ── Case 3: tool needs IP and target is a domain ─────────────────────────
 	if requiresIP && !looksLikeIP(target) && !strings.Contains(target, "/") {
 		ips, err := a.store.GetFindingValues(sessionID, "ip", 10)
 		if err != nil || len(ips) == 0 {

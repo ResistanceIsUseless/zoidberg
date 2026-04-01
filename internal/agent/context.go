@@ -45,6 +45,9 @@ type AgentContext struct {
 
 	// Reflection history (from reflections table).
 	RecentReflections []ReflectionEntry // last N reflections for LLM context
+
+	// Recon tree state (hierarchical overlay on findings).
+	ReconTreeSummary string // compact tree view for LLM context (set by sub-agent)
 }
 
 // PreviousSessionInfo is a compressed representation of a prior session
@@ -292,6 +295,15 @@ func (cb *ContextBuilder) Build(session *store.Session) (*AgentContext, error) {
 		ctx.RecentReflections = convertReflections(reflections)
 	}
 
+	// 9. Recon tree summary — hierarchical attack surface view for LLM context.
+	// Non-fatal: if the tree is empty or query fails, we just skip it.
+	treeSummary, treeErr := cb.store.RenderTreeText(session.ID, 60)
+	if treeErr != nil {
+		log.Printf("[context] Recon tree unavailable: %v", treeErr)
+	} else if treeSummary != "" {
+		ctx.ReconTreeSummary = treeSummary
+	}
+
 	return ctx, nil
 }
 
@@ -337,6 +349,8 @@ GOAL: Comprehensive attack surface mapping.
 
 // portScanStrategy returns staged port scanning guidance when port scanning
 // is relevant for the current mode. Returns "" if not applicable.
+// The guidance emphasizes progressive narrowing: each stage should reduce
+// the target scope based on what was discovered in the previous stage.
 func portScanStrategy(mode string, entityCounts map[string]int) string {
 	// Only relevant for modes where port scanning matters.
 	switch mode {
@@ -353,12 +367,26 @@ func portScanStrategy(mode string, entityCounts map[string]int) string {
 		return ""
 	}
 
+	ipCount := entityCounts["ip"]
+
+	// After host discovery, shift guidance to narrowing.
+	if ipCount > 0 {
+		return fmt.Sprintf(`PORT SCANNING STRATEGY — NARROW YOUR SCOPE:
+You have discovered %d live host(s). From now on:
+- Target ONLY the discovered live IPs — pass them comma-separated in the target arg
+- Do NOT re-scan the full subnet/CIDR. The broad sweep is done.
+- PROGRESSION: ping sweep (done) → port scan (live hosts only) → service detection (open ports only) → deep scan (interesting services only)
+STAGE NOW: Use discovered IPs as target. For service detection, add -p with specific port numbers.
+NEVER run a broad subnet scan again — each stage must be narrower than the last.`, ipCount)
+	}
+
 	return `PORT SCANNING STRATEGY (staged approach — do NOT jump to full scans):
 1. HOST DISCOVERY: On subnets/ranges, ping sweep first (nmap ping preset or naabu ping preset)
-2. PORT DISCOVERY: Use naabu quick/standard or nmap quick/standard — fast, no service detection
+2. PORT DISCOVERY: Target ONLY the live hosts discovered in step 1 — pass them comma-separated, NOT the original subnet
 3. SERVICE DETECTION: Only on known-open ports — nmap service preset with -p flag listing specific ports
-4. DEEP SCANS: nmap vuln/pentest/full presets — only after you know what's open
-NEVER start with full-port or service-version scans on unknown hosts. Each stage feeds the next.`
+4. DEEP SCANS: nmap vuln/pentest/full presets — only on hosts with interesting services
+NEVER start with full-port or service-version scans on unknown hosts.
+CRITICAL: Each stage NARROWS the scope. If you discovered 5 hosts from a /24, the next scan targets those 5 IPs, not the /24.`
 }
 
 // ── Prompt formatters ──────────────────────────────────────────────────────
@@ -428,6 +456,13 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 		}
 	}
 	b.WriteString("\n")
+
+	// --- Recon tree (hierarchical attack surface) ---
+	if ac.ReconTreeSummary != "" {
+		b.WriteString("Attack surface tree (✓=probed, ○=not yet probed):\n")
+		b.WriteString(ac.ReconTreeSummary)
+		b.WriteString("\n")
+	}
 
 	// --- Tool run history ---
 	hasTimeouts := false

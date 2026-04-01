@@ -250,6 +250,25 @@ func (s *Store) migrate() error {
 		created_at    DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
 	CREATE INDEX IF NOT EXISTS idx_reflections_session ON reflections(session_id, created_at);
+
+	CREATE TABLE IF NOT EXISTS recon_nodes (
+		id          INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id  TEXT NOT NULL REFERENCES sessions(id),
+		node_type   TEXT NOT NULL,
+		value       TEXT NOT NULL,
+		parent_id   INTEGER REFERENCES recon_nodes(id),
+		expanded    INTEGER DEFAULT 0,
+		expanded_at DATETIME,
+		expanded_by TEXT DEFAULT '',
+		metadata    TEXT DEFAULT '{}',
+		source_tool TEXT DEFAULT '',
+		created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_recon_unique
+		ON recon_nodes(session_id, node_type, value, COALESCE(parent_id, 0));
+	CREATE INDEX IF NOT EXISTS idx_recon_session ON recon_nodes(session_id, node_type);
+	CREATE INDEX IF NOT EXISTS idx_recon_parent ON recon_nodes(parent_id);
+	CREATE INDEX IF NOT EXISTS idx_recon_expanded ON recon_nodes(session_id, expanded);
 	`
 	_, err := s.db.Exec(schema)
 	if err != nil {

@@ -224,6 +224,13 @@ func (a *Agent) executeIteration(
 		log.Printf("[agent] Failed to save findings: %v", err)
 	}
 
+	// Ingest findings into the recon tree (hierarchical overlay).
+	if len(findings) > 0 {
+		if treeErr := a.store.IngestFindingsToTree(sessionID, findings, decision.Tool); treeErr != nil {
+			log.Printf("[agent] Failed to ingest findings to recon tree: %v", treeErr)
+		}
+	}
+
 	// ── 6. Yield tracking ─────────────────────────────────────────────
 	if inserted == 0 {
 		a.yieldTracker.RecordZeroYield(decision.Tool, gap.GapType)

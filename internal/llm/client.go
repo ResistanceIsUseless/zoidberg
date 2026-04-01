@@ -122,9 +122,9 @@ type Router struct {
 
 	mu                sync.Mutex
 	session           CostSession
-	callHook          LLMCallHook          // optional: called after every API call
-	disabledProviders map[string]time.Time // provider -> time disabled (auth failures)
-	authWarned        map[string]bool      // provider -> already warned user
+	callHook          LLMCallHook                     // optional: called after every API call
+	health            map[string]*providerHealth      // provider -> health state
+	promotedProviders map[string]config.FallbackEntry // tier -> promoted fallback provider
 }
 
 // SetCallHook registers a callback that fires after every LLM API call.
@@ -151,8 +151,8 @@ func NewRouter(cfg *config.Config) (*Router, error) {
 		tiers:             cfg.LLM.Tiers,
 		fallbacks:         make(map[string][]config.FallbackEntry),
 		cfg:               cfg,
-		disabledProviders: make(map[string]time.Time),
-		authWarned:        make(map[string]bool),
+		health:            make(map[string]*providerHealth),
+		promotedProviders: make(map[string]config.FallbackEntry),
 		session: CostSession{
 			CostByTier: make(map[string]float64),
 		},
@@ -176,59 +176,193 @@ func NewRouter(cfg *config.Config) (*Router, error) {
 	return r, nil
 }
 
-// isAuthError returns true if the error indicates an authentication/authorization
-// failure that won't resolve by retrying (expired token, invalid key, etc.).
-func isAuthError(err error) bool {
+// FailureKind classifies why a provider failed. Different kinds get
+// different cooldown durations and recovery strategies.
+type FailureKind int
+
+const (
+	FailureNone      FailureKind = iota
+	FailureAuth                  // 401, invalid key, expired token — won't self-heal
+	FailureRateLimit             // 429, rate_limit_error — clears after short wait
+	FailureSchema                // 400 tool/schema mismatch — permanent for session
+	FailureTransient             // 5xx, timeouts — may self-heal quickly
+)
+
+func (k FailureKind) String() string {
+	switch k {
+	case FailureAuth:
+		return "auth"
+	case FailureRateLimit:
+		return "rate_limit"
+	case FailureSchema:
+		return "schema"
+	case FailureTransient:
+		return "transient"
+	default:
+		return "none"
+	}
+}
+
+// cooldownFor returns the disable duration for a given failure kind.
+func cooldownFor(kind FailureKind) time.Duration {
+	switch kind {
+	case FailureAuth:
+		return 5 * time.Minute // user needs to fix credentials
+	case FailureRateLimit:
+		return 45 * time.Second // rate limits clear quickly
+	case FailureSchema:
+		return 24 * time.Hour // schema mismatches won't self-heal (effectively permanent)
+	case FailureTransient:
+		return 30 * time.Second
+	default:
+		return 0
+	}
+}
+
+// providerHealth tracks the health state of a single provider.
+type providerHealth struct {
+	DisabledAt   time.Time     // when the provider was disabled
+	Kind         FailureKind   // why it was disabled
+	Cooldown     time.Duration // how long to wait before re-enabling
+	FailureCount int           // consecutive failures (for escalating cooldowns)
+	LastError    string        // last error message (for logging)
+	Warned       bool          // whether we already logged a user-facing warning
+}
+
+// classifyError determines what kind of failure an error represents.
+// Returns FailureNone if the error doesn't warrant disabling the provider.
+func classifyError(err error) FailureKind {
 	if err == nil {
-		return false
+		return FailureNone
 	}
 	msg := err.Error()
-	return strings.Contains(msg, "status 401") ||
+
+	// Auth errors — credentials are wrong, won't self-heal.
+	if strings.Contains(msg, "status 401") ||
 		strings.Contains(msg, "authentication_error") ||
 		strings.Contains(msg, "token has expired") ||
 		strings.Contains(msg, "invalid_api_key") ||
-		strings.Contains(msg, "Unauthorized")
+		strings.Contains(msg, "Unauthorized") {
+		return FailureAuth
+	}
+
+	// Rate limit errors — 429 or explicit rate_limit_error.
+	if strings.Contains(msg, "status 429") ||
+		strings.Contains(msg, "rate_limit_error") ||
+		strings.Contains(msg, "Rate limit") ||
+		strings.Contains(msg, "rate limit") ||
+		strings.Contains(msg, "Too Many Requests") {
+		return FailureRateLimit
+	}
+
+	// Schema/compatibility errors — provider can't handle the request structure.
+	// Groq returns 400 with "tool call validation failed" or "did not match schema".
+	if strings.Contains(msg, "status 400") &&
+		(strings.Contains(msg, "tool") || strings.Contains(msg, "schema") ||
+			strings.Contains(msg, "parameter") || strings.Contains(msg, "validation")) {
+		return FailureSchema
+	}
+	// Explicit tool_use_failed from Anthropic-compatible APIs.
+	if strings.Contains(msg, "tool_use_failed") {
+		return FailureSchema
+	}
+
+	// 5xx or network errors — transient, may self-heal.
+	if strings.Contains(msg, "status 5") ||
+		strings.Contains(msg, "context deadline exceeded") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "no such host") {
+		return FailureTransient
+	}
+
+	return FailureNone
 }
 
-// isProviderDisabled checks if a provider has been temporarily disabled due to
-// auth errors. Providers auto-re-enable after 5 minutes so the user can refresh
-// credentials without restarting.
+// isAuthError returns true if the error indicates an authentication/authorization
+// failure that won't resolve by retrying (expired token, invalid key, etc.).
+// Kept for backward compatibility — delegates to classifyError.
+func isAuthError(err error) bool {
+	return classifyError(err) == FailureAuth
+}
+
+// isProviderDisabled checks if a provider is currently disabled.
+// Providers auto-re-enable after their cooldown expires so the system
+// can retry them (except schema errors which are session-permanent).
 func (r *Router) isProviderDisabled(provider string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	disabledAt, ok := r.disabledProviders[provider]
-	if !ok {
+	h, ok := r.health[provider]
+	if !ok || h.Kind == FailureNone {
 		return false
 	}
 
-	// Re-enable after 5 minutes — gives the user time to refresh.
-	if time.Since(disabledAt) > 5*time.Minute {
-		delete(r.disabledProviders, provider)
-		delete(r.authWarned, provider)
-		log.Printf("[llm] Re-enabling provider %q (5-minute cooldown expired, will retry)", provider)
+	// Check if cooldown has expired.
+	if time.Since(h.DisabledAt) > h.Cooldown {
+		kind := h.Kind
+		delete(r.health, provider)
+		log.Printf("[llm] Re-enabling provider %q (%s cooldown expired, will retry)", provider, kind)
 		return false
 	}
 
 	return true
 }
 
-// disableProvider marks a provider as temporarily disabled due to auth failure.
-// Logs a user-facing instruction once per disable cycle.
-func (r *Router) disableProvider(provider string, err error) {
+// markProviderFailed records a provider failure with appropriate cooldown.
+// Logs a user-facing message once per disable cycle. Consecutive failures
+// of the same kind escalate the cooldown (up to 2x base).
+func (r *Router) markProviderFailed(provider string, err error, kind FailureKind) {
+	if kind == FailureNone {
+		return
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.disabledProviders[provider] = time.Now()
+	h, exists := r.health[provider]
+	if !exists {
+		h = &providerHealth{}
+		r.health[provider] = h
+	}
 
-	if !r.authWarned[provider] {
-		r.authWarned[provider] = true
-		if provider == "claude" {
-			log.Printf("[llm] *** Provider %q disabled — OAuth token expired. Run `claude /login` in another terminal to refresh, then wait ~5 minutes for auto-retry. Falling back to other providers. ***", provider)
-		} else {
-			log.Printf("[llm] *** Provider %q disabled — authentication failed: %v. Check your API key in .env and restart. Falling back to other providers. ***", provider, err)
+	h.DisabledAt = time.Now()
+	h.Kind = kind
+	h.LastError = err.Error()
+	h.FailureCount++
+
+	// Escalate cooldown on repeated failures (cap at 2x base).
+	base := cooldownFor(kind)
+	if h.FailureCount > 2 {
+		base = base * 2
+	}
+	h.Cooldown = base
+
+	// Log once per disable cycle.
+	if !h.Warned {
+		h.Warned = true
+		switch kind {
+		case FailureAuth:
+			if provider == "claude" {
+				log.Printf("[llm] Provider %q disabled (auth) — OAuth token expired. Run `claude /login` to refresh. Will retry in %s.", provider, base)
+			} else {
+				log.Printf("[llm] Provider %q disabled (auth) — %v. Check API key in .env. Will retry in %s.", provider, err, base)
+			}
+		case FailureRateLimit:
+			log.Printf("[llm] Provider %q disabled (rate limit) — will retry in %s.", provider, base)
+		case FailureSchema:
+			log.Printf("[llm] Provider %q disabled (schema mismatch) — this provider can't handle the current request format. Disabled for session.", provider)
+		case FailureTransient:
+			log.Printf("[llm] Provider %q disabled (transient error) — will retry in %s.", provider, base)
 		}
 	}
+}
+
+// markProviderHealthy resets a provider's health state after a successful call.
+// This clears any previous failure tracking so the provider starts fresh.
+func (r *Router) markProviderHealthy(provider string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.health, provider)
 }
 
 // getOrCreateClient returns an existing client or creates one.
@@ -264,15 +398,31 @@ func (r *Router) getOrCreateClient(providerName string) (LLMClient, error) {
 }
 
 // ClientForTier returns the LLMClient and model for a given tier name.
-// Tries the primary provider first, then walks the fallback chain.
-// Skips providers that are temporarily disabled due to auth failures.
+// Checks promoted providers first (from successful fallback), then the
+// configured primary, then walks the fallback chain. Skips disabled providers.
 func (r *Router) ClientForTier(tier string) (LLMClient, string, error) {
 	tc, ok := r.tiers[tier]
 	if !ok {
 		return nil, "", fmt.Errorf("tier %q not configured", tier)
 	}
 
-	// Skip primary if disabled (auth failure).
+	// Check if a fallback has been promoted to primary for this tier.
+	r.mu.Lock()
+	promoted, hasPromotion := r.promotedProviders[tier]
+	r.mu.Unlock()
+
+	if hasPromotion && !r.isProviderDisabled(promoted.Provider) {
+		client, err := r.getOrCreateClient(promoted.Provider)
+		if err == nil {
+			model := promoted.Model
+			if model == "" {
+				model = r.findModelForProvider(promoted.Provider)
+			}
+			return client, model, nil
+		}
+	}
+
+	// Skip primary if disabled.
 	if !r.isProviderDisabled(tc.Provider) {
 		client, err := r.getOrCreateClient(tc.Provider)
 		if err == nil {
@@ -287,6 +437,9 @@ func (r *Router) ClientForTier(tier string) (LLMClient, string, error) {
 	}
 
 	for _, fb := range chain {
+		if r.isProviderDisabled(fb.Provider) {
+			continue
+		}
 		fbClient, fbErr := r.getOrCreateClient(fb.Provider)
 		if fbErr != nil {
 			continue // try next in chain
@@ -304,10 +457,40 @@ func (r *Router) ClientForTier(tier string) (LLMClient, string, error) {
 	return nil, "", fmt.Errorf("provider %q and all %d fallbacks unavailable", tc.Provider, len(chain))
 }
 
+// promoteProvider records that a fallback succeeded for a tier, so future
+// calls go directly to the working provider instead of re-walking the chain.
+func (r *Router) promoteProvider(tier string, fb config.FallbackEntry) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if _, already := r.promotedProviders[tier]; !already {
+		log.Printf("[llm] Promoting %q to primary for tier %q (original primary unavailable)", fb.Provider, tier)
+	}
+	r.promotedProviders[tier] = fb
+}
+
+// demoteProvider removes a promoted provider for a tier, forcing the system
+// to re-evaluate from the configured primary on next call.
+func (r *Router) demoteProvider(tier string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.promotedProviders, tier)
+}
+
+// handleProviderError classifies an error and marks the provider appropriately.
+// Returns the FailureKind for caller introspection.
+func (r *Router) handleProviderError(provider string, err error) FailureKind {
+	kind := classifyError(err)
+	if kind != FailureNone {
+		r.markProviderFailed(provider, err, kind)
+	}
+	return kind
+}
+
 // Complete sends a request via the specified tier with full routing and cost tracking.
 // On API failure, walks the provider's fallback chain until one succeeds or all fail.
-// Auth errors (expired tokens, invalid keys) disable the provider for 5 minutes to
-// avoid repeated failures — the user is instructed to refresh credentials.
+// Classifies errors (auth, rate limit, schema, transient) and applies adaptive
+// cooldowns. Successful fallbacks are promoted to primary for subsequent calls.
 func (r *Router) Complete(ctx context.Context, tier string, messages []Message) (*CompletionResponse, error) {
 	client, model, err := r.ClientForTier(tier)
 	if err != nil {
@@ -327,6 +510,7 @@ func (r *Router) Complete(ctx context.Context, tier string, messages []Message) 
 	resp, err := client.Complete(ctx, req)
 	latency := time.Since(start).Milliseconds()
 	if err == nil {
+		r.markProviderHealthy(client.Name())
 		r.trackCost(ctx, tier, trackInfo{
 			Usage:        resp.Usage,
 			Model:        resp.Model,
@@ -337,43 +521,47 @@ func (r *Router) Complete(ctx context.Context, tier string, messages []Message) 
 		return resp, nil
 	}
 
-	// Primary failed — check if it's an auth error.
+	// Primary failed — classify and disable if warranted.
 	primaryErr := err
 	providerName := client.Name()
-	if isAuthError(primaryErr) {
-		r.disableProvider(providerName, primaryErr)
+	r.handleProviderError(providerName, primaryErr)
+
+	// If the promoted provider failed, demote it so we re-walk the chain.
+	r.mu.Lock()
+	if promo, ok := r.promotedProviders[tier]; ok && promo.Provider == providerName {
+		delete(r.promotedProviders, tier)
 	}
+	r.mu.Unlock()
 
 	chain := r.fallbacks[tc.Provider]
 	if len(chain) == 0 {
 		return nil, primaryErr
 	}
 
-	log.Printf("[llm] Primary provider %q failed for tier %q: %v — trying %d fallbacks", tc.Provider, tier, primaryErr, len(chain))
+	log.Printf("[llm] Provider %q failed for tier %q: %v — trying fallbacks", providerName, tier, primaryErr)
 
-	for i, fb := range chain {
+	for _, fb := range chain {
 		if r.isProviderDisabled(fb.Provider) {
-			continue // skip disabled fallback providers
+			continue
 		}
 		fbClient, fbErr := r.getOrCreateClient(fb.Provider)
 		if fbErr != nil {
-			log.Printf("[llm] Fallback %d/%d (%s) init failed: %v", i+1, len(chain), fb.Provider, fbErr)
-			continue // can't init this provider, try next
+			continue
 		}
 		fbModel := fb.Model
 		if fbModel == "" {
 			fbModel = r.findModelForProvider(fb.Provider)
 		}
 		if fbModel == "" {
-			fbModel = model // last resort
+			fbModel = model
 		}
-		log.Printf("[llm] Trying fallback %d/%d: %s (model: %s)", i+1, len(chain), fb.Provider, fbModel)
 		req.Model = fbModel
 		start = time.Now()
 		resp, err = fbClient.Complete(ctx, req)
 		latency = time.Since(start).Milliseconds()
 		if err == nil {
-			log.Printf("[llm] Fallback succeeded: %s/%s", fb.Provider, fbModel)
+			r.markProviderHealthy(fb.Provider)
+			r.promoteProvider(tier, config.FallbackEntry{Provider: fb.Provider, Model: fbModel})
 			r.trackCost(ctx, tier, trackInfo{
 				Usage:            resp.Usage,
 				Model:            resp.Model,
@@ -384,11 +572,7 @@ func (r *Router) Complete(ctx context.Context, tier string, messages []Message) 
 			})
 			return resp, nil
 		}
-		if isAuthError(err) {
-			r.disableProvider(fb.Provider, err)
-		}
-		log.Printf("[llm] Fallback %d/%d (%s) failed: %v", i+1, len(chain), fb.Provider, err)
-		// This fallback also failed, continue to next.
+		r.handleProviderError(fb.Provider, err)
 	}
 
 	// All fallbacks exhausted.
@@ -413,6 +597,7 @@ func (r *Router) CompleteRaw(ctx context.Context, tier string, req CompletionReq
 	resp, err := client.Complete(ctx, req)
 	latency := time.Since(start).Milliseconds()
 	if err == nil {
+		r.markProviderHealthy(client.Name())
 		r.trackCost(ctx, tier, trackInfo{
 			Usage:        resp.Usage,
 			Model:        resp.Model,
@@ -423,24 +608,28 @@ func (r *Router) CompleteRaw(ctx context.Context, tier string, req CompletionReq
 		return resp, client, nil
 	}
 
-	// Primary failed — check for auth error and disable.
+	// Primary failed — classify and disable.
 	primaryErr := err
 	providerName := client.Name()
-	if isAuthError(primaryErr) {
-		r.disableProvider(providerName, primaryErr)
+	r.handleProviderError(providerName, primaryErr)
+
+	// If promoted provider failed, demote it.
+	r.mu.Lock()
+	if promo, ok := r.promotedProviders[tier]; ok && promo.Provider == providerName {
+		delete(r.promotedProviders, tier)
 	}
+	r.mu.Unlock()
 
 	chain := r.fallbacks[tc.Provider]
 	if len(chain) > 0 {
-		log.Printf("[llm] Primary provider %q failed for tier %q (raw): %v — trying %d fallbacks", tc.Provider, tier, primaryErr, len(chain))
+		log.Printf("[llm] Provider %q failed for tier %q (raw): %v — trying fallbacks", providerName, tier, primaryErr)
 	}
-	for i, fb := range chain {
+	for _, fb := range chain {
 		if r.isProviderDisabled(fb.Provider) {
 			continue
 		}
 		fbClient, fbErr := r.getOrCreateClient(fb.Provider)
 		if fbErr != nil {
-			log.Printf("[llm] Fallback %d/%d (%s) init failed: %v", i+1, len(chain), fb.Provider, fbErr)
 			continue
 		}
 		fbModel := fb.Model
@@ -450,13 +639,13 @@ func (r *Router) CompleteRaw(ctx context.Context, tier string, req CompletionReq
 		if fbModel == "" {
 			fbModel = model
 		}
-		log.Printf("[llm] Trying fallback %d/%d: %s (model: %s)", i+1, len(chain), fb.Provider, fbModel)
 		req.Model = fbModel
 		start = time.Now()
 		resp, err = fbClient.Complete(ctx, req)
 		latency = time.Since(start).Milliseconds()
 		if err == nil {
-			log.Printf("[llm] Fallback succeeded: %s/%s", fb.Provider, fbModel)
+			r.markProviderHealthy(fb.Provider)
+			r.promoteProvider(tier, config.FallbackEntry{Provider: fb.Provider, Model: fbModel})
 			r.trackCost(ctx, tier, trackInfo{
 				Usage:            resp.Usage,
 				Model:            resp.Model,
@@ -467,10 +656,7 @@ func (r *Router) CompleteRaw(ctx context.Context, tier string, req CompletionReq
 			})
 			return resp, fbClient, nil
 		}
-		if isAuthError(err) {
-			r.disableProvider(fb.Provider, err)
-		}
-		log.Printf("[llm] Fallback %d/%d (%s) failed: %v", i+1, len(chain), fb.Provider, err)
+		r.handleProviderError(fb.Provider, err)
 	}
 
 	return nil, nil, fmt.Errorf("all providers failed for tier %q (primary: %w)", tier, primaryErr)
@@ -680,6 +866,7 @@ type TierInfo struct {
 	Tier     string
 	Provider string
 	Model    string
+	Fallback bool // true if this is a fallback provider (primary was unavailable)
 }
 
 // GetTierInfo returns the provider and model for each configured tier.
@@ -691,6 +878,170 @@ func (r *Router) GetTierInfo() []TierInfo {
 			Tier:     name,
 			Provider: tc.Provider,
 			Model:    tc.Model,
+		})
+	}
+	return info
+}
+
+// ProbeResult reports the outcome of probing a single provider.
+type ProbeResult struct {
+	Provider string
+	Model    string // model used for the probe
+	OK       bool
+	Error    error
+	Latency  time.Duration
+}
+
+// ProbeProviders sends a minimal completion request to each unique provider
+// referenced by tiers and fallback chains. Probes run in parallel with a
+// short timeout. Failures are recorded via markProviderFailed() so that
+// subsequent ClientForTier() calls skip dead providers and use fallbacks.
+//
+// Call this once at startup before displaying model info.
+func (r *Router) ProbeProviders() []ProbeResult {
+	// Collect unique providers and the model to probe with.
+	type providerModel struct {
+		provider string
+		model    string
+	}
+	seen := make(map[string]bool)
+	var targets []providerModel
+
+	for _, tc := range r.tiers {
+		if !seen[tc.Provider] {
+			seen[tc.Provider] = true
+			targets = append(targets, providerModel{tc.Provider, tc.Model})
+		}
+	}
+	for _, chain := range r.fallbacks {
+		for _, fb := range chain {
+			if !seen[fb.Provider] {
+				seen[fb.Provider] = true
+				model := fb.Model
+				if model == "" {
+					model = r.findModelForProvider(fb.Provider)
+				}
+				targets = append(targets, providerModel{fb.Provider, model})
+			}
+		}
+	}
+
+	// Probe all providers in parallel.
+	results := make([]ProbeResult, len(targets))
+	var wg sync.WaitGroup
+	for i, t := range targets {
+		wg.Add(1)
+		go func(idx int, pm providerModel) {
+			defer wg.Done()
+			start := time.Now()
+
+			client, err := r.getOrCreateClient(pm.provider)
+			if err != nil {
+				results[idx] = ProbeResult{
+					Provider: pm.provider,
+					Model:    pm.model,
+					Error:    err,
+					Latency:  time.Since(start),
+				}
+				r.markProviderFailed(pm.provider, err, FailureTransient)
+				return
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			_, err = client.Complete(ctx, CompletionRequest{
+				Model:       pm.model,
+				Messages:    []Message{{Role: "user", Content: "Respond with exactly: OK"}},
+				MaxTokens:   4,
+				Temperature: 0,
+			})
+			latency := time.Since(start)
+
+			if err != nil {
+				kind := classifyError(err)
+				if kind == FailureNone {
+					kind = FailureTransient
+				}
+				results[idx] = ProbeResult{
+					Provider: pm.provider,
+					Model:    pm.model,
+					Error:    err,
+					Latency:  latency,
+				}
+				r.markProviderFailed(pm.provider, err, kind)
+				log.Printf("[llm] Probe %s/%s: FAILED (%s, %v)", pm.provider, pm.model, kind, err)
+			} else {
+				results[idx] = ProbeResult{
+					Provider: pm.provider,
+					Model:    pm.model,
+					OK:       true,
+					Latency:  latency,
+				}
+				r.markProviderHealthy(pm.provider)
+				log.Printf("[llm] Probe %s/%s: OK (%s)", pm.provider, pm.model, latency.Round(time.Millisecond))
+			}
+		}(i, t)
+	}
+	wg.Wait()
+	return results
+}
+
+// GetEffectiveTierInfo resolves the actual provider+model that would be used
+// for each tier, accounting for health state and fallback promotions.
+// Call after ProbeProviders() to get post-probe effective assignments.
+func (r *Router) GetEffectiveTierInfo() []TierInfo {
+	var info []TierInfo
+	for name := range r.tiers {
+		_, model, err := r.ClientForTier(name)
+		if err != nil {
+			// All providers for this tier are down.
+			info = append(info, TierInfo{
+				Tier:     name,
+				Provider: "none",
+				Model:    "all providers failed",
+				Fallback: true,
+			})
+			continue
+		}
+
+		// Determine which provider ClientForTier actually resolved to.
+		// Check promoted first, then primary, then fallback chain.
+		tc := r.tiers[name]
+		r.mu.Lock()
+		promoted, hasPromotion := r.promotedProviders[name]
+		r.mu.Unlock()
+
+		provider := tc.Provider
+		isFallback := false
+		if hasPromotion && !r.isProviderDisabled(promoted.Provider) {
+			provider = promoted.Provider
+			isFallback = true
+		} else if r.isProviderDisabled(tc.Provider) {
+			// Primary is disabled, ClientForTier walked the fallback chain.
+			// Find which fallback was used by matching the model.
+			chain := r.fallbacks[tc.Provider]
+			for _, fb := range chain {
+				if r.isProviderDisabled(fb.Provider) {
+					continue
+				}
+				fbModel := fb.Model
+				if fbModel == "" {
+					fbModel = r.findModelForProvider(fb.Provider)
+				}
+				if fbModel == model {
+					provider = fb.Provider
+					isFallback = true
+					break
+				}
+			}
+		}
+
+		info = append(info, TierInfo{
+			Tier:     name,
+			Provider: provider,
+			Model:    model,
+			Fallback: isFallback,
 		})
 	}
 	return info
