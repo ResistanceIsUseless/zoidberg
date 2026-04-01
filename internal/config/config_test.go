@@ -118,16 +118,42 @@ func TestValidate_FallbackUnknownProvider(t *testing.T) {
 }
 
 func TestValidate_UnresolvedEnvVar(t *testing.T) {
+	// Provider with unresolved env var that IS referenced by a tier → hard error.
 	cfg := Config{
 		LLM: LLMConfig{
 			Providers: map[string]ProviderConfig{
 				"openai": {APIKey: "${UNSET_VAR}", BaseURL: "https://api.openai.com/v1"},
+			},
+			Tiers: map[string]TierConfig{
+				"cheap": {Provider: "openai", Model: "gpt-4o-mini"},
 			},
 		},
 	}
 	err := cfg.validate()
 	if err == nil {
 		t.Fatal("expected error for unresolved env var in API key")
+	}
+}
+
+func TestValidate_UnresolvedEnvVar_OptionalProvider(t *testing.T) {
+	// Provider with unresolved env var that is NOT referenced by a tier → warn + remove (no error).
+	cfg := Config{
+		LLM: LLMConfig{
+			Providers: map[string]ProviderConfig{
+				"openai":   {APIKey: "sk-real-key", BaseURL: "https://api.openai.com/v1"},
+				"fallback": {APIKey: "${MISSING_KEY}", BaseURL: "https://fallback.example.com"},
+			},
+			Tiers: map[string]TierConfig{
+				"cheap": {Provider: "openai", Model: "gpt-4o-mini"},
+			},
+		},
+	}
+	err := cfg.validate()
+	if err != nil {
+		t.Fatalf("unexpected error for optional provider with unresolved env var: %v", err)
+	}
+	if _, ok := cfg.LLM.Providers["fallback"]; ok {
+		t.Fatal("expected optional provider with unresolved key to be removed")
 	}
 }
 
@@ -310,11 +336,16 @@ func TestLoad_InvalidYAML(t *testing.T) {
 
 func TestLoad_ValidationFails_UnresolvedEnv(t *testing.T) {
 	os.Unsetenv("ZOIDBERG_MISSING")
+	// Provider with unresolved env var must be referenced by a tier to cause a hard error.
 	yaml := `
 llm:
   providers:
     openai:
       api_key: "${ZOIDBERG_MISSING}"
+  tiers:
+    cheap:
+      provider: openai
+      model: gpt-4o-mini
 `
 	path := writeTempConfig(t, yaml)
 	_, err := Load(path)

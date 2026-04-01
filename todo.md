@@ -151,10 +151,75 @@ Design doc: `docs/PARALLEL_SUBAGENT_DESIGN.md` (v3 — intelligence-first)
 - [x] **Port→service progression verified** — gap analysis chain (port → service) + `portScanStrategy()` LLM guidance already handles staged scanning flow correctly; no coordinator changes needed
 - [x] Build clean, all tests pass
 
+### Config Test Fixes — Complete
+
+- [x] **Fixed `TestValidate_UnresolvedEnvVar`** — test now adds a tier referencing the provider so the unresolved env var is a hard error (matches optional-fallback-provider behavior)
+- [x] **Fixed `TestLoad_ValidationFails_UnresolvedEnv`** — same fix: adds tier config so provider is required
+- [x] **Added `TestValidate_UnresolvedEnvVar_OptionalProvider`** — new test verifying that fallback-only providers with unresolved keys are warned+removed (not errored)
+- [x] All tests pass (zero failures)
+
+### Expanded Target Splitting — Complete
+
+- [x] **`expandPerTarget` space-separated support** — LLM may pass `sub1.example.com sub2.example.com`; now splits on spaces in addition to commas/newlines
+- [x] **ffuf splitting** — `per_target`, 4 parallel (each instance is heavily threaded), 600s/shard, min 2 targets. Splits when multiple web services discovered on a host (e.g. ports 80, 443, 8080)
+- [x] **waybackurls splitting** — `per_target`, 6 parallel (API lookups, not bandwidth-heavy), 120s/shard, min 3 subdomains
+- [x] **katana splitting** — `per_target`, 4 parallel (each crawler creates many connections), 300s/shard, min 3 URLs/subdomains
+- [x] **dnsx skipped** — uses stdin for bulk input, already handles parallel resolution internally
+- [x] **4 new tests** — space-separated subdomains, URLs with ports, space-separated URLs, single domain no-split
+- [x] Build clean, all tests pass
+
+### Auth Error Provider Disabling — Complete
+
+- [x] **`isAuthError()` helper** — detects 401, `authentication_error`, `token has expired`, `invalid_api_key`, `Unauthorized`
+- [x] **`disableProvider()`** — marks provider as temporarily disabled with timestamp, logs user-facing instructions once (Claude: "run `claude /login`"; others: "check API key in .env")
+- [x] **`isProviderDisabled()`** — checks disable map with 5-minute auto-re-enable cooldown
+- [x] **`ClientForTier()` skips disabled providers** — goes straight to fallback chain instead of hitting the 401
+- [x] **`Complete()` and `CompleteRaw()` detect auth errors** — on primary or fallback auth failure, disables provider immediately so subsequent calls skip it
+- [x] **Before**: every LLM call hit Claude 401 → logged error → walked fallback → succeeded. Same cycle repeated on next call.
+- [x] **After**: first call hits 401, disables Claude, tells user to run `claude /login`. All subsequent calls skip Claude and go straight to fallback. After 5 minutes, retries in case user refreshed.
+- [x] Build clean, all tests pass
+
 ### Deferred
 
-- [ ] Reflection integration (under-specified)
 - [ ] Write queue if SQLite contention observed (conditional on real-world load)
+
+### Shard Log Verbosity Fix — Complete
+
+- [x] **Replaced per-shard logging with smart logging** — silent shards (0 bytes, no error) are no longer logged individually; only shards with output or errors are logged
+- [x] **Periodic progress summaries** — every N shards (adaptive: max(5, min(len/10, 50))), logs `[split] Progress: X/Y shards complete (Z with output, W failed)` instead of 254 individual lines
+- [x] **Atomic counters** — `sync/atomic.Int64` for completed/withOutput/withErrors counts, safe across concurrent goroutines
+- [x] Build clean, all tests pass
+
+### Mode Coverage Verification — Complete
+
+- [x] **All 7 tool manifests with splitting configs are mode-agnostic** — no `modes:` field in any YAML; splitting activates based on target shape + manifest config only
+- [x] **`splitexec.go`, `splitter.go`, `iteration.go` have zero mode-specific logic** — execution path is entirely mode-independent
+- [x] **`portScanStrategy()` correctly handles all 3 security modes** — `pentest`, `recon`, `bounty` (note: mode is `bounty`, not `bugbounty`)
+- [x] **Auth error disabling is provider-scoped, not mode-scoped** — no mode references in `client.go`
+
+### Historical Intelligence — Complete
+
+- [x] **Feature 1: Cross-session memory** — `MemoryStore` wired into `ContextBuilder`, previous sessions + historical entity counts + guidance rendered in `FormatToolSelect()` and `FormatAnalysis()` prompts (`context.go`, `store/memory.go`)
+- [x] **Feature 2: Tool effectiveness metrics** — `GetToolMetrics(target)` aggregates per-tool success rate, avg yield, timeouts, avg duration from `tool_runs JOIN sessions`; rendered in tool-select prompt (`store.go`, `context.go`)
+- [x] **Feature 3: LLM prompt/response logging** — `llm_calls` table extended with `latency_ms`, `fallback_provider`, `prompt_hash`, `response_text`; `trackInfo` struct carries metadata through `trackCost()`; `hashMessages()`, `hashRequest()`, `truncateResponse()` helpers; agent call hook passes all fields through (`client.go`, `agent.go`, `store.go`)
+- [x] **Feature 4: Reflection persistence** — `reflections` table with `SaveReflection()` and `GetRecentReflections()`; `ReflectOnResult()` wired into `executeIteration()` after yield tracking (only on failed/zero-yield runs to save costs); recent reflections rendered in LLM prompts as "lessons learned" (`reflection.go`, `iteration.go`, `store.go`, `context.go`)
+- [x] Build clean, all tests pass
+
+### LLM Provider Fallback Chains — Complete
+
+- [x] **`FallbackConfig` updated** — added optional `Model` field so each fallback entry specifies which model to use, eliminating fragile `findModelForProvider` search as primary resolution (`config.go`)
+- [x] **`FallbackEntry` type added** — `{Provider, Model}` struct returned by new `GetFallbackChain()` method (`config.go`)
+- [x] **Router fallbacks changed from single-hop to ordered chain** — `fallbacks map[string][]config.FallbackEntry` replaces `map[string]string`; multiple entries for same `from` provider collected in YAML order (`client.go`)
+- [x] **`Router.Complete()` walks full chain** — on primary failure, iterates through all fallback providers with per-hop logging; returns "all providers failed" only when entire chain exhausted (`client.go`)
+- [x] **`Router.CompleteRaw()` added** — accepts pre-built `CompletionRequest` (with Tools, JSONSchema, etc.) and walks same fallback chain; used by `CompleteStructured` to get fallback support without duplicating chain logic (`client.go`)
+- [x] **`Router.ClientForTier()` walks chain** — primary provider init failure tries each fallback in order before giving up (`client.go`)
+- [x] **`CompleteStructured` updated** — both `completeViaFunctionCall` and `completeViaJSONFallback` now route through `Router.CompleteRaw()` instead of calling `client.Complete()` directly, so structured output gets full fallback chain support (`structured.go`)
+- [x] **6 providers configured in config.yaml** — claude (primary, OAuth), groq, gemini, mistral, openrouter, nvidia, zai, lmstudio; all with `${ENV_VAR}` API keys from `.env`
+- [x] **Fallback chains configured** — claude → groq → gemini → mistral → openrouter; groq → gemini → openrouter; gemini → openrouter; each with model override (`config.yaml`)
+- [x] **Detailed fallback logging** — `[llm]` log lines show which provider failed, how many fallbacks available, each fallback attempt, and which succeeded (`client.go`)
+- [x] **Total LLM failure: exponential backoff** — `consecutiveLLMFailures` counter on Agent, 2s→4s→8s→16s→32s→64s backoff with clear user-facing event messages (`agent.go`)
+- [x] **Total LLM failure: circuit breaker** — after 5 consecutive LLM failures (all providers failed), session pauses instead of burning iterations; iteration counter NOT incremented during LLM backoff to preserve budget (`agent.go`)
+- [x] Build clean, all tests pass
 
 ### Terminal UI Styling — Complete
 
@@ -176,6 +241,25 @@ Design doc: `docs/PARALLEL_SUBAGENT_DESIGN.md` (v3 — intelligence-first)
 - **All prompts in config.yaml** — tunable without recompiling
 - **No hardcoded signal patterns** — LLM generalizes from profile examples
 - **Runner interface** — consumers (main.go, gateway, webui) program against `Runner` interface; `NewRunner()` factory picks `Agent` or `Coordinator` based on config
+
+### UI Fix — Complete
+
+- [x] Fix broken lobsterArt: create `internal/ui/banner.txt` with ASCII art
+- [x] Fix broken lobsterArt: update `ui.go` to use `//go:embed` instead of string literal
+
+### Target-Splitting Parallel Execution — Complete
+
+- [x] **`SplittingConfig` added to `ToolManifest`** — per-tool opt-in with strategy, max_parallel, shard_timeout, min_targets (`registry.go`)
+- [x] **`tools/splitter.go` created** — `SplitTarget()`, `ShardTimeout()`, `ShardMaxParallel()`, CIDR expansion (handles /20-/32), comma/newline/space-separated target splitting, per_host and per_target strategies
+- [x] **`agent/splitexec.go` created** — `splitAndExecute()` transparent fan-out/fan-in: detects splittable targets, fans out into N parallel subprocesses via goroutines + semaphore, merges stdout/stderr/errors into single `RunResult`
+- [x] **Rate limiter bypass for shards** — `RunDirect()` and `RunWithStdinDirect()` on `tools.Runner` create temporary limiter-less runner instances (concurrency-safe) so shards don't serialize on `HeavyToolLimit: 1`
+- [x] **Wired into `executeIteration()`** — `splitAndExecute()` called between target resolution and `executeToolWithRetry()`, transparent to parsing/signals/yield tracking
+- [x] **`EventToolSplit` event type** — emitted when splitting activates, shows tool, target, shard count, max parallel, strategy
+- [x] **`ui.ToolSplit()` formatter** — styled output for the SPLIT event in terminal UI
+- [x] **Tool YAMLs updated** — splitting enabled for nmap (per_host, 8 parallel, 180s/shard), naabu (per_host, 10 parallel, 120s), nuclei (per_target, 6 parallel, 300s), httpx (per_target, 10 parallel, 60s)
+- [x] **Failure tolerance** — partial shard failures don't block successful ones; partial output from failed shards still included in merged result
+- [x] **22 new tests** — 17 splitter tests (CIDR expansion, edge cases, strategies), 5 merge tests (all-success, all-failed, partial failure, nil results, countSuccessful)
+- [x] Build clean, all agent+tools tests pass
 
 ## Known Issues
 

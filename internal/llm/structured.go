@@ -13,11 +13,12 @@ import (
 // CompleteStructured sends a completion request and unmarshals the
 // response into the type T. It uses function calling when the provider
 // supports it, otherwise falls back to JSON-in-prompt with schema
-// injection and retry. All calls route through the Router for cost tracking.
+// injection and retry. All calls route through the Router for cost tracking
+// and fallback chain support.
 func CompleteStructured[T any](ctx context.Context, router *Router, tier string, messages []Message) (T, error) {
 	var zero T
 
-	client, model, err := router.ClientForTier(tier)
+	client, _, err := router.ClientForTier(tier)
 	if err != nil {
 		return zero, err
 	}
@@ -25,14 +26,15 @@ func CompleteStructured[T any](ctx context.Context, router *Router, tier string,
 	tc := router.tiers[tier]
 
 	if client.SupportsToolUse() {
-		return completeViaFunctionCall[T](ctx, router, client, tc, tier, model, messages)
+		return completeViaFunctionCall[T](ctx, router, tc, tier, messages)
 	}
-	return completeViaJSONFallback[T](ctx, router, client, tc, tier, model, messages)
+	return completeViaJSONFallback[T](ctx, router, tc, tier, messages)
 }
 
 // completeViaFunctionCall uses the provider's tool/function calling
-// to get structured output.
-func completeViaFunctionCall[T any](ctx context.Context, router *Router, client LLMClient, tc config.TierConfig, tier, model string, messages []Message) (T, error) {
+// to get structured output. Routes through Router.CompleteRaw() for
+// fallback chain support.
+func completeViaFunctionCall[T any](ctx context.Context, router *Router, tc config.TierConfig, tier string, messages []Message) (T, error) {
 	var zero T
 
 	// Generate a schema from the type T using reflection.
@@ -65,22 +67,19 @@ func completeViaFunctionCall[T any](ctx context.Context, router *Router, client 
 	_ = isWrapped // used below when parsing
 
 	req := CompletionRequest{
-		Model:       model,
 		Messages:    messages,
 		MaxTokens:   tc.MaxTokens,
 		Temperature: tc.Temperature,
 		Tools:       []ToolDef{toolDef},
 	}
 
-	resp, err := client.Complete(ctx, req)
+	// Route through Router.CompleteRaw() for fallback chain support.
+	resp, _, err := router.CompleteRaw(ctx, tier, req)
 	if err != nil {
-		// If function calling fails entirely (e.g., API error), fall back to
-		// JSON-in-prompt approach which doesn't send tool definitions.
-		return completeViaJSONFallback[T](ctx, router, client, tc, tier, model, messages)
+		// If function calling fails entirely (e.g., all providers down),
+		// fall back to JSON-in-prompt approach which doesn't send tool definitions.
+		return completeViaJSONFallback[T](ctx, router, tc, tier, messages)
 	}
-
-	// Track cost through Router.
-	router.trackCost(ctx, tier, resp.Model, resp.Usage)
 
 	// Look for the tool call in the response.
 	if len(resp.ToolCalls) == 0 {
@@ -89,7 +88,7 @@ func completeViaFunctionCall[T any](ctx context.Context, router *Router, client 
 		if parseErr != nil {
 			// Content isn't valid JSON either (e.g., prose). Fall back to
 			// the JSON-in-prompt approach for a clean retry.
-			return completeViaJSONFallback[T](ctx, router, client, tc, tier, model, messages)
+			return completeViaJSONFallback[T](ctx, router, tc, tier, messages)
 		}
 		return result, nil
 	}
@@ -127,8 +126,8 @@ func completeViaFunctionCall[T any](ctx context.Context, router *Router, client 
 
 // completeViaJSONFallback injects a JSON schema into the system prompt
 // and parses the response. Retries up to 3 times on parse failure.
-// Each retry creates a fresh message slice to avoid mutating the caller's data.
-func completeViaJSONFallback[T any](ctx context.Context, router *Router, client LLMClient, tc config.TierConfig, tier, model string, messages []Message) (T, error) {
+// Routes through Router.CompleteRaw() for fallback chain support.
+func completeViaJSONFallback[T any](ctx context.Context, router *Router, tc config.TierConfig, tier string, messages []Message) (T, error) {
 	var zero T
 
 	schema := schemaFor[T]()
@@ -149,7 +148,6 @@ func completeViaJSONFallback[T any](ctx context.Context, router *Router, client 
 	augmented = append(augmented, messages...)
 
 	req := CompletionRequest{
-		Model:       model,
 		MaxTokens:   tc.MaxTokens,
 		Temperature: tc.Temperature,
 	}
@@ -160,13 +158,12 @@ func completeViaJSONFallback[T any](ctx context.Context, router *Router, client 
 		req.Messages = make([]Message, len(augmented))
 		copy(req.Messages, augmented)
 
-		resp, err := client.Complete(ctx, req)
+		// Route through CompleteRaw for fallback chain support.
+		// Cost tracking is handled inside CompleteRaw.
+		resp, _, err := router.CompleteRaw(ctx, tier, req)
 		if err != nil {
 			return zero, fmt.Errorf("json fallback attempt %d: %w", attempt+1, err)
 		}
-
-		// Track cost through Router.
-		router.trackCost(ctx, tier, resp.Model, resp.Usage)
 
 		result, err := parseJSONContent[T](resp.Content)
 		if err == nil {

@@ -15,6 +15,13 @@ produces:
 
 tags: [vuln, active, web, scanning]
 
+splitting:
+  enabled: true
+  strategy: "per_target"
+  max_parallel: 6
+  shard_timeout: 300    # 5 minutes per URL
+  min_targets: 4
+
 presets:
   quick:
     flags: "-severity critical,high -rate-limit 100"

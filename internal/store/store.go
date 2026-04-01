@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"compress/zlib"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"time"
 
 	"github.com/google/uuid"
@@ -72,6 +74,10 @@ type LLMCall struct {
 	CompletionTokens int       `json:"completion_tokens"`
 	Cost             float64   `json:"cost"`
 	Purpose          string    `json:"purpose"`
+	LatencyMs        int64     `json:"latency_ms"`
+	FallbackProvider string    `json:"fallback_provider,omitempty"`
+	PromptHash       string    `json:"prompt_hash,omitempty"`   // SHA-256 hash of prompt for dedup/lookup
+	ResponseText     string    `json:"response_text,omitempty"` // truncated response for debugging
 	CreatedAt        time.Time `json:"created_at"`
 }
 
@@ -81,6 +87,39 @@ type EntityCount struct {
 	Count      int    `json:"count"`
 }
 
+// ToolMetricRow holds historical effectiveness data for a single tool
+// aggregated across sessions for a target.
+type ToolMetricRow struct {
+	Tool          string  `json:"tool"`
+	Runs          int     `json:"runs"`
+	SuccessRate   float64 `json:"success_rate"`    // 0-1
+	AvgYield      float64 `json:"avg_yield"`       // avg findings per successful run
+	Timeouts      int     `json:"timeouts"`        // runs with exit_code == -1
+	AvgDurationMs float64 `json:"avg_duration_ms"` // average duration in ms
+}
+
+// Reflection records an agent's self-evaluation after a tool execution.
+type Reflection struct {
+	ID           int64     `json:"id"`
+	SessionID    string    `json:"session_id"`
+	RunID        int64     `json:"run_id"`
+	Tool         string    `json:"tool"`
+	QualityScore float64   `json:"quality_score"`
+	Issues       string    `json:"issues"`      // JSON array
+	Suggestions  string    `json:"suggestions"` // JSON array
+	ShouldRetry  bool      `json:"should_retry"`
+	YieldEst     string    `json:"yield_estimate"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// ReflectionRow is a compact reflection for context injection.
+type ReflectionRow struct {
+	Tool         string   `json:"tool"`
+	QualityScore float64  `json:"quality_score"`
+	Issues       []string `json:"issues"`
+	Suggestions  []string `json:"suggestions"`
+}
+
 // New opens (or creates) a SQLite database at path and runs migrations.
 func New(path string) (*Store, error) {
 	db, err := sql.Open("sqlite", path)
@@ -88,10 +127,14 @@ func New(path string) (*Store, error) {
 		return nil, fmt.Errorf("open database %s: %w", path, err)
 	}
 
-	// Enable WAL mode for better concurrency.
+	// Enable WAL mode for better concurrency. Falls back to DELETE mode
+	// on filesystems that don't support shared memory mapping (e.g. iCloud Drive).
 	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("set WAL mode: %w", err)
+		log.Printf("[store] WAL mode unavailable (%v) — falling back to DELETE journal mode", err)
+		if _, err2 := db.Exec("PRAGMA journal_mode=DELETE"); err2 != nil {
+			db.Close()
+			return nil, fmt.Errorf("set journal mode: WAL failed (%v), DELETE failed (%w)", err, err2)
+		}
 	}
 
 	// Set busy timeout so concurrent writers retry instead of failing
@@ -179,6 +222,10 @@ func (s *Store) migrate() error {
 		completion_tokens INTEGER,
 		cost              REAL,
 		purpose           TEXT,
+		latency_ms        INTEGER DEFAULT 0,
+		fallback_provider TEXT DEFAULT '',
+		prompt_hash       TEXT DEFAULT '',
+		response_text     TEXT DEFAULT '',
 		created_at        DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
 
@@ -189,6 +236,20 @@ func (s *Store) migrate() error {
 		updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
 		PRIMARY KEY (session_id, memory_type)
 	);
+
+	CREATE TABLE IF NOT EXISTS reflections (
+		id            INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id    TEXT NOT NULL REFERENCES sessions(id),
+		run_id        INTEGER REFERENCES tool_runs(id),
+		tool          TEXT NOT NULL,
+		quality_score REAL DEFAULT 0,
+		issues        TEXT DEFAULT '[]',
+		suggestions   TEXT DEFAULT '[]',
+		should_retry  INTEGER DEFAULT 0,
+		yield_estimate TEXT DEFAULT '',
+		created_at    DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+	CREATE INDEX IF NOT EXISTS idx_reflections_session ON reflections(session_id, created_at);
 	`
 	_, err := s.db.Exec(schema)
 	if err != nil {
@@ -197,6 +258,12 @@ func (s *Store) migrate() error {
 
 	// Add severity column to existing databases (idempotent).
 	s.db.Exec("ALTER TABLE findings ADD COLUMN severity TEXT DEFAULT ''")
+
+	// Add LLM call logging columns to existing databases (idempotent).
+	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN latency_ms INTEGER DEFAULT 0")
+	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN fallback_provider TEXT DEFAULT ''")
+	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN prompt_hash TEXT DEFAULT ''")
+	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN response_text TEXT DEFAULT ''")
 
 	return nil
 }
@@ -658,13 +725,14 @@ func (s *Store) GetRawOutput(runID int64) (stdout, stderr []byte, err error) {
 // LLM Calls
 // ---------------------------------------------------------------------------
 
-// SaveLLMCall records an LLM invocation for cost tracking.
+// SaveLLMCall records an LLM invocation for cost tracking and debugging.
 func (s *Store) SaveLLMCall(sessionID string, call LLMCall) error {
 	_, err := s.db.Exec(
-		`INSERT INTO llm_calls (session_id, tier, provider, model, prompt_tokens, completion_tokens, cost, purpose)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO llm_calls (session_id, tier, provider, model, prompt_tokens, completion_tokens, cost, purpose, latency_ms, fallback_provider, prompt_hash, response_text)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sessionID, call.Tier, call.Provider, call.Model,
 		call.PromptTokens, call.CompletionTokens, call.Cost, call.Purpose,
+		call.LatencyMs, call.FallbackProvider, call.PromptHash, call.ResponseText,
 	)
 	return err
 }
@@ -754,6 +822,92 @@ func (s *Store) DeleteMemory(sessionID string) error {
 		`DELETE FROM session_memory WHERE session_id = ?`, sessionID,
 	)
 	return err
+}
+
+// ---------------------------------------------------------------------------
+// Tool Metrics (cross-session analytics)
+// ---------------------------------------------------------------------------
+
+// GetToolMetrics returns per-tool effectiveness metrics aggregated across
+// all sessions for a given target. Used for cross-session intelligence.
+func (s *Store) GetToolMetrics(target string) ([]ToolMetricRow, error) {
+	rows, err := s.db.Query(`
+		SELECT
+			tr.tool,
+			COUNT(*) as runs,
+			CAST(SUM(CASE WHEN tr.exit_code = 0 THEN 1 ELSE 0 END) AS REAL) / COUNT(*) as success_rate,
+			COALESCE(AVG(CASE WHEN tr.exit_code = 0 AND tr.findings_count > 0 THEN tr.findings_count END), 0) as avg_yield,
+			SUM(CASE WHEN tr.exit_code = -1 THEN 1 ELSE 0 END) as timeouts,
+			COALESCE(AVG(tr.duration_ms), 0) as avg_duration
+		FROM tool_runs tr
+		JOIN sessions s ON tr.session_id = s.id
+		WHERE s.target = ?
+		GROUP BY tr.tool
+		HAVING runs >= 1
+		ORDER BY runs DESC
+	`, target)
+	if err != nil {
+		return nil, fmt.Errorf("get tool metrics: %w", err)
+	}
+	defer rows.Close()
+
+	var metrics []ToolMetricRow
+	for rows.Next() {
+		var m ToolMetricRow
+		if err := rows.Scan(&m.Tool, &m.Runs, &m.SuccessRate, &m.AvgYield,
+			&m.Timeouts, &m.AvgDurationMs); err != nil {
+			return nil, fmt.Errorf("scan tool metric: %w", err)
+		}
+		metrics = append(metrics, m)
+	}
+	return metrics, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// Reflections
+// ---------------------------------------------------------------------------
+
+// SaveReflection records an agent reflection result.
+func (s *Store) SaveReflection(sessionID string, runID int64, tool string, qualityScore float64, issues, suggestions []string, shouldRetry bool, yieldEst string) error {
+	issuesJSON, _ := json.Marshal(issues)
+	suggestionsJSON, _ := json.Marshal(suggestions)
+	retryInt := 0
+	if shouldRetry {
+		retryInt = 1
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO reflections (session_id, run_id, tool, quality_score, issues, suggestions, should_retry, yield_estimate)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		sessionID, runID, tool, qualityScore, string(issuesJSON), string(suggestionsJSON), retryInt, yieldEst,
+	)
+	return err
+}
+
+// GetRecentReflections returns the most recent N reflections for a session.
+func (s *Store) GetRecentReflections(sessionID string, limit int) ([]ReflectionRow, error) {
+	rows, err := s.db.Query(
+		`SELECT tool, quality_score, issues, suggestions
+		 FROM reflections WHERE session_id = ?
+		 ORDER BY created_at DESC LIMIT ?`,
+		sessionID, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get recent reflections: %w", err)
+	}
+	defer rows.Close()
+
+	var reflections []ReflectionRow
+	for rows.Next() {
+		var r ReflectionRow
+		var issuesJSON, suggestionsJSON string
+		if err := rows.Scan(&r.Tool, &r.QualityScore, &issuesJSON, &suggestionsJSON); err != nil {
+			return nil, fmt.Errorf("scan reflection: %w", err)
+		}
+		json.Unmarshal([]byte(issuesJSON), &r.Issues)
+		json.Unmarshal([]byte(suggestionsJSON), &r.Suggestions)
+		reflections = append(reflections, r)
+	}
+	return reflections, rows.Err()
 }
 
 // ---------------------------------------------------------------------------

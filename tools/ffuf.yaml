@@ -5,6 +5,13 @@ install: "go install github.com/ffuf/ffuf/v2@latest"
 command: "ffuf -u {target}/FUZZ -w {wordlist:/usr/share/seclists/Discovery/Web-Content/common.txt} -of json -o /dev/stdout -mc {match_codes:200,204,301,302,307,401,403,405} -t {threads:40} -rate {rate:0} {flags}"
 timeout: 600
 
+splitting:
+  enabled: true
+  strategy: "per_target"
+  max_parallel: 4         # each ffuf instance is already heavily threaded
+  shard_timeout: 600      # full timeout per service — brute-force is slow
+  min_targets: 2          # split as soon as there are 2+ services
+
 requires:
   - endpoint
   - domain

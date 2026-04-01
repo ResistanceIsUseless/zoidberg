@@ -35,6 +35,7 @@ go install github.com/projectdiscovery/httpx/cmd/httpx@latest
 go install github.com/projectdiscovery/dnsx/cmd/dnsx@latest
 go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
 go install github.com/projectdiscovery/katana/cmd/katana@latest
+go install github.com/projectdiscovery/naabu/v2/cmd/naabu@latest
 
 # Other Go tools
 go install github.com/tomnomnom/waybackurls@latest
@@ -56,25 +57,31 @@ brew install trufflehog
 
 Zoidberg uses Claude via OAuth (Claude Code credentials). No API key is required if you have Claude Code installed — tokens are read from macOS Keychain automatically.
 
-Run the setup wizard to configure providers:
+For additional providers, create a `.env` file (auto-loaded on startup — no `direnv` or shell hooks needed):
+
+```bash
+GROQ_API_KEY=gsk_...
+GEMINI_API_KEY=AI...
+OPENROUTER_API_KEY=sk-or-...
+```
+
+Run the setup wizard to configure providers interactively:
 
 ```bash
 ./zoidberg setup
 ```
 
-Or edit `config.yaml` directly:
+Or edit `config.yaml` directly. Fallback chains ensure resilience — when a provider fails, the next in the chain is tried automatically:
 
 ```yaml
 llm:
   providers:
     claude:
       base_url: "https://api.anthropic.com/v1"
-      # Uses Claude Code OAuth — no api_key needed
-    # Or use OpenRouter with an API key:
-    # openrouter:
-    #   api_url: "https://openrouter.ai/api/v1"
-    #   api_key: "${OPENROUTER_API_KEY}"
-    #   supports_tool_use: true
+    groq:
+      api_key: "${GROQ_API_KEY}"
+    gemini:
+      api_key: "${GEMINI_API_KEY}"
 
   tiers:
     cheap:
@@ -83,7 +90,13 @@ llm:
     smart:
       provider: claude
       model: "claude-sonnet-4-5"
+
+  fallbacks:
+    - { from: claude, to: groq, model: "llama-3.3-70b-versatile" }
+    - { from: claude, to: gemini, model: "gemini-2.5-flash" }
 ```
+
+Providers only used in fallback chains are optional — missing API keys are silently removed at startup. Auth errors (expired OAuth tokens, invalid keys) auto-disable the provider for 5 minutes with a user-facing instruction, then retry.
 
 ## Usage
 
@@ -134,25 +147,27 @@ zoidberg
 │   │   ├── discovery.go   Layer 2: objective-focused pivot suggestions
 │   │   ├── coordinator.go Parallel coordinator (spawns sub-agents)
 │   │   ├── subagent.go    Scoped sub-agent with own memory + tool set
+│   │   ├── splitexec.go   Target splitting: transparent fan-out/fan-in
 │   │   ├── iteration.go   Extracted iteration helpers
 │   │   ├── decider.go     Gap analysis + entity chain heuristics
 │   │   ├── context.go     LLM context builder (tool listing, anti-contamination)
 │   │   ├── planning.go    Strategic planning + revision
-│   │   └── reflection.go  Post-iteration reflection
-│   ├── llm/               Multi-provider LLM client (Claude, OpenRouter, LM Studio)
+│   │   └── reflection.go  Post-iteration reflection + persistence
+│   ├── llm/               Multi-provider LLM client with fallback chains
 │   │   ├── client.go      Router, tier system, cost tracking, call hooks
 │   │   ├── structured.go  CompleteStructured[T] — function calling + JSON fallback
 │   │   └── claude_auth.go OAuth token management (macOS Keychain)
 │   ├── tools/             Tool execution engine
 │   │   ├── registry.go    YAML manifest loading, preset resolution
 │   │   ├── runner.go      Process execution, flag sanitization, decompression
-│   │   └── parser.go      Output parsing (extractors per entity type)
-│   ├── store/             SQLite persistence (sessions, findings, LLM calls)
-│   ├── config/            YAML config loading with env var expansion
+│   │   ├── parser.go      Output parsing (extractors per entity type)
+│   │   └── splitter.go    CIDR/target splitting for parallel execution
+│   ├── store/             SQLite persistence (sessions, findings, LLM calls, reflections)
+│   ├── config/            YAML config loading with env var expansion + .env auto-load
 │   ├── channel/           Chat adapters (Discord, Slack, iMessage)
 │   ├── webui/             Web dashboard
 │   └── ratelimit/         Tool execution rate limiting
-├── tools/                 14 YAML tool manifests
+├── tools/                 15 YAML tool manifests
 ├── config.yaml            All configuration including LLM prompts
 └── docs/                  Design docs + architecture reference
 ```
@@ -174,6 +189,28 @@ When `subagent.enabled: true` in config, a Coordinator replaces the single Agent
 - Sub-agents are spawned as goroutines with scoped tool sets and independent memory
 - Findings bus aggregates results; budget enforcement prevents runaway costs
 
+### Target Splitting
+
+Tools with large targets (CIDR ranges, lists of URLs/subdomains) are automatically split into parallel shards. This is transparent to the LLM — it picks one tool with one target, and the execution layer fans out.
+
+Configured per-tool in YAML manifests:
+- **CIDR splitting** (`per_host`): nmap and naabu split /20–/32 ranges into individual hosts
+- **Target list splitting** (`per_target`): nuclei, httpx, ffuf, waybackurls, katana split comma/space/newline-separated targets
+- Partial shard failures don't block successful ones
+- Shards bypass the rate limiter (the parent tool already holds its slot)
+
+### Historical Intelligence
+
+Zoidberg learns across sessions:
+
+- **Cross-session memory** — previous sessions for the same target are surfaced in LLM context so the agent builds on prior work instead of re-discovering known entities
+- **Tool effectiveness metrics** — per-tool success rate, average yield, timeout count aggregated from historical runs; low-performing tools are deprioritized
+- **Reflections** — after failed or zero-yield runs, the agent self-evaluates and persists lessons learned for future iterations
+
+### Session Resume
+
+`--resume <session-id|latest>` restores volatile agent state from SQLite: failure tracker blacklists, yield exhaustion maps, pending discovery actions, and cost baselines. The LLM sees a "resumed session" note to avoid re-executing tools.
+
 ### LLM Call Logging
 
 Every LLM call is logged to SQLite with purpose annotation (`tool_select`, `signal_analysis`, `discovery`, `raw_review`, `done_eval`, etc.), token counts, cost, and model used. The web UI surfaces session costs from this data.
@@ -188,6 +225,7 @@ Key config sections:
 |---------|---------|
 | `llm.providers` | LLM provider credentials and endpoints |
 | `llm.tiers` | Model assignments per tier (cheap, smart, parse, chat) |
+| `llm.fallbacks` | Multi-hop provider fallback chains |
 | `agent` | Max iterations, stagnation threshold, eval interval |
 | `budget` | Per-session cost limits and warning thresholds |
 | `rate_limits` | Concurrent tool limits, per-tool cooldowns |
@@ -197,11 +235,12 @@ Key config sections:
 
 ## Tools
 
-14 tool manifests included:
+15 tool manifests included:
 
 | Tool | Category | Description |
 |------|----------|-------------|
 | `nmap` | Port scan | Network discovery and port scanning |
+| `naabu` | Port scan | Fast SYN/CONNECT port scanner (JSON output) |
 | `nuclei` | Vuln scan | Template-based vulnerability scanner |
 | `httpx` | HTTP probe | HTTP response analysis and tech detection |
 | `ffuf` | Fuzzing | Web fuzzer for directory/parameter discovery |

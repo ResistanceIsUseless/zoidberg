@@ -3,10 +3,12 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
 	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
@@ -35,6 +37,43 @@ type AgentContext struct {
 	Stagnation     bool                     // true if no new findings for N runs
 	StagnationRun  int                      // how many runs with zero new findings
 	YieldSummary   string                   // per-tool yield trend from yieldTracker
+
+	// Cross-session intelligence (from MemoryStore).
+	PreviousSessions []PreviousSessionInfo // up to 5 prior sessions for the same target
+	HistoricalCounts map[string]int        // aggregate entity counts across all prior sessions
+	ToolMetrics      []ToolMetric          // per-tool effectiveness from historical runs
+
+	// Reflection history (from reflections table).
+	RecentReflections []ReflectionEntry // last N reflections for LLM context
+}
+
+// PreviousSessionInfo is a compressed representation of a prior session
+// for the same target, surfaced in cross-session context.
+type PreviousSessionInfo struct {
+	Mode       string
+	Status     string
+	Iterations int
+	Findings   int    // total findings from that session's best entity counts
+	Age        string // human-readable age ("2h ago", "3d ago")
+}
+
+// ToolMetric captures historical effectiveness data for a single tool
+// across all sessions targeting the same host.
+type ToolMetric struct {
+	Tool        string
+	Runs        int
+	SuccessRate float64 // 0-1 (exit_code == 0 / total runs)
+	AvgYield    float64 // average findings per successful run
+	Timeouts    int     // number of timeout runs (exit_code == -1)
+	AvgDuration float64 // average duration in ms
+}
+
+// ReflectionEntry is a compact reflection result for LLM context injection.
+type ReflectionEntry struct {
+	Tool         string
+	QualityScore float64
+	Issues       []string
+	Suggestions  []string
 }
 
 // NotableItem is a single "interesting" finding surfaced in context.
@@ -76,6 +115,7 @@ type RecentRunEntry struct {
 // ContextBuilder assembles AgentContext from store data.
 type ContextBuilder struct {
 	store    *store.Store
+	memory   *store.MemoryStore
 	registry *tools.Registry
 
 	// Configurable limits.
@@ -87,6 +127,7 @@ type ContextBuilder struct {
 func NewContextBuilder(s *store.Store, reg *tools.Registry) *ContextBuilder {
 	return &ContextBuilder{
 		store:          s,
+		memory:         store.NewMemoryStore(s),
 		registry:       reg,
 		NotablePerType: 5,
 		StagnationRuns: 3,
@@ -209,6 +250,46 @@ func (cb *ContextBuilder) Build(session *store.Session) (*AgentContext, error) {
 		log.Printf("[context] Failed to get severity counts: %v", err)
 	} else {
 		ctx.SeverityCounts = sevCounts
+	}
+
+	// 8. Cross-session intelligence — previous sessions and historical findings.
+	// Non-fatal: if MemoryStore queries fail, we just have no cross-session data.
+	bgCtx := context.Background()
+	sessCtx, sessErr := cb.memory.GetSessionContext(bgCtx, session.Target, session.ID)
+	if sessErr != nil {
+		log.Printf("[context] Cross-session memory unavailable: %v", sessErr)
+	} else {
+		// Convert store.Session to PreviousSessionInfo for compact rendering.
+		for _, ps := range sessCtx.PreviousSessions {
+			totalFindings := 0
+			for _, c := range sessCtx.BestCounts {
+				totalFindings += c
+			}
+			ctx.PreviousSessions = append(ctx.PreviousSessions, PreviousSessionInfo{
+				Mode:       ps.Mode,
+				Status:     ps.Status,
+				Iterations: ps.Iteration,
+				Findings:   totalFindings,
+				Age:        humanAge(ps.CreatedAt),
+			})
+		}
+		ctx.HistoricalCounts = sessCtx.BestCounts
+	}
+
+	// 8b. Tool effectiveness metrics from historical runs.
+	toolMetrics, tmErr := cb.store.GetToolMetrics(session.Target)
+	if tmErr != nil {
+		log.Printf("[context] Tool metrics unavailable: %v", tmErr)
+	} else {
+		ctx.ToolMetrics = convertToolMetrics(toolMetrics)
+	}
+
+	// 8c. Recent reflections from reflections table.
+	reflections, refErr := cb.store.GetRecentReflections(session.ID, 5)
+	if refErr != nil {
+		log.Printf("[context] Reflections unavailable: %v", refErr)
+	} else {
+		ctx.RecentReflections = convertReflections(reflections)
 	}
 
 	return ctx, nil
@@ -388,6 +469,51 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 		fmt.Fprintf(&b, "%s\n\n", ac.YieldSummary)
 	}
 
+	// --- Cross-session intelligence ---
+	if len(ac.PreviousSessions) > 0 {
+		b.WriteString("Previous sessions for this target:\n")
+		for _, ps := range ac.PreviousSessions {
+			fmt.Fprintf(&b, "  %s (%s, %d iters, %d findings, %s)\n",
+				ps.Mode, ps.Status, ps.Iterations, ps.Findings, ps.Age)
+		}
+		b.WriteString("\n")
+	}
+	if len(ac.HistoricalCounts) > 0 {
+		b.WriteString("Best historical findings (from prior sessions):\n")
+		for _, t := range sortedKeys(ac.HistoricalCounts) {
+			fmt.Fprintf(&b, "  %s: %d\n", t, ac.HistoricalCounts[t])
+		}
+		b.WriteString("Build on these — don't re-discover what's already known.\n\n")
+	}
+
+	// --- Tool effectiveness from history ---
+	if len(ac.ToolMetrics) > 0 {
+		b.WriteString("Tool effectiveness (historical):\n")
+		for _, tm := range ac.ToolMetrics {
+			timeoutNote := ""
+			if tm.Timeouts > 0 {
+				timeoutNote = fmt.Sprintf(", %d timeouts", tm.Timeouts)
+			}
+			fmt.Fprintf(&b, "  %s: %d runs, %.0f%% success, avg %.1f findings%s\n",
+				tm.Tool, tm.Runs, tm.SuccessRate*100, tm.AvgYield, timeoutNote)
+		}
+		b.WriteString("\n")
+	}
+
+	// --- Recent reflections (lessons learned) ---
+	if len(ac.RecentReflections) > 0 {
+		b.WriteString("Recent lessons learned:\n")
+		for _, r := range ac.RecentReflections {
+			if len(r.Issues) > 0 {
+				fmt.Fprintf(&b, "  %s (score %.1f): %s\n", r.Tool, r.QualityScore, strings.Join(r.Issues, "; "))
+			}
+			if len(r.Suggestions) > 0 {
+				fmt.Fprintf(&b, "    → %s\n", strings.Join(r.Suggestions, "; "))
+			}
+		}
+		b.WriteString("\n")
+	}
+
 	// --- Gap hint (soft suggestion, not a constraint) ---
 	if gap != nil {
 		fmt.Fprintf(&b, "Suggested next gap: %s (%s)\n", gap.GapType, gap.Reason)
@@ -518,6 +644,30 @@ func (ac *AgentContext) FormatAnalysis(isDoneEval bool) string {
 		fmt.Fprintf(&b, "\nTools executed: %s\n", strings.Join(ac.ToolsRun, ", "))
 	}
 
+	// Cross-session context for analysis.
+	if len(ac.PreviousSessions) > 0 {
+		b.WriteString("\nPrevious sessions: ")
+		var parts []string
+		for _, ps := range ac.PreviousSessions {
+			parts = append(parts, fmt.Sprintf("%s(%s,%d findings,%s)", ps.Mode, ps.Status, ps.Findings, ps.Age))
+		}
+		fmt.Fprintf(&b, "%s\n", strings.Join(parts, ", "))
+	}
+
+	// Recent reflections in analysis.
+	if len(ac.RecentReflections) > 0 {
+		b.WriteString("Lessons learned: ")
+		var lessons []string
+		for _, r := range ac.RecentReflections {
+			if len(r.Issues) > 0 {
+				lessons = append(lessons, fmt.Sprintf("%s: %s", r.Tool, strings.Join(r.Issues, "; ")))
+			}
+		}
+		if len(lessons) > 0 {
+			fmt.Fprintf(&b, "%s\n", strings.Join(lessons, " | "))
+		}
+	}
+
 	// Stagnation.
 	if ac.Stagnation {
 		fmt.Fprintf(&b, "Stagnation: last %d tools found 0 new entities\n", ac.StagnationRun)
@@ -583,4 +733,49 @@ func sortedKeys(m map[string]int) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// humanAge returns a human-readable age string from a timestamp.
+func humanAge(t time.Time) string {
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	}
+}
+
+// convertToolMetrics converts store.ToolMetricRow to agent.ToolMetric.
+func convertToolMetrics(rows []store.ToolMetricRow) []ToolMetric {
+	metrics := make([]ToolMetric, 0, len(rows))
+	for _, r := range rows {
+		metrics = append(metrics, ToolMetric{
+			Tool:        r.Tool,
+			Runs:        r.Runs,
+			SuccessRate: r.SuccessRate,
+			AvgYield:    r.AvgYield,
+			Timeouts:    r.Timeouts,
+			AvgDuration: r.AvgDurationMs,
+		})
+	}
+	return metrics
+}
+
+// convertReflections converts store.ReflectionRow to agent.ReflectionEntry.
+func convertReflections(rows []store.ReflectionRow) []ReflectionEntry {
+	entries := make([]ReflectionEntry, 0, len(rows))
+	for _, r := range rows {
+		entries = append(entries, ReflectionEntry{
+			Tool:         r.Tool,
+			QualityScore: r.QualityScore,
+			Issues:       r.Issues,
+			Suggestions:  r.Suggestions,
+		})
+	}
+	return entries
 }

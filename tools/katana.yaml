@@ -5,6 +5,13 @@ install: "go install github.com/projectdiscovery/katana/cmd/katana@latest"
 command: "katana -u {target} -d {depth:3} -jc -json -silent"
 timeout: 300
 
+splitting:
+  enabled: true
+  strategy: "per_target"
+  max_parallel: 4         # each crawler creates many connections
+  shard_timeout: 300      # full timeout per target — crawl depth takes time
+  min_targets: 3          # split when 3+ URLs/subdomains
+
 # What this tool needs as input and what it produces
 requires:
   - domain    # needs at least one domain or URL to crawl

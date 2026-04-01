@@ -15,6 +15,13 @@ produces:
 
 tags: [recon, active, network, ports]
 
+splitting:
+  enabled: true
+  strategy: "per_host"
+  max_parallel: 10
+  shard_timeout: 120    # 2 minutes per host
+  min_targets: 4
+
 presets:
   # ── Stage 1: Host Discovery ──────────────────────────────────────────
   ping:

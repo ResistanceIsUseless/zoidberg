@@ -3,8 +3,11 @@
 package config
 
 import (
+	"bufio"
 	"fmt"
+	"log"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -114,10 +117,14 @@ type TierConfig struct {
 	Temperature float64 `yaml:"temperature"`
 }
 
-// FallbackConfig defines provider fallback chains.
+// FallbackConfig defines a single link in a provider fallback chain.
+// Multiple entries with the same From provider form an ordered chain.
+// The optional Model field specifies which model to use with the
+// fallback provider; if empty, the router searches configured tiers.
 type FallbackConfig struct {
-	From string `yaml:"from"`
-	To   string `yaml:"to"`
+	From  string `yaml:"from"`
+	To    string `yaml:"to"`
+	Model string `yaml:"model,omitempty"`
 }
 
 // AgentConfig controls the agent loop behavior.
@@ -212,6 +219,10 @@ var envVarRegex = regexp.MustCompile(`\$\{([^}]+)\}`)
 // Load reads a YAML config file, expands environment variables, and
 // validates the result.
 func Load(path string) (*Config, error) {
+	// Load .env file (same dir as config, then cwd) before expanding
+	// env vars so API keys are available without external direnv/shell hooks.
+	loadDotEnv(path)
+
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
@@ -231,6 +242,63 @@ func Load(path string) (*Config, error) {
 
 	cfg.applyDefaults()
 	return &cfg, nil
+}
+
+// loadDotEnv loads variables from a .env file into the process environment.
+// It checks the config file's directory first, then cwd. Variables already
+// set in the environment are NOT overwritten, so real env always wins.
+// Errors are silently ignored — .env is a convenience, not a requirement.
+func loadDotEnv(configPath string) {
+	candidates := []string{
+		filepath.Join(filepath.Dir(configPath), ".env"),
+	}
+	// Add cwd/.env if different from config dir.
+	if cwd, err := os.Getwd(); err == nil {
+		cwdEnv := filepath.Join(cwd, ".env")
+		if cwdEnv != candidates[0] {
+			candidates = append(candidates, cwdEnv)
+		}
+	}
+
+	for _, path := range candidates {
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		scanner := bufio.NewScanner(f)
+		loaded := 0
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			// Skip blanks, comments.
+			if line == "" || line[0] == '#' {
+				continue
+			}
+			// Strip optional "export " prefix.
+			line = strings.TrimPrefix(line, "export ")
+			// Split on first '='.
+			eq := strings.IndexByte(line, '=')
+			if eq < 1 {
+				continue
+			}
+			key := strings.TrimSpace(line[:eq])
+			val := strings.TrimSpace(line[eq+1:])
+			// Remove surrounding quotes if present.
+			if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+				val = val[1 : len(val)-1]
+			}
+			// Don't overwrite existing env vars.
+			if _, exists := os.LookupEnv(key); exists {
+				continue
+			}
+			os.Setenv(key, val)
+			loaded++
+		}
+		f.Close()
+		if loaded > 0 {
+			log.Printf("[config] loaded %d env vars from %s", loaded, path)
+		}
+		return // only load from first found .env
+	}
 }
 
 // expandEnvVars replaces ${VAR} with os.Getenv(VAR).
@@ -271,17 +339,51 @@ func (c *Config) validate() error {
 		}
 	}
 
-	// Detect unresolved ${VAR} in API keys — these indicate missing env vars
-	// and would cause silent auth failures at runtime.
+	// Build set of providers that are required (referenced by a tier).
+	// Providers only used in fallback chains are optional — missing keys
+	// degrade gracefully instead of blocking startup.
+	requiredProviders := make(map[string]bool)
+	for _, tier := range c.LLM.Tiers {
+		requiredProviders[tier.Provider] = true
+	}
+
+	// Detect unresolved ${VAR} in API keys — these indicate missing env vars.
 	// Skip the "claude" provider — it uses Claude Code OAuth, no API key needed.
+	// Required providers (used by a tier): hard error.
+	// Optional providers (fallback-only): warn and remove from config.
+	var removedProviders []string
 	for name, p := range c.LLM.Providers {
 		if name == "claude" {
 			continue
 		}
-		if envVarRegex.MatchString(p.APIKey) {
-			unresolved := envVarRegex.FindString(p.APIKey)
+		if !envVarRegex.MatchString(p.APIKey) {
+			continue // key resolved fine
+		}
+		unresolved := envVarRegex.FindString(p.APIKey)
+		if requiredProviders[name] {
 			return fmt.Errorf("llm.providers.%s.api_key: environment variable %s is not set", name, unresolved)
 		}
+		// Optional (fallback-only) — warn and remove.
+		log.Printf("[config] Provider %q API key not set (%s) — removing from fallback pool", name, unresolved)
+		removedProviders = append(removedProviders, name)
+		delete(c.LLM.Providers, name)
+	}
+
+	// Prune fallback entries that reference removed providers.
+	if len(removedProviders) > 0 {
+		removed := make(map[string]bool, len(removedProviders))
+		for _, name := range removedProviders {
+			removed[name] = true
+		}
+		var pruned []FallbackConfig
+		for _, fb := range c.LLM.Fallbacks {
+			if removed[fb.From] || removed[fb.To] {
+				log.Printf("[config] Removing fallback %s → %s (provider unavailable)", fb.From, fb.To)
+				continue
+			}
+			pruned = append(pruned, fb)
+		}
+		c.LLM.Fallbacks = pruned
 	}
 
 	// Validate mode if set.
@@ -523,7 +625,7 @@ func (c *Config) GetProvider(name string) (ProviderConfig, error) {
 	return p, nil
 }
 
-// GetFallbackProvider returns the fallback provider name for a given
+// GetFallbackProvider returns the first fallback provider name for a given
 // provider, or empty string if none configured.
 func (c *Config) GetFallbackProvider(providerName string) string {
 	for _, fb := range c.LLM.Fallbacks {
@@ -532,4 +634,25 @@ func (c *Config) GetFallbackProvider(providerName string) string {
 		}
 	}
 	return ""
+}
+
+// FallbackEntry is one step in a fallback chain: provider + optional model override.
+type FallbackEntry struct {
+	Provider string
+	Model    string // empty = auto-detect from tiers
+}
+
+// GetFallbackChain returns the ordered fallback chain for a provider.
+// Multiple FallbackConfig entries with the same From are collected in order.
+func (c *Config) GetFallbackChain(providerName string) []FallbackEntry {
+	var chain []FallbackEntry
+	for _, fb := range c.LLM.Fallbacks {
+		if strings.EqualFold(fb.From, providerName) {
+			chain = append(chain, FallbackEntry{
+				Provider: fb.To,
+				Model:    fb.Model,
+			})
+		}
+	}
+	return chain
 }

@@ -144,21 +144,11 @@ var (
 
 // ── ASCII art banner ───────────────────────────────────────────────────────
 
-const lobsterArt = `
-    (\/)
-   (o.o)    
-  _/   \_
- / |   | \
-(_/|   |\_)
-   |_ _|
-   (___)`
-
-// Banner prints the Zoidberg startup banner with ASCII lobster.
+// Banner prints the Zoidberg startup banner.
 func Banner(version string) string {
-	art := BannerStyle.Render(lobsterArt)
 	title := BannerStyle.Render("ZOIDBERG") + " " + VersionStyle.Render("v"+version)
 	tagline := VersionStyle.Render("  Why not Zoidberg?")
-	return art + "\n" + title + "\n" + tagline
+	return title + "\n" + tagline
 }
 
 // ── Startup info ───────────────────────────────────────────────────────────
@@ -184,10 +174,9 @@ func IterationStart(iteration int, gap string) string {
 
 // ToolSelected formats the tool selection line.
 func ToolSelected(tool, reason string) string {
-	lobster := LobsterFrame()
 	t := ToolStyle.Render(tool)
 	r := ReasonStyle.Render(reason)
-	return fmt.Sprintf("  %s %s %s %s", lobster, LabelStyle.Render("Tool:"), t, r)
+	return fmt.Sprintf("  🦞 %s %s %s", LabelStyle.Render("Tool:"), t, r)
 }
 
 // ToolComplete formats the tool completion line.
@@ -325,6 +314,17 @@ func ToolTimeout(tool string, args map[string]string, timeoutSec int) string {
 			tool, timeoutSec+300, timeoutSec))))
 
 	return b.String()
+}
+
+// ToolSplit formats the target-splitting event showing fan-out details.
+func ToolSplit(tool, target, strategy string, shardCount, maxParallel int) string {
+	return fmt.Sprintf("  %s %s splitting %s into %s shards (%s parallel, strategy: %s)",
+		ToolStyle.Render("SPLIT"),
+		ToolStyle.Render(tool),
+		ValueStyle.Render(target),
+		HeaderStyle.Render(fmt.Sprintf("%d", shardCount)),
+		HeaderStyle.Render(fmt.Sprintf("%d", maxParallel)),
+		ReasonStyle.Render(strategy))
 }
 
 // SubAgentSpawn formats the sub-agent spawn event.

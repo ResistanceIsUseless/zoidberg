@@ -27,7 +27,35 @@ type ToolManifest struct {
 	Produces     []string          `yaml:"produces,omitempty"`
 	Tags         []string          `yaml:"tags,omitempty"`
 	Presets      map[string]Preset `yaml:"presets,omitempty"`
+	Splitting    *SplittingConfig  `yaml:"splitting,omitempty"`
 	Parsing      ParsingConfig     `yaml:"parsing"`
+}
+
+// SplittingConfig controls automatic target fan-out for a tool.
+// When enabled, large targets (CIDRs, multi-URL lists) are split into
+// per-host or per-target shards that run in parallel subprocesses,
+// preventing single-process timeouts on large scopes.
+type SplittingConfig struct {
+	// Enabled activates target splitting for this tool.
+	Enabled bool `yaml:"enabled"`
+
+	// Strategy determines how targets are split:
+	//   "per_host"   — expand CIDRs into individual IPs (nmap, naabu)
+	//   "per_target" — split comma-separated or multi-line targets (nuclei, httpx)
+	Strategy string `yaml:"strategy"`
+
+	// MaxParallel caps how many shards run concurrently.
+	// Each shard is a separate subprocess. Default: 8.
+	MaxParallel int `yaml:"max_parallel,omitempty"`
+
+	// ShardTimeout overrides the per-shard timeout in seconds.
+	// Default: min(tool_timeout / 4, 300).
+	ShardTimeout int `yaml:"shard_timeout,omitempty"`
+
+	// MinTargets is the minimum number of targets required before
+	// splitting activates. Below this, the tool runs normally.
+	// Default: 4.
+	MinTargets int `yaml:"min_targets,omitempty"`
 }
 
 // Preset is a named set of flags and optional parameters for a tool.

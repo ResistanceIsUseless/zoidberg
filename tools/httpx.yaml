@@ -18,6 +18,13 @@ produces:
 
 tags: [recon, web, http, probing]
 
+splitting:
+  enabled: true
+  strategy: "per_target"
+  max_parallel: 10
+  shard_timeout: 60     # 1 minute per target
+  min_targets: 4
+
 presets:
   quick:
     flags: "-status-code -title"

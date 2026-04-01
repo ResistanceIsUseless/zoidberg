@@ -8,6 +8,24 @@ llm:
       # Uses Claude Code OAuth credentials — no API key needed.
       # Reads from macOS Keychain or ~/.claude/.credentials.json
       base_url: "https://api.anthropic.com/v1"
+    groq:
+      api_key: "${GROQ_API_KEY}"
+      # base_url auto-detected
+    gemini:
+      api_key: "${GEMINI_API_KEY}"
+      # base_url auto-detected
+    mistral:
+      api_key: "${MISTRAL_API_KEY}"
+      # base_url auto-detected
+    openrouter:
+      api_key: "${OPENROUTER_API_KEY}"
+      # base_url auto-detected
+    nvidia:
+      api_key: "${NVIDIA_API_KEY}"
+      # base_url auto-detected
+    zai:
+      api_key: "${ZAI_API_KEY}"
+      # base_url auto-detected
     lmstudio:
       base_url: "http://192.168.0.30:1234/v1"
       supports_tool_use: false
@@ -33,6 +51,20 @@ llm:
       model: "claude-sonnet-4-5"
       max_tokens: 2048
       temperature: 0.5
+
+  # Fallback chains — multiple entries for the same "from" form an ordered chain.
+  # When a provider fails (rate limit, credit exhaustion, outage), the next
+  # provider in the chain is tried. Each entry can specify a model override.
+  fallbacks:
+    - { from: claude, to: groq, model: "llama-3.3-70b-versatile" }
+    - { from: claude, to: gemini, model: "gemini-2.5-flash" }
+    - { from: claude, to: mistral, model: "mistral-small-latest" }
+    - { from: claude, to: openrouter, model: "meta-llama/llama-3.3-70b-instruct" }
+    # Groq fallback chain (if Groq also goes down)
+    - { from: groq, to: gemini, model: "gemini-2.5-flash" }
+    - { from: groq, to: openrouter, model: "meta-llama/llama-3.3-70b-instruct" }
+    # Gemini fallback
+    - { from: gemini, to: openrouter, model: "meta-llama/llama-3.3-70b-instruct" }
 
 agent:
   max_iterations: 40

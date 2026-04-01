@@ -4,8 +4,12 @@ package llm
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"log"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 )
@@ -99,6 +103,10 @@ type LLMCallRecord struct {
 	CompletionTokens int
 	Cost             float64
 	Purpose          string // e.g. "tool_select", "done_eval", "signal_analysis"
+	LatencyMs        int64  // wall-clock latency of the API call
+	FallbackProvider string // non-empty if a fallback provider was used
+	PromptHash       string // SHA-256 hash of the concatenated prompt messages
+	ResponseText     string // first 2000 chars of response for debugging
 }
 
 // LLMCallHook is a callback invoked after every LLM API call.
@@ -109,12 +117,14 @@ type LLMCallHook func(record LLMCallRecord)
 type Router struct {
 	clients   map[string]LLMClient // provider name -> client
 	tiers     map[string]config.TierConfig
-	fallbacks map[string]string // provider -> fallback provider
+	fallbacks map[string][]config.FallbackEntry // provider -> ordered fallback chain
 	cfg       *config.Config
 
-	mu       sync.Mutex
-	session  CostSession
-	callHook LLMCallHook // optional: called after every API call
+	mu                sync.Mutex
+	session           CostSession
+	callHook          LLMCallHook          // optional: called after every API call
+	disabledProviders map[string]time.Time // provider -> time disabled (auth failures)
+	authWarned        map[string]bool      // provider -> already warned user
 }
 
 // SetCallHook registers a callback that fires after every LLM API call.
@@ -137,18 +147,23 @@ type CostSession struct {
 // provider clients lazily — they are created on first use.
 func NewRouter(cfg *config.Config) (*Router, error) {
 	r := &Router{
-		clients:   make(map[string]LLMClient),
-		tiers:     cfg.LLM.Tiers,
-		fallbacks: make(map[string]string),
-		cfg:       cfg,
+		clients:           make(map[string]LLMClient),
+		tiers:             cfg.LLM.Tiers,
+		fallbacks:         make(map[string][]config.FallbackEntry),
+		cfg:               cfg,
+		disabledProviders: make(map[string]time.Time),
+		authWarned:        make(map[string]bool),
 		session: CostSession{
 			CostByTier: make(map[string]float64),
 		},
 	}
 
-	// Build fallback map.
+	// Build fallback chains — multiple entries for the same From are ordered.
 	for _, fb := range cfg.LLM.Fallbacks {
-		r.fallbacks[fb.From] = fb.To
+		r.fallbacks[fb.From] = append(r.fallbacks[fb.From], config.FallbackEntry{
+			Provider: fb.To,
+			Model:    fb.Model,
+		})
 	}
 
 	// Pre-initialize configured providers.
@@ -159,6 +174,61 @@ func NewRouter(cfg *config.Config) (*Router, error) {
 	}
 
 	return r, nil
+}
+
+// isAuthError returns true if the error indicates an authentication/authorization
+// failure that won't resolve by retrying (expired token, invalid key, etc.).
+func isAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "status 401") ||
+		strings.Contains(msg, "authentication_error") ||
+		strings.Contains(msg, "token has expired") ||
+		strings.Contains(msg, "invalid_api_key") ||
+		strings.Contains(msg, "Unauthorized")
+}
+
+// isProviderDisabled checks if a provider has been temporarily disabled due to
+// auth errors. Providers auto-re-enable after 5 minutes so the user can refresh
+// credentials without restarting.
+func (r *Router) isProviderDisabled(provider string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	disabledAt, ok := r.disabledProviders[provider]
+	if !ok {
+		return false
+	}
+
+	// Re-enable after 5 minutes — gives the user time to refresh.
+	if time.Since(disabledAt) > 5*time.Minute {
+		delete(r.disabledProviders, provider)
+		delete(r.authWarned, provider)
+		log.Printf("[llm] Re-enabling provider %q (5-minute cooldown expired, will retry)", provider)
+		return false
+	}
+
+	return true
+}
+
+// disableProvider marks a provider as temporarily disabled due to auth failure.
+// Logs a user-facing instruction once per disable cycle.
+func (r *Router) disableProvider(provider string, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.disabledProviders[provider] = time.Now()
+
+	if !r.authWarned[provider] {
+		r.authWarned[provider] = true
+		if provider == "claude" {
+			log.Printf("[llm] *** Provider %q disabled — OAuth token expired. Run `claude /login` in another terminal to refresh, then wait ~5 minutes for auto-retry. Falling back to other providers. ***", provider)
+		} else {
+			log.Printf("[llm] *** Provider %q disabled — authentication failed: %v. Check your API key in .env and restart. Falling back to other providers. ***", provider, err)
+		}
+	}
 }
 
 // getOrCreateClient returns an existing client or creates one.
@@ -194,29 +264,50 @@ func (r *Router) getOrCreateClient(providerName string) (LLMClient, error) {
 }
 
 // ClientForTier returns the LLMClient and model for a given tier name.
+// Tries the primary provider first, then walks the fallback chain.
+// Skips providers that are temporarily disabled due to auth failures.
 func (r *Router) ClientForTier(tier string) (LLMClient, string, error) {
 	tc, ok := r.tiers[tier]
 	if !ok {
 		return nil, "", fmt.Errorf("tier %q not configured", tier)
 	}
 
-	client, err := r.getOrCreateClient(tc.Provider)
-	if err != nil {
-		// Try fallback.
-		fbProvider := r.fallbacks[tc.Provider]
-		if fbProvider == "" {
-			return nil, "", fmt.Errorf("provider %q unavailable and no fallback: %w", tc.Provider, err)
-		}
-		client, err = r.getOrCreateClient(fbProvider)
-		if err != nil {
-			return nil, "", fmt.Errorf("fallback provider %q also unavailable: %w", fbProvider, err)
+	// Skip primary if disabled (auth failure).
+	if !r.isProviderDisabled(tc.Provider) {
+		client, err := r.getOrCreateClient(tc.Provider)
+		if err == nil {
+			return client, tc.Model, nil
 		}
 	}
 
-	return client, tc.Model, nil
+	// Primary unavailable or disabled — walk fallback chain.
+	chain := r.fallbacks[tc.Provider]
+	if len(chain) == 0 {
+		return nil, "", fmt.Errorf("provider %q unavailable and no fallback", tc.Provider)
+	}
+
+	for _, fb := range chain {
+		fbClient, fbErr := r.getOrCreateClient(fb.Provider)
+		if fbErr != nil {
+			continue // try next in chain
+		}
+		fbModel := fb.Model
+		if fbModel == "" {
+			fbModel = r.findModelForProvider(fb.Provider)
+		}
+		if fbModel == "" {
+			fbModel = tc.Model // last resort: same model name
+		}
+		return fbClient, fbModel, nil
+	}
+
+	return nil, "", fmt.Errorf("provider %q and all %d fallbacks unavailable", tc.Provider, len(chain))
 }
 
 // Complete sends a request via the specified tier with full routing and cost tracking.
+// On API failure, walks the provider's fallback chain until one succeeds or all fail.
+// Auth errors (expired tokens, invalid keys) disable the provider for 5 minutes to
+// avoid repeated failures — the user is instructed to refresh credentials.
 func (r *Router) Complete(ctx context.Context, tier string, messages []Message) (*CompletionResponse, error) {
 	client, model, err := r.ClientForTier(tier)
 	if err != nil {
@@ -231,35 +322,158 @@ func (r *Router) Complete(ctx context.Context, tier string, messages []Message) 
 		Temperature: tc.Temperature,
 	}
 
+	promptHash := hashMessages(messages)
+	start := time.Now()
 	resp, err := client.Complete(ctx, req)
-	if err != nil {
-		// Try fallback provider if primary fails.
-		fbProvider := r.fallbacks[tc.Provider]
-		if fbProvider == "" {
-			return nil, err
-		}
-		fbClient, fbErr := r.getOrCreateClient(fbProvider)
-		if fbErr != nil {
-			return nil, err // return original error
-		}
-		// Look up the correct model for the fallback provider.
-		// Find a tier that uses this fallback provider to get its model name.
-		fbModel := r.findModelForProvider(fbProvider)
-		if fbModel == "" {
-			// Last resort: send the same model name (may work for compatible APIs).
-			fbModel = model
-		}
-		req.Model = fbModel
-		resp, err = fbClient.Complete(ctx, req)
-		if err != nil {
-			return nil, err
-		}
+	latency := time.Since(start).Milliseconds()
+	if err == nil {
+		r.trackCost(ctx, tier, trackInfo{
+			Usage:        resp.Usage,
+			Model:        resp.Model,
+			LatencyMs:    latency,
+			ResponseText: truncateResponse(resp.Content),
+			PromptHash:   promptHash,
+		})
+		return resp, nil
 	}
 
-	// Track cost and fire call hook.
-	r.trackCost(ctx, tier, resp.Model, resp.Usage)
+	// Primary failed — check if it's an auth error.
+	primaryErr := err
+	providerName := client.Name()
+	if isAuthError(primaryErr) {
+		r.disableProvider(providerName, primaryErr)
+	}
 
-	return resp, nil
+	chain := r.fallbacks[tc.Provider]
+	if len(chain) == 0 {
+		return nil, primaryErr
+	}
+
+	log.Printf("[llm] Primary provider %q failed for tier %q: %v — trying %d fallbacks", tc.Provider, tier, primaryErr, len(chain))
+
+	for i, fb := range chain {
+		if r.isProviderDisabled(fb.Provider) {
+			continue // skip disabled fallback providers
+		}
+		fbClient, fbErr := r.getOrCreateClient(fb.Provider)
+		if fbErr != nil {
+			log.Printf("[llm] Fallback %d/%d (%s) init failed: %v", i+1, len(chain), fb.Provider, fbErr)
+			continue // can't init this provider, try next
+		}
+		fbModel := fb.Model
+		if fbModel == "" {
+			fbModel = r.findModelForProvider(fb.Provider)
+		}
+		if fbModel == "" {
+			fbModel = model // last resort
+		}
+		log.Printf("[llm] Trying fallback %d/%d: %s (model: %s)", i+1, len(chain), fb.Provider, fbModel)
+		req.Model = fbModel
+		start = time.Now()
+		resp, err = fbClient.Complete(ctx, req)
+		latency = time.Since(start).Milliseconds()
+		if err == nil {
+			log.Printf("[llm] Fallback succeeded: %s/%s", fb.Provider, fbModel)
+			r.trackCost(ctx, tier, trackInfo{
+				Usage:            resp.Usage,
+				Model:            resp.Model,
+				LatencyMs:        latency,
+				FallbackProvider: fb.Provider,
+				ResponseText:     truncateResponse(resp.Content),
+				PromptHash:       promptHash,
+			})
+			return resp, nil
+		}
+		if isAuthError(err) {
+			r.disableProvider(fb.Provider, err)
+		}
+		log.Printf("[llm] Fallback %d/%d (%s) failed: %v", i+1, len(chain), fb.Provider, err)
+		// This fallback also failed, continue to next.
+	}
+
+	// All fallbacks exhausted.
+	return nil, fmt.Errorf("all providers failed for tier %q (primary: %w)", tier, primaryErr)
+}
+
+// CompleteRaw sends a pre-built CompletionRequest via the specified tier,
+// walking the fallback chain on failure. Unlike Complete(), the caller
+// controls the full request (including Tools, JSONSchema, etc.).
+// Returns the response and the LLMClient that succeeded (for caller introspection).
+func (r *Router) CompleteRaw(ctx context.Context, tier string, req CompletionRequest) (*CompletionResponse, LLMClient, error) {
+	client, model, err := r.ClientForTier(tier)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	tc := r.tiers[tier]
+	req.Model = model
+
+	promptHash := hashRequest(req)
+	start := time.Now()
+	resp, err := client.Complete(ctx, req)
+	latency := time.Since(start).Milliseconds()
+	if err == nil {
+		r.trackCost(ctx, tier, trackInfo{
+			Usage:        resp.Usage,
+			Model:        resp.Model,
+			LatencyMs:    latency,
+			ResponseText: truncateResponse(resp.Content),
+			PromptHash:   promptHash,
+		})
+		return resp, client, nil
+	}
+
+	// Primary failed — check for auth error and disable.
+	primaryErr := err
+	providerName := client.Name()
+	if isAuthError(primaryErr) {
+		r.disableProvider(providerName, primaryErr)
+	}
+
+	chain := r.fallbacks[tc.Provider]
+	if len(chain) > 0 {
+		log.Printf("[llm] Primary provider %q failed for tier %q (raw): %v — trying %d fallbacks", tc.Provider, tier, primaryErr, len(chain))
+	}
+	for i, fb := range chain {
+		if r.isProviderDisabled(fb.Provider) {
+			continue
+		}
+		fbClient, fbErr := r.getOrCreateClient(fb.Provider)
+		if fbErr != nil {
+			log.Printf("[llm] Fallback %d/%d (%s) init failed: %v", i+1, len(chain), fb.Provider, fbErr)
+			continue
+		}
+		fbModel := fb.Model
+		if fbModel == "" {
+			fbModel = r.findModelForProvider(fb.Provider)
+		}
+		if fbModel == "" {
+			fbModel = model
+		}
+		log.Printf("[llm] Trying fallback %d/%d: %s (model: %s)", i+1, len(chain), fb.Provider, fbModel)
+		req.Model = fbModel
+		start = time.Now()
+		resp, err = fbClient.Complete(ctx, req)
+		latency = time.Since(start).Milliseconds()
+		if err == nil {
+			log.Printf("[llm] Fallback succeeded: %s/%s", fb.Provider, fbModel)
+			r.trackCost(ctx, tier, trackInfo{
+				Usage:            resp.Usage,
+				Model:            resp.Model,
+				LatencyMs:        latency,
+				FallbackProvider: fb.Provider,
+				ResponseText:     truncateResponse(resp.Content),
+				PromptHash:       promptHash,
+			})
+			return resp, fbClient, nil
+		}
+		if isAuthError(err) {
+			r.disableProvider(fb.Provider, err)
+		}
+		log.Printf("[llm] Fallback %d/%d (%s) failed: %v", i+1, len(chain), fb.Provider, err)
+	}
+
+	return nil, nil, fmt.Errorf("all providers failed for tier %q (primary: %w)", tier, primaryErr)
 }
 
 // Cheap sends a completion via the "cheap" tier.
@@ -294,15 +508,25 @@ func purposeFromCtx(ctx context.Context) string {
 	return ""
 }
 
+// trackInfo carries metadata about a completed LLM call for cost tracking.
+type trackInfo struct {
+	Usage            Usage
+	Model            string
+	LatencyMs        int64
+	FallbackProvider string // non-empty if fallback was used
+	ResponseText     string // truncated response text
+	PromptHash       string // hash of prompt messages
+}
+
 // trackCost accumulates usage data and fires the call hook if registered.
-func (r *Router) trackCost(ctx context.Context, tier string, model string, usage Usage) {
+func (r *Router) trackCost(ctx context.Context, tier string, info trackInfo) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.session.TotalCost += usage.EstimatedCost
-	r.session.TotalTokens += usage.TotalTokens
+	r.session.TotalCost += info.Usage.EstimatedCost
+	r.session.TotalTokens += info.Usage.TotalTokens
 	r.session.CallCount++
-	r.session.CostByTier[tier] += usage.EstimatedCost
+	r.session.CostByTier[tier] += info.Usage.EstimatedCost
 
 	if r.callHook != nil {
 		// Resolve provider name from tier config.
@@ -314,11 +538,15 @@ func (r *Router) trackCost(ctx context.Context, tier string, model string, usage
 		record := LLMCallRecord{
 			Tier:             tier,
 			Provider:         provider,
-			Model:            model,
-			PromptTokens:     usage.PromptTokens,
-			CompletionTokens: usage.CompletionTokens,
-			Cost:             usage.EstimatedCost,
+			Model:            info.Model,
+			PromptTokens:     info.Usage.PromptTokens,
+			CompletionTokens: info.Usage.CompletionTokens,
+			Cost:             info.Usage.EstimatedCost,
 			Purpose:          purposeFromCtx(ctx),
+			LatencyMs:        info.LatencyMs,
+			FallbackProvider: info.FallbackProvider,
+			PromptHash:       info.PromptHash,
+			ResponseText:     info.ResponseText,
 		}
 		r.callHook(record)
 	}
@@ -347,6 +575,36 @@ func (r *Router) findModelForProvider(provider string) string {
 		}
 	}
 	return ""
+}
+
+// hashMessages computes a SHA-256 hash of concatenated message contents.
+// Used for prompt deduplication and lookup in llm_calls table.
+func hashMessages(messages []Message) string {
+	h := sha256.New()
+	for _, m := range messages {
+		h.Write([]byte(m.Role))
+		h.Write([]byte(":"))
+		h.Write([]byte(m.Content))
+		h.Write([]byte("\n"))
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// hashRequest computes a SHA-256 hash from a CompletionRequest's messages.
+func hashRequest(req CompletionRequest) string {
+	return hashMessages(req.Messages)
+}
+
+// truncateResponse returns the first 2000 characters of a response string.
+// Used for storing a preview of LLM responses for debugging.
+func truncateResponse(content string) string {
+	if len(content) <= 2000 {
+		return content
+	}
+	// Find a clean rune boundary near 2000 bytes.
+	truncated := content[:2000]
+	// Trim any trailing partial UTF-8 sequence.
+	return strings.TrimRight(truncated, "\xef\xbf\xbd")
 }
 
 // estimateCost returns a rough cost estimate based on model name and token counts.

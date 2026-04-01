@@ -5,6 +5,13 @@ install: "go install github.com/tomnomnom/waybackurls@latest"
 command: "waybackurls {target}"
 timeout: 300
 
+splitting:
+  enabled: true
+  strategy: "per_target"
+  max_parallel: 6         # API lookups, not bandwidth-heavy
+  shard_timeout: 120      # 2 minutes per subdomain
+  min_targets: 3          # split when 3+ subdomains
+
 requires:
   - domain
 

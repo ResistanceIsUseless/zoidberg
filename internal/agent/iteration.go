@@ -113,8 +113,15 @@ func (a *Agent) executeIteration(
 	// Smart target resolution (IP/endpoint substitution from findings).
 	a.resolveTargetForTool(sessionID, manifest, decision.Args)
 
-	// ── 4. Execute tool with retry ────────────────────────────────────
-	var runResult = a.executeToolWithRetry(ctx, sessionID, manifest, decision)
+	// ── 4. Execute tool (with optional target splitting) ──────────────
+	// If the manifest has splitting enabled and the target is large enough,
+	// fan out into parallel shards. Otherwise, fall through to normal retry.
+	var runResult *tools.RunResult
+	if splitResult := a.splitAndExecute(ctx, sessionID, manifest, decision); splitResult != nil {
+		runResult = splitResult
+	} else {
+		runResult = a.executeToolWithRetry(ctx, sessionID, manifest, decision)
+	}
 
 	a.emit("tool_complete", EventToolComplete{
 		Tool:       decision.Tool,
@@ -232,6 +239,34 @@ func (a *Agent) executeIteration(
 	runID := a.saveToolRun(sessionID, decision, runResult, inserted)
 	if err := a.store.SaveRawOutput(runID, runResult.Stdout, runResult.Stderr); err != nil {
 		log.Printf("[agent] Failed to save raw output: %v", err)
+	}
+
+	// ── 7. Reflection (self-evaluation) ──────────────────────────────
+	// Reflect on failed or zero-yield runs to learn from mistakes.
+	// Each reflection is a cheap-tier LLM call (~$0.001), so we only
+	// invoke it when something went wrong to save costs.
+	if runID > 0 && (inserted == 0 || runResult.ExitCode != 0) {
+		entityCounts, ecErr := a.store.GetEntityCounts(sessionID)
+		if ecErr != nil {
+			log.Printf("[agent] Failed to get entity counts for reflection: %v", ecErr)
+		} else {
+			reflection, refErr := a.ReflectOnResult(ctx, decision, runResult, inserted, entityCounts)
+			if refErr != nil {
+				log.Printf("[agent] Reflection failed (non-fatal): %v", refErr)
+			} else {
+				if saveErr := a.store.SaveReflection(
+					sessionID, runID, decision.Tool,
+					reflection.QualityScore,
+					reflection.Issues, reflection.Suggestions,
+					reflection.ShouldRetry, reflection.YieldEstimate,
+				); saveErr != nil {
+					log.Printf("[agent] Failed to save reflection: %v", saveErr)
+				} else {
+					log.Printf("[agent] Reflection saved for %s (quality=%.2f, retry=%v)",
+						decision.Tool, reflection.QualityScore, reflection.ShouldRetry)
+				}
+			}
+		}
 	}
 
 	// Populate result.

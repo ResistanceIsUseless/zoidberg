@@ -443,6 +443,32 @@ func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[strin
 	return result
 }
 
+// RunDirect executes a tool bypassing the rate limiter. Used by split-shard
+// execution where the parent tool has already acquired the rate limit slot
+// and shards manage their own concurrency via a local semaphore.
+//
+// This creates a temporary limiter-less runner to avoid race conditions
+// when multiple shards call this concurrently.
+func (r *Runner) RunDirect(ctx context.Context, manifest *ToolManifest, vars map[string]string) *RunResult {
+	noLimit := &Runner{
+		autoInstall:    r.autoInstall,
+		envPassthrough: r.envPassthrough,
+		limiter:        nil, // no rate limiting for shards
+	}
+	return noLimit.Run(ctx, manifest, vars)
+}
+
+// RunWithStdinDirect is like RunWithStdin but bypasses the rate limiter.
+// Used by split-shard execution.
+func (r *Runner) RunWithStdinDirect(ctx context.Context, manifest *ToolManifest, vars map[string]string, stdin []byte) *RunResult {
+	noLimit := &Runner{
+		autoInstall:    r.autoInstall,
+		envPassthrough: r.envPassthrough,
+		limiter:        nil,
+	}
+	return noLimit.RunWithStdin(ctx, manifest, vars, stdin)
+}
+
 // RunWithStdin executes a tool and pipes the given input to its stdin.
 // Used for tools that accept input from a previous tool's output.
 func (r *Runner) RunWithStdin(ctx context.Context, manifest *ToolManifest, vars map[string]string, stdin []byte) *RunResult {

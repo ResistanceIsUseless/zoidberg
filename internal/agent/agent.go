@@ -101,6 +101,15 @@ type EventToolTimeout struct {
 	Manifest   string            `json:"manifest"` // which manifest/preset was used
 }
 
+// EventToolSplit is emitted when a tool's target is split into parallel shards.
+type EventToolSplit struct {
+	Tool        string `json:"tool"`
+	Target      string `json:"target"`       // original target before split
+	ShardCount  int    `json:"shard_count"`  // number of shards
+	MaxParallel int    `json:"max_parallel"` // concurrency limit
+	Strategy    string `json:"strategy"`     // "per_host" or "per_target"
+}
+
 // ── Runner interface ───────────────────────────────────────────────────────
 
 // Runner is the common interface for anything that can drive an agent session.
@@ -159,6 +168,10 @@ type Agent struct {
 	// Discovery engine action queue — objective-focused pivots from Layer 2.
 	// When non-empty, selectTool() pops from here instead of calling the LLM.
 	actionQueue *ActionQueue
+
+	// Consecutive LLM failures — for exponential backoff and circuit breaker.
+	// Reset to 0 on any successful LLM-driven iteration.
+	consecutiveLLMFailures int
 }
 
 // NewAgent creates an agent with all dependencies wired.
@@ -224,6 +237,10 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 			CompletionTokens: rec.CompletionTokens,
 			Cost:             rec.Cost,
 			Purpose:          rec.Purpose,
+			LatencyMs:        rec.LatencyMs,
+			FallbackProvider: rec.FallbackProvider,
+			PromptHash:       rec.PromptHash,
+			ResponseText:     rec.ResponseText,
 		}); err != nil {
 			log.Printf("[agent] Failed to log LLM call: %v", err)
 		}
@@ -488,6 +505,42 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 
 		// ── 5. Execute single-tool iteration (select → guardrails → run → parse → store) ──
 		iterResult := a.executeIteration(ctx, sessionID, agentCtx, gap)
+
+		// ── 5b. LLM failure backoff ──────────────────────────────────
+		// If the iteration was skipped because the LLM is unavailable (all providers
+		// failed), add exponential backoff and eventually pause the session.
+		if iterResult.Skipped && strings.Contains(iterResult.SkipReason, "all providers failed") {
+			a.consecutiveLLMFailures++
+			backoff := time.Duration(1<<min(a.consecutiveLLMFailures, 6)) * time.Second // 2s, 4s, 8s, 16s, 32s, 64s cap
+			log.Printf("[agent] LLM unavailable (%d consecutive failures) — backing off %s", a.consecutiveLLMFailures, backoff)
+			a.emit("error", EventError{
+				Message: fmt.Sprintf("All LLM providers failed (%d consecutive). Retrying in %s. Check API keys and provider status.", a.consecutiveLLMFailures, backoff),
+			})
+
+			if a.consecutiveLLMFailures >= 5 {
+				reason := fmt.Sprintf("all LLM providers failed %d consecutive times — pausing session", a.consecutiveLLMFailures)
+				a.emit("error", EventError{Message: reason})
+				a.emit("done", EventDone{Reason: reason, Iterations: session.Iteration})
+				a.store.UpdateSessionStatus(sessionID, "paused")
+				log.Printf("[agent] %s", reason)
+				return fmt.Errorf("%s", reason)
+			}
+
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				a.store.UpdateSessionStatus(sessionID, "paused")
+				return ctx.Err()
+			}
+			// Don't increment iteration — the LLM failure isn't a real attempt.
+			a.persistSessionCost(sessionID)
+			continue
+		}
+
+		// LLM succeeded (or skip was for a non-LLM reason) — reset counter.
+		if !iterResult.Skipped {
+			a.consecutiveLLMFailures = 0
+		}
 
 		// Cost update.
 		costs := a.router.GetCostSession()

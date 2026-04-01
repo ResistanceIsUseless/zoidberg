@@ -595,6 +595,10 @@ func logEvents(events chan agent.Event, sb *ui.StatusBar) {
 				sb.SetIdle()
 				sb.Println(ui.ToolTimeout(d.Tool, d.Args, d.TimeoutSec))
 			}
+		case "tool_split":
+			if d, ok := ev.Data.(agent.EventToolSplit); ok {
+				sb.Println(ui.ToolSplit(d.Tool, d.Target, d.Strategy, d.ShardCount, d.MaxParallel))
+			}
 		case "findings_new":
 			if d, ok := ev.Data.(agent.EventFindingsNew); ok {
 				sb.SetFindings(sb.GetFindings() + d.Count)
