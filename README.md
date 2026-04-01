@@ -1,7 +1,6 @@
 # Zoidberg
-
 Autonomous security agent that chains tools, detects signals in output, and pivots without human intervention.
-
+![zoidberg](/docs/woopwoopwoop.png)
 ## What It Does
 
 Zoidberg runs security reconnaissance and penetration testing autonomously. It selects tools, parses output, identifies gaps in coverage, and iterates until the attack surface is mapped or a budget limit is reached.
