@@ -133,6 +133,13 @@ Design doc: `docs/PARALLEL_SUBAGENT_DESIGN.md` (v3 — intelligence-first)
 - [x] 12 new tests: 3 for failureTracker serialization, 3 for yieldTracker serialization, 3 for ActionQueue serialization, 5 for Store memory CRUD
 - [x] Build clean, all 50 tests pass
 
+### Port Scanning Strategy Improvements — Complete
+
+- [x] **nmap.yaml rewritten** — removed hardcoded `-sV` from command template, restructured presets into 4 stages (ping → quick/standard → service → deep/specialized), all presets include `-Pn` and `--open`
+- [x] **naabu.yaml created** — fast SYN/CONNECT port scanner, JSON output, 7 presets (ping, quick, standard, full, web, service, stealth), JSONL parsing extractors for port and IP entities
+- [x] **Port scanning strategy in LLM prompt** — `portScanStrategy()` in `context.go` injects staged scanning guidance (host discovery → port discovery → service detection → deep scans) for pentest/recon/bounty modes, suppressed when port/service counts already high
+- [x] Build clean, all 50 tests pass
+
 ### Deferred
 
 - [ ] Reflection integration (under-specified)

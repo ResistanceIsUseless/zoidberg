@@ -254,6 +254,32 @@ GOAL: Comprehensive attack surface mapping.
 	}
 }
 
+// portScanStrategy returns staged port scanning guidance when port scanning
+// is relevant for the current mode. Returns "" if not applicable.
+func portScanStrategy(mode string, entityCounts map[string]int) string {
+	// Only relevant for modes where port scanning matters.
+	switch mode {
+	case "pentest", "recon", "bounty":
+		// Continue — these modes benefit from port scanning strategy.
+	default:
+		return ""
+	}
+
+	// If we already have plenty of port data, no need to repeat guidance.
+	portCount := entityCounts["port"]
+	serviceCount := entityCounts["service"]
+	if portCount > 50 && serviceCount > 20 {
+		return ""
+	}
+
+	return `PORT SCANNING STRATEGY (staged approach — do NOT jump to full scans):
+1. HOST DISCOVERY: On subnets/ranges, ping sweep first (nmap ping preset or naabu ping preset)
+2. PORT DISCOVERY: Use naabu quick/standard or nmap quick/standard — fast, no service detection
+3. SERVICE DETECTION: Only on known-open ports — nmap service preset with -p flag listing specific ports
+4. DEEP SCANS: nmap vuln/pentest/full presets — only after you know what's open
+NEVER start with full-port or service-version scans on unknown hosts. Each stage feeds the next.`
+}
+
 // ── Prompt formatters ──────────────────────────────────────────────────────
 
 // FormatToolSelect renders the full context for the LLM to freely decide
@@ -278,6 +304,11 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 
 	// --- Mode strategy ---
 	fmt.Fprintf(&b, "%s\n\n", modeStrategy(ac.Mode))
+
+	// --- Port scanning strategy (when relevant) ---
+	if portStrategy := portScanStrategy(ac.Mode, ac.EntityCounts); portStrategy != "" {
+		fmt.Fprintf(&b, "%s\n\n", portStrategy)
+	}
 
 	// --- What we know so far ---
 	b.WriteString("Findings so far:\n")

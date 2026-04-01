@@ -1,8 +1,8 @@
 # tools/nmap.yaml
 name: nmap
-description: "Port scanner — discovers open ports, services, and versions on target hosts"
+description: "Port scanner — discovers open ports, services, and versions on target hosts. Use staged scanning: ping sweep first, then port discovery, then service detection on known-open ports."
 install: ""  # nmap must be installed via system package manager
-command: "nmap {target} -oX - -sV --top-ports {ports:1000} {flags}"
+command: "nmap {target} -oX - {flags}"
 timeout: 900
 
 requires:
@@ -18,27 +18,40 @@ produces:
 tags: [recon, active, network, ports]
 
 presets:
+  # ── Stage 1: Host Discovery ──────────────────────────────────────────
+  ping:
+    flags: "-sn -T4"
+    description: "Ping sweep — find live hosts (no port scan). Use FIRST on subnets/ranges."
+
+  # ── Stage 2: Port Discovery (fast, no service detection) ─────────────
   quick:
-    flags: "-T4 --top-ports 100"
-    description: "Fast scan of top 100 ports"
+    flags: "-Pn -T4 --top-ports 100 --open"
+    description: "Fast TCP connect scan of top 100 ports, skip host discovery. Good second step after ping sweep."
   standard:
-    flags: "-sV --top-ports 1000"
-    description: "Service detection on top 1000 ports"
+    flags: "-Pn -T4 --top-ports 1000 --open"
+    description: "TCP scan of top 1000 ports, skip host discovery. Use on known-live hosts."
+
+  # ── Stage 3: Service Detection (targeted, on known-open ports) ───────
+  service:
+    flags: "-Pn -sV -T4 --open"
+    description: "Service/version detection. Use with -p to target specific known-open ports (e.g. flags: '-Pn -sV -T4 -p 22,80,443,8080')."
+
+  # ── Stage 4: Deep/Specialized Scans ─────────────────────────────────
   full:
-    flags: "-sV -p- -T3"
-    description: "All 65535 ports with service detection"
+    flags: "-Pn -sV -p- -T3 --open"
+    description: "All 65535 ports with service detection. SLOW — only use after quick/standard found interesting hosts."
   stealth:
-    flags: "-sS -T2 --top-ports 100"
-    description: "SYN scan, slow timing"
+    flags: "-sS -T2 -Pn --top-ports 100 --open"
+    description: "SYN half-open scan with slow timing for IDS evasion."
   udp:
-    flags: "-sU --top-ports 50"
-    description: "Top 50 UDP ports"
+    flags: "-sU -Pn --top-ports 50 --open"
+    description: "Top 50 UDP ports. Very slow — use only when TCP scan is done."
   vuln:
-    flags: "-sV --script=vuln --top-ports 1000"
-    description: "Vulnerability scan with NSE scripts"
+    flags: "-Pn -sV --script=vuln --open"
+    description: "Vulnerability scan with NSE scripts on known-open ports. Use with -p for specific ports."
   pentest:
-    flags: "-sV -T4 --script=default,auth,vuln --top-ports 1000"
-    description: "Comprehensive pentest scan with NSE scripts"
+    flags: "-Pn -sV -T4 --script=default,auth,vuln --open"
+    description: "Comprehensive pentest scan with NSE scripts. Use with -p for specific ports."
 
 parsing:
   format: ""  # XML output, parsed as raw text with regex

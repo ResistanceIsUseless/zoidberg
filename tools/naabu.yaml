@@ -1,0 +1,80 @@
+# tools/naabu.yaml
+name: naabu
+description: "Fast port discovery — SYN/CONNECT scan to quickly find open ports. Much faster than nmap for port discovery. Use naabu to find ports, then nmap service preset for version detection on known-open ports."
+install: "go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@latest"
+command: "naabu -host {target} -json -silent {flags}"
+timeout: 600
+
+requires:
+  - ip
+  - domain
+
+produces:
+  - port
+  - ip
+
+tags: [recon, active, network, ports]
+
+presets:
+  # ── Stage 1: Host Discovery ──────────────────────────────────────────
+  ping:
+    flags: "-sn -rate 1000"
+    description: "Host discovery only — find live hosts (no port scan). Use FIRST on subnets/ranges."
+
+  # ── Stage 2: Port Discovery (fast) ───────────────────────────────────
+  quick:
+    flags: "-top-ports 100 -rate 1000"
+    description: "Top 100 ports at high speed. Default first step for port scanning on known-live hosts."
+  standard:
+    flags: "-top-ports 1000 -rate 1000"
+    description: "Top 1000 ports. Good balance of speed and coverage."
+  full:
+    flags: "-p - -rate 500 -retries 2"
+    description: "All 65535 ports. SLOW — only use after quick/standard found interesting hosts."
+
+  # ── Targeted scans ───────────────────────────────────────────────────
+  web:
+    flags: "-p 80,443,8080,8443,8000,8888,3000,5000,9090 -rate 1000"
+    description: "Common web ports only. Fast check for HTTP services."
+  service:
+    flags: "-top-ports 1000 -sV -rate 500"
+    description: "Port discovery with service version detection. Slower but more informative."
+
+  # ── Network-specific ─────────────────────────────────────────────────
+  stealth:
+    flags: "-s s -top-ports 100 -rate 300"
+    description: "SYN scan with slow rate for IDS evasion. Requires root/sudo."
+
+parsing:
+  format: "jsonl"
+
+  extractors:
+    ports:
+      enabled: true
+      json_path: ".port"
+      entity_type: "port"
+      deduplicate: true
+
+    hosts:
+      enabled: true
+      json_path: ".host"
+      entity_type: "ip"
+      deduplicate: true
+
+    ips:
+      enabled: true
+      json_path: ".ip"
+      entity_type: "ip"
+      deduplicate: true
+
+  llm_review:
+    enabled: true
+    trigger: "on_new_entity_types"
+    sample_strategy: "head_tail"
+    sample_size: 2000
+    prompt: |
+      Review this naabu JSON output for patterns:
+      port clusters suggesting specific services (e.g. 3306+33060 = MySQL, 5432 = PostgreSQL),
+      unusual high ports that may indicate backdoors or management interfaces,
+      hosts with many open ports (potential honeypots or misconfigured firewalls),
+      and any patterns suggesting network segmentation or firewall rules.
