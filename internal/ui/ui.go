@@ -6,6 +6,7 @@
 package ui
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/url"
@@ -1069,6 +1070,49 @@ func (sb *StatusBar) clearLine() {
 		fmt.Fprintf(sb.w, "\r%s\r", strings.Repeat(" ", len(sb.lastLine)+4))
 		sb.lastLine = ""
 	}
+}
+
+// LogWriter returns an io.Writer that routes all writes through the status bar.
+// Use this with log.SetOutput() to prevent log lines from clobbering the
+// status bar's \r-based rendering.
+//
+// Each complete line (ending with \n) is printed via StatusBar.Println(),
+// which clears the bar, prints the line, then lets the bar redraw on the
+// next tick. Partial lines are buffered until a newline arrives.
+func (sb *StatusBar) LogWriter() io.Writer {
+	return &statusBarWriter{sb: sb}
+}
+
+// statusBarWriter implements io.Writer, routing output through StatusBar.Println().
+// Go's log package assembles complete lines before calling Write, so each
+// Write call is typically one full log line ending with \n. We buffer to be
+// safe for any caller that writes partial lines.
+type statusBarWriter struct {
+	sb  *StatusBar
+	buf []byte // partial line buffer
+}
+
+// Write routes log output through the status bar. It splits on newlines and
+// sends each complete line through sb.Println (which clears the bar, prints,
+// then lets the bar redraw).
+func (w *statusBarWriter) Write(p []byte) (n int, err error) {
+	w.buf = append(w.buf, p...)
+
+	for {
+		idx := bytes.IndexByte(w.buf, '\n')
+		if idx < 0 {
+			break // no complete line yet
+		}
+
+		line := string(w.buf[:idx])
+		w.buf = w.buf[idx+1:]
+
+		if line != "" {
+			w.sb.Println(line)
+		}
+	}
+
+	return len(p), nil
 }
 
 // formatDuration formats a duration as "Xm Ys" or "Xs" for the status bar.

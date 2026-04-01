@@ -376,14 +376,22 @@ func main() {
 	} else {
 		statusBar = ui.NewStatusBar(os.Stderr)
 		statusBar.Start()
+		// Route all log.Printf output through the status bar so log lines
+		// don't clobber the \r-based rendering.
+		log.SetOutput(statusBar.LogWriter())
 		go logEvents(ag.EventsChan(), statusBar)
 	}
 
 	// Run the agent loop.
-	fmt.Println(ui.StartingLoop(60))
+	if statusBar != nil {
+		statusBar.Println(ui.StartingLoop(60))
+	} else {
+		fmt.Println(ui.StartingLoop(60))
+	}
 	if err := ag.Run(ctx, sessionID); err != nil {
 		if statusBar != nil {
 			statusBar.Stop()
+			log.SetOutput(os.Stderr) // restore log output after bar stops
 		}
 		if errors.Is(err, context.Canceled) {
 			fmt.Println("\nAgent stopped by user.")
@@ -392,6 +400,7 @@ func main() {
 		}
 	} else if statusBar != nil {
 		statusBar.Stop()
+		log.SetOutput(os.Stderr) // restore log output after bar stops
 	}
 
 	// Print summary.

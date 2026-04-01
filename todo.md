@@ -140,6 +140,17 @@ Design doc: `docs/PARALLEL_SUBAGENT_DESIGN.md` (v3 — intelligence-first)
 - [x] **Port scanning strategy in LLM prompt** — `portScanStrategy()` in `context.go` injects staged scanning guidance (host discovery → port discovery → service detection → deep scans) for pentest/recon/bounty modes, suppressed when port/service counts already high
 - [x] Build clean, all 50 tests pass
 
+### nmap /24 Scanning + Sub-Agent Network Safety — Complete
+
+- [x] **nmap timeout increased to 1800s (30min)** — supports full /24 subnet scans without timeout
+- [x] **naabu timeout increased to 1800s** — matching nmap for /24 subnet coverage
+- [x] **`-vv` added to all nmap presets** — richer post-completion output for parser/LLM review (excludes ping preset which doesn't benefit)
+- [x] **max_concurrent_agents lowered to 2** — prevents network saturation during parallel subnet scanning (config.go default + config.yaml)
+- [x] **naabu, feroxbuster, wfuzz added to heavy tools** — `heavyTools` map in `limiter.go` now has 13 tools (was 10), all subject to `heavy_tool_limit: 1`
+- [x] **naabu added to per-tool cooldown defaults** — 5000ms cooldown in both `config.go` and `config.yaml`
+- [x] **Port→service progression verified** — gap analysis chain (port → service) + `portScanStrategy()` LLM guidance already handles staged scanning flow correctly; no coordinator changes needed
+- [x] Build clean, all tests pass
+
 ### Deferred
 
 - [ ] Reflection integration (under-specified)
