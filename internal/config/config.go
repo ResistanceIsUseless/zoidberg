@@ -411,6 +411,7 @@ func (c *Config) applyDefaults() {
 		c.RateLimits.Tools.PerToolCooldownMs = map[string]int{
 			// Heavy active scanning tools
 			"nmap":    5000,
+			"naabu":   5000,
 			"masscan": 10000,
 			"nuclei":  5000,
 			"nikto":   5000,
@@ -489,8 +490,9 @@ func (c *Config) applyDefaults() {
 	}
 
 	// Sub-agent defaults (Phase 3+ — disabled by default).
+	// Max 2 concurrent agents to prevent network saturation during /24 scans.
 	if c.SubAgent.MaxConcurrentAgents == 0 {
-		c.SubAgent.MaxConcurrentAgents = 3
+		c.SubAgent.MaxConcurrentAgents = 2
 	}
 	if c.SubAgent.PerAgentMaxIterations == 0 {
 		c.SubAgent.PerAgentMaxIterations = 10

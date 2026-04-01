@@ -3,7 +3,7 @@ name: naabu
 description: "Fast port discovery — SYN/CONNECT scan to quickly find open ports. Much faster than nmap for port discovery. Use naabu to find ports, then nmap service preset for version detection on known-open ports."
 install: "go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@latest"
 command: "naabu -host {target} -json -silent {flags}"
-timeout: 600
+timeout: 1800
 
 requires:
   - ip

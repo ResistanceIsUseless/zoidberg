@@ -44,13 +44,13 @@ func DefaultToolRateLimitConfig() ToolRateLimitConfig {
 		MaxConcurrentTools: 3,
 		GlobalCooldownMs:   500,
 		PerToolCooldownMs: map[string]int{
-			"nmap":    5000,  // 5s between nmap runs
-			"masscan": 10000, // 10s between masscan runs
-			"ffuf":    3000,  // 3s between ffuf runs
-			"nuclei":  5000,  // 5s between nuclei runs
-			"nikto":   5000,
-			"sqlmap":  5000,
-			"hydra":   10000,
+			"nmap":     5000,  // 5s between nmap runs
+			"masscan":  10000, // 10s between masscan runs
+			"ffuf":     3000,  // 3s between ffuf runs
+			"nuclei":   5000,  // 5s between nuclei runs
+			"nikto":    5000,
+			"sqlmap":   5000,
+			"hydra":    10000,
 			"gobuster": 3000,
 		},
 		HeavyToolLimit: 1,
@@ -62,16 +62,19 @@ func DefaultToolRateLimitConfig() ToolRateLimitConfig {
 // heavyTools are tools that generate significant network traffic.
 // Only HeavyToolLimit of these can run concurrently.
 var heavyTools = map[string]bool{
-	"nmap":    true,
-	"masscan": true,
-	"ffuf":    true,
-	"nuclei":  true,
-	"nikto":   true,
-	"sqlmap":  true,
-	"hydra":   true,
-	"gobuster": true,
-	"dirb":    true,
-	"zmap":    true,
+	"nmap":        true,
+	"naabu":       true,
+	"masscan":     true,
+	"ffuf":        true,
+	"nuclei":      true,
+	"nikto":       true,
+	"sqlmap":      true,
+	"hydra":       true,
+	"gobuster":    true,
+	"feroxbuster": true,
+	"wfuzz":       true,
+	"dirb":        true,
+	"zmap":        true,
 }
 
 // IsHeavyTool returns true if the named tool is classified as
@@ -95,9 +98,9 @@ type ToolLimiter struct {
 	heavySem chan struct{}
 
 	// mu protects cooldown tracking state.
-	mu             sync.Mutex
-	lastGlobalRun  time.Time            // timestamp of the last tool launch
-	lastToolRun    map[string]time.Time // per-tool last-launch timestamps
+	mu            sync.Mutex
+	lastGlobalRun time.Time            // timestamp of the last tool launch
+	lastToolRun   map[string]time.Time // per-tool last-launch timestamps
 }
 
 // NewToolLimiter creates a limiter from the provided config. If cfg is
@@ -229,11 +232,11 @@ func (tl *ToolLimiter) Acquire(ctx context.Context, toolName string) (release fu
 
 // Stats returns a snapshot of the limiter's current state for diagnostics.
 type LimiterStats struct {
-	ActiveTools     int            `json:"active_tools"`
-	MaxConcurrent   int            `json:"max_concurrent"`
-	ActiveHeavy     int            `json:"active_heavy"`
-	MaxHeavy        int            `json:"max_heavy"`
-	LastToolRuns    map[string]string `json:"last_tool_runs"` // tool → time since last run
+	ActiveTools   int               `json:"active_tools"`
+	MaxConcurrent int               `json:"max_concurrent"`
+	ActiveHeavy   int               `json:"active_heavy"`
+	MaxHeavy      int               `json:"max_heavy"`
+	LastToolRuns  map[string]string `json:"last_tool_runs"` // tool → time since last run
 }
 
 // Stats returns current limiter statistics for the web UI or logging.

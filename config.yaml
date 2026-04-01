@@ -94,6 +94,7 @@ rate_limits:
     heavy_tool_limit: 1        # max concurrent bandwidth-heavy tools (nmap, ffuf, nuclei, etc.)
     per_tool_cooldown_ms:      # per-tool minimum ms between consecutive runs
       nmap: 5000
+      naabu: 5000
       masscan: 10000
       ffuf: 3000
       nuclei: 5000
@@ -297,7 +298,7 @@ intelligence:
 # Sub-agent configuration (Phase 3+ — disabled by default)
 subagent:
   enabled: false
-  max_concurrent_agents: 3
+  max_concurrent_agents: 2
   per_agent_max_iterations: 10
   tool_select_strategy: "llm"
   fallback_to_sequential: true
