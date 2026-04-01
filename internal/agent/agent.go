@@ -236,8 +236,22 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 	log.Printf("[agent] Starting loop for %s (target=%s, mode=%s, max=%d)",
 		sessionID, session.Target, session.Mode, maxIter)
 
-	// Persist session cost to DB on every exit path.
+	// Persist session cost and volatile memory to DB on every exit path.
 	defer a.persistSessionCost(sessionID)
+	defer a.persistMemory(sessionID)
+
+	// Restore volatile state from previous session (if resuming).
+	// Also initialize cost delta baseline from persisted totals so the first
+	// iteration after resume doesn't log an incorrect per-run cost delta.
+	isResuming := false
+	if session.Iteration > 0 {
+		if a.restoreMemory(sessionID) {
+			log.Printf("[agent] Session state restored from iteration %d", session.Iteration)
+		}
+		a.lastCostTotal = session.TotalCost
+		a.lastTokenTotal = session.TotalTokens
+		isResuming = true
+	}
 
 	for {
 		// Check context cancellation.
@@ -270,6 +284,10 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 		}
 		agentCtx.MaxIter = maxIter
 		agentCtx.YieldSummary = a.yieldTracker.YieldSummary()
+		if isResuming {
+			agentCtx.Resuming = true
+			isResuming = false // only flag the first iteration after resume
+		}
 
 		// ── 2. Gap heuristic ───────────────────────────────────────────
 		gap := IdentifyGap(agentCtx, a.registry)
@@ -899,6 +917,93 @@ func (a *Agent) persistSessionCost(sessionID string) {
 	if err := a.store.SetSessionCost(sessionID, costs.TotalCost, costs.TotalTokens); err != nil {
 		log.Printf("[agent] Failed to persist session cost: %v", err)
 	}
+}
+
+// Memory type constants for session_memory table.
+const (
+	memTypeFailures = "failure_tracker"
+	memTypeYield    = "yield_tracker"
+	memTypeActions  = "action_queue"
+)
+
+// persistMemory serializes volatile agent state to the database so it can be
+// restored on session resume. Called via defer alongside persistSessionCost.
+func (a *Agent) persistMemory(sessionID string) {
+	// Failure tracker.
+	if data, err := a.failTracker.MarshalJSON(); err == nil {
+		if err := a.store.SaveMemory(sessionID, memTypeFailures, data); err != nil {
+			log.Printf("[agent] Failed to persist failure tracker: %v", err)
+		}
+	} else {
+		log.Printf("[agent] Failed to marshal failure tracker: %v", err)
+	}
+
+	// Yield tracker.
+	if data, err := a.yieldTracker.MarshalJSON(); err == nil {
+		if err := a.store.SaveMemory(sessionID, memTypeYield, data); err != nil {
+			log.Printf("[agent] Failed to persist yield tracker: %v", err)
+		}
+	} else {
+		log.Printf("[agent] Failed to marshal yield tracker: %v", err)
+	}
+
+	// Action queue (pending discovery pivots).
+	if a.actionQueue.Len() > 0 {
+		if data, err := a.actionQueue.MarshalJSON(); err == nil {
+			if err := a.store.SaveMemory(sessionID, memTypeActions, data); err != nil {
+				log.Printf("[agent] Failed to persist action queue: %v", err)
+			}
+		} else {
+			log.Printf("[agent] Failed to marshal action queue: %v", err)
+		}
+	}
+
+	log.Printf("[agent] Session memory persisted for %s", sessionID)
+}
+
+// restoreMemory loads previously persisted agent state from the database.
+// Non-fatal: if any memory type is missing or corrupt, the agent starts fresh
+// for that component (with a log warning). Returns true if any state was restored.
+func (a *Agent) restoreMemory(sessionID string) bool {
+	restored := false
+
+	// Failure tracker.
+	if data, err := a.store.LoadMemory(sessionID, memTypeFailures); err != nil {
+		log.Printf("[agent] Warning: failed to load failure tracker memory: %v", err)
+	} else if data != nil {
+		if err := a.failTracker.RestoreFrom(data); err != nil {
+			log.Printf("[agent] Warning: corrupt failure tracker memory, starting fresh: %v", err)
+		} else {
+			restored = true
+			log.Printf("[agent] Restored failure tracker state")
+		}
+	}
+
+	// Yield tracker.
+	if data, err := a.store.LoadMemory(sessionID, memTypeYield); err != nil {
+		log.Printf("[agent] Warning: failed to load yield tracker memory: %v", err)
+	} else if data != nil {
+		if err := a.yieldTracker.RestoreFrom(data); err != nil {
+			log.Printf("[agent] Warning: corrupt yield tracker memory, starting fresh: %v", err)
+		} else {
+			restored = true
+			log.Printf("[agent] Restored yield tracker state: %s", a.yieldTracker.ExhaustedSummary())
+		}
+	}
+
+	// Action queue.
+	if data, err := a.store.LoadMemory(sessionID, memTypeActions); err != nil {
+		log.Printf("[agent] Warning: failed to load action queue memory: %v", err)
+	} else if data != nil {
+		if err := a.actionQueue.RestoreFrom(data); err != nil {
+			log.Printf("[agent] Warning: corrupt action queue memory, starting fresh: %v", err)
+		} else {
+			restored = true
+			log.Printf("[agent] Restored action queue with %d pending actions", a.actionQueue.Len())
+		}
+	}
+
+	return restored
 }
 
 // resolveTargetForTool handles smart target resolution for tools:

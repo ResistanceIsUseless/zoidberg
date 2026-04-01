@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -401,4 +402,116 @@ func containsHelper(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+// ── Serialization tests ────────────────────────────────────────────────────
+
+func TestFailureTracker_MarshalRestore(t *testing.T) {
+	ft := newFailureTracker()
+	ft.RecordFailure("nmap", "timeout")
+	ft.RecordFailure("nmap", "timeout")
+	ft.RecordFailure("nmap", "timeout") // blacklisted
+	ft.RecordFailure("subfinder", "dns error")
+
+	data, err := ft.MarshalJSON()
+	if err != nil {
+		t.Fatalf("MarshalJSON: %v", err)
+	}
+
+	// Verify JSON is valid.
+	var raw map[string]interface{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+
+	// Restore into fresh tracker.
+	ft2 := newFailureTracker()
+	if err := ft2.RestoreFrom(data); err != nil {
+		t.Fatalf("RestoreFrom: %v", err)
+	}
+
+	// Verify state.
+	if ft2.GlobalFailureCount() != 4 {
+		t.Errorf("GlobalFailureCount = %d, want 4", ft2.GlobalFailureCount())
+	}
+	if !ft2.IsBlacklisted("nmap") {
+		t.Error("nmap should be blacklisted after restore")
+	}
+	if ft2.IsBlacklisted("subfinder") {
+		t.Error("subfinder should not be blacklisted (only 1 failure)")
+	}
+	if ft2.failures["nmap"].totalFailures != 3 {
+		t.Errorf("nmap totalFailures = %d, want 3", ft2.failures["nmap"].totalFailures)
+	}
+	if ft2.failures["subfinder"].lastError != "dns error" {
+		t.Errorf("subfinder lastError = %q, want 'dns error'", ft2.failures["subfinder"].lastError)
+	}
+}
+
+func TestFailureTracker_RestoreCorruptData(t *testing.T) {
+	ft := newFailureTracker()
+	err := ft.RestoreFrom([]byte("not json"))
+	if err == nil {
+		t.Error("expected error for corrupt data")
+	}
+}
+
+func TestYieldTracker_MarshalRestore(t *testing.T) {
+	yt := newYieldTracker()
+
+	// Build up some yield history and exhaustion.
+	yt.RecordYield("subscope", "domain", 200)
+	yt.RecordYield("subscope", "domain", 8)
+	yt.RecordYield("subscope", "domain", 4)
+	yt.RecordZeroYield("nmap", "port")
+	yt.RecordZeroYield("nmap", "port") // exhausted
+
+	data, err := yt.MarshalJSON()
+	if err != nil {
+		t.Fatalf("MarshalJSON: %v", err)
+	}
+
+	// Restore into fresh tracker.
+	yt2 := newYieldTracker()
+	if err := yt2.RestoreFrom(data); err != nil {
+		t.Fatalf("RestoreFrom: %v", err)
+	}
+
+	// Verify exhaustion state.
+	if !yt2.IsExhausted("nmap", "port") {
+		t.Error("nmap should be exhausted for port gap after restore")
+	}
+	if yt2.IsExhausted("subscope", "domain") {
+		t.Error("subscope should not be exhausted after restore")
+	}
+
+	// Verify yield history is preserved.
+	summary := yt2.YieldSummary()
+	if summary == "" {
+		t.Error("expected non-empty yield summary after restore")
+	}
+	if !contains(summary, "subscope:domain") {
+		t.Errorf("summary should contain subscope:domain, got: %s", summary)
+	}
+}
+
+func TestYieldTracker_RestoreCorruptData(t *testing.T) {
+	yt := newYieldTracker()
+	err := yt.RestoreFrom([]byte("{bad"))
+	if err == nil {
+		t.Error("expected error for corrupt data")
+	}
+}
+
+func TestYieldTracker_RestoreNilMaps(t *testing.T) {
+	// Restore from a valid but empty state — should not panic.
+	yt := newYieldTracker()
+	data := []byte(`{"low_yield_counts":null,"yield_history":null,"exhausted_tools":null,"serialized_at":"2025-01-01T00:00:00Z"}`)
+	if err := yt.RestoreFrom(data); err != nil {
+		t.Fatalf("RestoreFrom: %v", err)
+	}
+	// Should still work with default empty maps.
+	if yt.IsExhausted("anything", "any") {
+		t.Error("nothing should be exhausted after restoring nil state")
+	}
 }

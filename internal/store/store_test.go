@@ -469,3 +469,100 @@ func TestGetSessionCost_NoLLMCalls(t *testing.T) {
 		t.Errorf("tokens = %d, want 0", tokens)
 	}
 }
+
+// ── Session Memory tests ───────────────────────────────────────────────────
+
+func TestSaveAndLoadMemory(t *testing.T) {
+	s := newTestStore(t)
+	id, _ := s.CreateSession("test.com", "recon", "obj")
+
+	original := []byte(`{"failures":{"nmap":{"consecutive_failures":3}},"consecutive_global_failures":3}`)
+	if err := s.SaveMemory(id, "failure_tracker", original); err != nil {
+		t.Fatalf("SaveMemory: %v", err)
+	}
+
+	loaded, err := s.LoadMemory(id, "failure_tracker")
+	if err != nil {
+		t.Fatalf("LoadMemory: %v", err)
+	}
+	if string(loaded) != string(original) {
+		t.Errorf("loaded = %q, want %q", string(loaded), string(original))
+	}
+}
+
+func TestLoadMemory_NotFound(t *testing.T) {
+	s := newTestStore(t)
+	id, _ := s.CreateSession("test.com", "recon", "obj")
+
+	data, err := s.LoadMemory(id, "nonexistent")
+	if err != nil {
+		t.Fatalf("LoadMemory should not error for missing: %v", err)
+	}
+	if data != nil {
+		t.Errorf("expected nil data for missing memory, got %d bytes", len(data))
+	}
+}
+
+func TestSaveMemory_Upsert(t *testing.T) {
+	s := newTestStore(t)
+	id, _ := s.CreateSession("test.com", "recon", "obj")
+
+	// First write.
+	if err := s.SaveMemory(id, "yield_tracker", []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("SaveMemory v1: %v", err)
+	}
+
+	// Overwrite (upsert).
+	if err := s.SaveMemory(id, "yield_tracker", []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("SaveMemory v2: %v", err)
+	}
+
+	loaded, err := s.LoadMemory(id, "yield_tracker")
+	if err != nil {
+		t.Fatalf("LoadMemory: %v", err)
+	}
+	if string(loaded) != `{"v":2}` {
+		t.Errorf("loaded = %q, want %q", string(loaded), `{"v":2}`)
+	}
+}
+
+func TestSaveMemory_MultipleTypes(t *testing.T) {
+	s := newTestStore(t)
+	id, _ := s.CreateSession("test.com", "recon", "obj")
+
+	s.SaveMemory(id, "failure_tracker", []byte(`{"ft":true}`))
+	s.SaveMemory(id, "yield_tracker", []byte(`{"yt":true}`))
+	s.SaveMemory(id, "action_queue", []byte(`[{"objective":"test"}]`))
+
+	ft, _ := s.LoadMemory(id, "failure_tracker")
+	yt, _ := s.LoadMemory(id, "yield_tracker")
+	aq, _ := s.LoadMemory(id, "action_queue")
+
+	if string(ft) != `{"ft":true}` {
+		t.Errorf("failure_tracker = %q", string(ft))
+	}
+	if string(yt) != `{"yt":true}` {
+		t.Errorf("yield_tracker = %q", string(yt))
+	}
+	if string(aq) != `[{"objective":"test"}]` {
+		t.Errorf("action_queue = %q", string(aq))
+	}
+}
+
+func TestDeleteMemory(t *testing.T) {
+	s := newTestStore(t)
+	id, _ := s.CreateSession("test.com", "recon", "obj")
+
+	s.SaveMemory(id, "failure_tracker", []byte(`{"ft":true}`))
+	s.SaveMemory(id, "yield_tracker", []byte(`{"yt":true}`))
+
+	if err := s.DeleteMemory(id); err != nil {
+		t.Fatalf("DeleteMemory: %v", err)
+	}
+
+	ft, _ := s.LoadMemory(id, "failure_tracker")
+	yt, _ := s.LoadMemory(id, "yield_tracker")
+	if ft != nil || yt != nil {
+		t.Errorf("expected nil after delete, got ft=%v, yt=%v", ft, yt)
+	}
+}

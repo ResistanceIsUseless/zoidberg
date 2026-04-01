@@ -118,11 +118,25 @@ Design doc: `docs/PARALLEL_SUBAGENT_DESIGN.md` (v3 — intelligence-first)
 - [x] `logEvents()` updated to use `StatusBar.Println()` and update status bar state on all events
 - [x] Build clean, all tests pass
 
+### Session Resume Memory — Complete
+
+- [x] `session_memory` table added to schema — `(session_id, memory_type, data BLOB)` with zlib compression (`store.go`)
+- [x] `SaveMemory()`, `LoadMemory()`, `DeleteMemory()` methods on Store — upsert via `INSERT OR REPLACE` (`store.go`)
+- [x] `failureTracker.MarshalJSON()` / `RestoreFrom()` — persists failure counts, blacklist timestamps, global failure counter (`recovery.go`)
+- [x] `yieldTracker.MarshalJSON()` / `RestoreFrom()` — persists yield history, low-yield counts, exhausted tools map (`recovery.go`)
+- [x] `ActionQueue.MarshalJSON()` / `RestoreFrom()` — persists pending discovery pivot actions with re-sort on restore (`discovery.go`)
+- [x] `persistMemory()` — serializes all volatile state to DB via defer on every exit path (`agent.go`)
+- [x] `restoreMemory()` — loads state from DB on session resume (iteration > 0), non-fatal on missing/corrupt data (`agent.go`)
+- [x] Cost delta baseline fix — `lastCostTotal` and `lastTokenTotal` initialized from DB on resume so per-run deltas are correct
+- [x] Resume context note — LLM sees "This is a RESUMED session" note on first iteration after resume, preventing tool re-execution
+- [x] `Resuming` field added to `AgentContext` struct (`context.go`)
+- [x] 12 new tests: 3 for failureTracker serialization, 3 for yieldTracker serialization, 3 for ActionQueue serialization, 5 for Store memory CRUD
+- [x] Build clean, all 50 tests pass
+
 ### Deferred
 
 - [ ] Reflection integration (under-specified)
 - [ ] Write queue if SQLite contention observed (conditional on real-world load)
-- [ ] Agent memory persistence for session resume (needs real-world testing)
 
 ### Terminal UI Styling — Complete
 

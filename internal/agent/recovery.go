@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -356,6 +357,111 @@ func (yt *yieldTracker) ExhaustedSummary() string {
 		}
 	}
 	return fmt.Sprintf("%d exhausted: %s", len(parts), fmt.Sprintf("%v", parts))
+}
+
+// ── Serialization for session resume ───────────────────────────────────────
+
+// failureTrackerState is the JSON-serializable snapshot of a failureTracker.
+type failureTrackerState struct {
+	Failures          map[string]*failureStateEntry `json:"failures"`
+	ConsecutiveGlobal int                           `json:"consecutive_global_failures"`
+	SerializedAt      time.Time                     `json:"serialized_at"`
+}
+
+type failureStateEntry struct {
+	ConsecutiveFailures int       `json:"consecutive_failures"`
+	TotalFailures       int       `json:"total_failures"`
+	LastError           string    `json:"last_error"`
+	BlacklistedUntil    time.Time `json:"blacklisted_until,omitempty"`
+}
+
+// MarshalJSON serializes the failureTracker state for persistence.
+func (ft *failureTracker) MarshalJSON() ([]byte, error) {
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+
+	state := failureTrackerState{
+		Failures:          make(map[string]*failureStateEntry),
+		ConsecutiveGlobal: ft.consecutiveGlobalFailures,
+		SerializedAt:      time.Now(),
+	}
+	for name, s := range ft.failures {
+		state.Failures[name] = &failureStateEntry{
+			ConsecutiveFailures: s.consecutiveFailures,
+			TotalFailures:       s.totalFailures,
+			LastError:           s.lastError,
+			BlacklistedUntil:    s.blacklistedUntil,
+		}
+	}
+	return json.Marshal(state)
+}
+
+// RestoreFrom deserializes a failureTracker snapshot. Blacklist TTLs are
+// preserved as absolute timestamps — expired ones are automatically cleared
+// by IsBlacklisted() on next check.
+func (ft *failureTracker) RestoreFrom(data []byte) error {
+	var state failureTrackerState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return fmt.Errorf("unmarshal failure tracker: %w", err)
+	}
+
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+
+	ft.consecutiveGlobalFailures = state.ConsecutiveGlobal
+	for name, entry := range state.Failures {
+		ft.failures[name] = &toolFailureState{
+			consecutiveFailures: entry.ConsecutiveFailures,
+			totalFailures:       entry.TotalFailures,
+			lastError:           entry.LastError,
+			blacklistedUntil:    entry.BlacklistedUntil,
+		}
+	}
+	return nil
+}
+
+// yieldTrackerState is the JSON-serializable snapshot of a yieldTracker.
+type yieldTrackerState struct {
+	LowYieldCounts map[string]int             `json:"low_yield_counts"`
+	YieldHistory   map[string][]int           `json:"yield_history"`
+	ExhaustedTools map[string]map[string]bool `json:"exhausted_tools"`
+	SerializedAt   time.Time                  `json:"serialized_at"`
+}
+
+// MarshalJSON serializes the yieldTracker state for persistence.
+func (yt *yieldTracker) MarshalJSON() ([]byte, error) {
+	yt.mu.Lock()
+	defer yt.mu.Unlock()
+
+	state := yieldTrackerState{
+		LowYieldCounts: yt.lowYieldCounts,
+		YieldHistory:   yt.yieldHistory,
+		ExhaustedTools: yt.exhaustedTools,
+		SerializedAt:   time.Now(),
+	}
+	return json.Marshal(state)
+}
+
+// RestoreFrom deserializes a yieldTracker snapshot.
+func (yt *yieldTracker) RestoreFrom(data []byte) error {
+	var state yieldTrackerState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return fmt.Errorf("unmarshal yield tracker: %w", err)
+	}
+
+	yt.mu.Lock()
+	defer yt.mu.Unlock()
+
+	if state.LowYieldCounts != nil {
+		yt.lowYieldCounts = state.LowYieldCounts
+	}
+	if state.YieldHistory != nil {
+		yt.yieldHistory = state.YieldHistory
+	}
+	if state.ExhaustedTools != nil {
+		yt.exhaustedTools = state.ExhaustedTools
+	}
+	return nil
 }
 
 // ClassifyError analyzes a tool RunResult and categorizes the error for recovery.

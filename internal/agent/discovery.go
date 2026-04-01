@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"sort"
@@ -116,6 +117,29 @@ func (q *ActionQueue) Clear() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.actions = q.actions[:0]
+}
+
+// MarshalJSON serializes the action queue for persistence.
+func (q *ActionQueue) MarshalJSON() ([]byte, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return json.Marshal(q.actions)
+}
+
+// RestoreFrom deserializes an action queue snapshot.
+func (q *ActionQueue) RestoreFrom(data []byte) error {
+	var actions []ActionSuggestion
+	if err := json.Unmarshal(data, &actions); err != nil {
+		return fmt.Errorf("unmarshal action queue: %w", err)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.actions = actions
+	// Re-sort by priority in case serialization order changed.
+	sort.Slice(q.actions, func(i, j int) bool {
+		return q.actions[i].Priority < q.actions[j].Priority
+	})
+	return nil
 }
 
 // ── Discovery Engine ───────────────────────────────────────────────────────

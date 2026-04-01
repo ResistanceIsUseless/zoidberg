@@ -181,6 +181,14 @@ func (s *Store) migrate() error {
 		purpose           TEXT,
 		created_at        DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
+
+	CREATE TABLE IF NOT EXISTS session_memory (
+		session_id   TEXT NOT NULL REFERENCES sessions(id),
+		memory_type  TEXT NOT NULL,
+		data         BLOB NOT NULL,
+		updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY (session_id, memory_type)
+	);
 	`
 	_, err := s.db.Exec(schema)
 	if err != nil {
@@ -663,6 +671,57 @@ func (s *Store) GetLLMCalls(sessionID string) ([]LLMCall, error) {
 		calls = append(calls, c)
 	}
 	return calls, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// Session Memory (for resume persistence)
+// ---------------------------------------------------------------------------
+
+// SaveMemory stores a serialized memory blob for a session.
+// Uses INSERT OR REPLACE to upsert — each (session_id, memory_type) has one row.
+func (s *Store) SaveMemory(sessionID, memoryType string, data []byte) error {
+	compressed, err := compressBytes(data)
+	if err != nil {
+		return fmt.Errorf("compress memory %s: %w", memoryType, err)
+	}
+	_, err = s.db.Exec(
+		`INSERT OR REPLACE INTO session_memory (session_id, memory_type, data, updated_at)
+		 VALUES (?, ?, ?, CURRENT_TIMESTAMP)`,
+		sessionID, memoryType, compressed,
+	)
+	if err != nil {
+		return fmt.Errorf("save memory %s: %w", memoryType, err)
+	}
+	return nil
+}
+
+// LoadMemory retrieves a serialized memory blob for a session.
+// Returns nil, nil if no memory of that type exists (not an error — just a fresh session).
+func (s *Store) LoadMemory(sessionID, memoryType string) ([]byte, error) {
+	var compressed []byte
+	err := s.db.QueryRow(
+		`SELECT data FROM session_memory WHERE session_id = ? AND memory_type = ?`,
+		sessionID, memoryType,
+	).Scan(&compressed)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load memory %s: %w", memoryType, err)
+	}
+	data, err := decompressBytes(compressed)
+	if err != nil {
+		return nil, fmt.Errorf("decompress memory %s: %w", memoryType, err)
+	}
+	return data, nil
+}
+
+// DeleteMemory removes all memory for a session (called on session completion).
+func (s *Store) DeleteMemory(sessionID string) error {
+	_, err := s.db.Exec(
+		`DELETE FROM session_memory WHERE session_id = ?`, sessionID,
+	)
+	return err
 }
 
 // ---------------------------------------------------------------------------

@@ -23,6 +23,7 @@ type AgentContext struct {
 	Objective string
 	Iteration int
 	MaxIter   int
+	Resuming  bool // true if this is a resumed session (restored from previous run)
 
 	EntityCounts   map[string]int           // entity_type → count
 	NotableItems   map[string][]NotableItem // entity_type → top N items
@@ -269,7 +270,11 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 	if ac.MaxIter > 0 {
 		fmt.Fprintf(&b, " of %d", ac.MaxIter)
 	}
-	b.WriteString("\n\n")
+	b.WriteString("\n")
+	if ac.Resuming {
+		b.WriteString("NOTE: This is a RESUMED session. Previous tool runs and findings are preserved above. Do NOT repeat tools that already ran successfully — build on existing results.\n")
+	}
+	b.WriteString("\n")
 
 	// --- Mode strategy ---
 	fmt.Fprintf(&b, "%s\n\n", modeStrategy(ac.Mode))
