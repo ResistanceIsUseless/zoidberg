@@ -25,6 +25,20 @@ produces:
 
 tags: [web, crawl, recon]
 
+presets:
+  quick:
+    flags: "-d 2 -jc -json -silent"
+    description: "Shallow crawl (depth 2) — fast surface-level endpoint discovery"
+  full:
+    flags: "-d 5 -jc -json -silent -ef png,jpg,gif,svg,css,woff,woff2,ttf,ico"
+    description: "Deep crawl (depth 5) with static asset filtering"
+  js:
+    flags: "-d 3 -jc -json -silent -em js,json"
+    description: "JavaScript-focused crawl — extracts JS files and JSON endpoints"
+  aggressive:
+    flags: "-d 5 -jc -json -silent -c 20 -rl 300 -ef png,jpg,gif,svg,css,woff,woff2,ttf,ico"
+    description: "Aggressive crawl — higher concurrency (20) and rate limit (300/s)"
+
 # Parsing configuration
 parsing:
   format: "jsonl"

@@ -35,7 +35,7 @@ func TestFormatToolSelect_Basic(t *testing.T) {
 	}
 
 	available := []tools.ToolSummary{
-		{Name: "nmap", Description: "Port scanner"},
+		{Name: "nmap", Description: "Port scanner", AcceptsArgs: []string{"flags", "ports", "target"}},
 	}
 
 	output := ctx.FormatToolSelect(gap, available)

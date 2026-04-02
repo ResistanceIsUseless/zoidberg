@@ -556,17 +556,17 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 	}
 
 	// --- All available tools (LLM can pick any of them) ---
+	// Use the filtered availableTools list — blacklisted and exhausted tools
+	// are excluded so the LLM never sees tools it can't use.
 	b.WriteString("All available tools:\n")
-	for _, t := range ac.ToolIndex {
-		// Tool name + description
-		fmt.Fprintf(&b, "  %s — %s\n", t.Name, t.Description)
-		// Show accepted args so LLM knows what parameters are valid
+	for _, ts := range availableTools {
+		fmt.Fprintf(&b, "  %s — %s\n", ts.Name, ts.Description)
 		var details []string
-		if len(t.AcceptsArgs) > 0 {
-			details = append(details, fmt.Sprintf("args: %s", strings.Join(t.AcceptsArgs, ", ")))
+		if len(ts.AcceptsArgs) > 0 {
+			details = append(details, fmt.Sprintf("args: %s", strings.Join(ts.AcceptsArgs, ", ")))
 		}
-		if len(t.Presets) > 0 {
-			details = append(details, fmt.Sprintf("presets: %s", strings.Join(t.Presets, ", ")))
+		if len(ts.Presets) > 0 {
+			details = append(details, fmt.Sprintf("presets: %s", strings.Join(ts.Presets, ", ")))
 		}
 		if len(details) > 0 {
 			fmt.Fprintf(&b, "    [%s]\n", strings.Join(details, " | "))
@@ -576,7 +576,8 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 
 	// --- Instruction ---
 	b.WriteString("Decide the single best next action given the situation above.\n")
-	b.WriteString("You may choose any tool — you are not limited to the suggested gap.\n")
+	b.WriteString("You may choose any tool from the list above — you are not limited to the suggested gap.\n")
+	b.WriteString("You MUST choose a tool from the list above. Do NOT invent or use tools not listed.\n")
 	b.WriteString("IMPORTANT RULES:\n")
 	b.WriteString("- Only use 'preset' OR 'flags', not both. Presets already include the right flags.\n")
 	b.WriteString("- Only pass args listed in the tool's [args: ...]. Do NOT mix flags between tools.\n")

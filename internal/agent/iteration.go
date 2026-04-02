@@ -49,7 +49,7 @@ func (a *Agent) executeIteration(
 
 		// Penalise hallucination lightly; count real failures toward abort.
 		if isHallucination(err) {
-			a.failTracker.RecordFailure("_llm_hallucination_"+gap.GapType, err.Error())
+			a.failTracker.RecordFailure("_llm_hallucination", err.Error())
 		} else {
 			a.failTracker.RecordFailure("_llm_select", err.Error())
 		}
@@ -110,6 +110,21 @@ func (a *Agent) executeIteration(
 
 	// Smart target resolution (IP/endpoint substitution from findings).
 	a.resolveTargetForTool(sessionID, manifest, decision.Args)
+
+	// Block subdomain enumeration tools from running against IP addresses
+	// or CIDRs — they produce garbage results (e.g., subscope against 192.168.0.1
+	// "discovers" nonsense like "192stripe.168.0.1").
+	if isSubdomainTool(manifest) {
+		target := decision.Args["target"]
+		if looksLikeIP(target) || strings.Contains(target, "/") {
+			reason := fmt.Sprintf("%s requires a domain target, not an IP/CIDR (%s)", decision.Tool, target)
+			a.emit("error", EventError{Tool: decision.Tool, Message: reason})
+			a.failTracker.RecordFailure(decision.Tool, "ip_target_blocked")
+			result.Skipped = true
+			result.SkipReason = reason
+			return result
+		}
+	}
 
 	// ── 4. Execute tool (with optional target splitting) ──────────────
 	// If the manifest has splitting enabled and the target is large enough,

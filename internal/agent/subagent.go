@@ -437,6 +437,21 @@ func (sa *SubAgent) Run() error {
 			}
 		}
 
+		// Block subdomain tools from running against IP/CIDR targets.
+		if isSubdomainTool(manifest) {
+			target := decision.Args["target"]
+			if looksLikeIP(target) || strings.Contains(target, "/") {
+				sa.failTracker.RecordFailure(decision.Tool, "ip_target_blocked")
+				sa.memory.ToolHistory = append(sa.memory.ToolHistory, ToolHistoryEntry{
+					Turn:  sa.turnCount,
+					Tool:  decision.Tool,
+					Args:  fmt.Sprintf("%v", decision.Args),
+					Error: "subdomain tool blocked: target is IP/CIDR",
+				})
+				continue
+			}
+		}
+
 		start := time.Now()
 		runResult := sa.coordinator.executeToolWithRetry(sa.ctx, sa.sessionID, manifest, decision)
 		duration := time.Since(start)

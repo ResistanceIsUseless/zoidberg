@@ -22,6 +22,14 @@ produces:
 
 tags: [recon, passive, web, historical]
 
+presets:
+  quick:
+    flags: ""
+    description: "Standard Wayback Machine URL fetch"
+  full:
+    flags: "-dates"
+    description: "Include timestamps for each URL"
+
 parsing:
   format: "lines"
 

@@ -264,6 +264,16 @@ func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
 			})
 		}
 
+		// Global circuit breaker — stop burning iterations on repeated failures.
+		if mainAgent.failTracker.GlobalFailureCount() >= 5 {
+			reason := "5 consecutive tool failures — aborting to prevent waste"
+			c.emitEvent("error", EventError{Message: reason})
+			c.emitEvent("done", EventDone{Reason: reason, Iterations: iter})
+			c.store.UpdateSessionStatus(sessionID, "failed")
+			log.Printf("[coordinator] %s", reason)
+			break
+		}
+
 		// Check for reactive gaps (signal-derived entity types with no coverage).
 		if c.config.SubAgent.Enabled {
 			c.checkAndSpawnSubAgents(ctx, sessionID, agentCtx)
