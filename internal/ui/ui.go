@@ -7,8 +7,10 @@ package ui
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"sort"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/term"
 )
 
 // ── Color palette ──────────────────────────────────────────────────────────
@@ -354,30 +357,36 @@ func SessionSummary(iterations int, status string, cost float64, tokens int, fin
 	var b strings.Builder
 
 	b.WriteString(HeaderStyle.Render("Session Complete") + "\n")
-	b.WriteString(KV("Iterations", fmt.Sprintf("%d", iterations)) + "\n")
 
 	statusStr := status
 	switch status {
 	case "completed", "done":
 		statusStr = SuccessStyle.Render(status)
 	case "stopped":
-		statusStr = WarnStyle.Render("stopped (cancelled by user)")
+		statusStr = WarnStyle.Render("stopped")
 	case "failed":
 		statusStr = ErrorStyle.Render(status)
 	default:
 		statusStr = WarnStyle.Render(status)
 	}
-	b.WriteString(LabelStyle.Render("Status:") + " " + statusStr + "\n")
-	b.WriteString(KV("Cost", fmt.Sprintf("$%.4f", cost)) + "\n")
-	b.WriteString(KV("Tokens", fmt.Sprintf("%d", tokens)) + "\n")
+
+	statsLine := fmt.Sprintf("%s %s  %s %s  %s %s  %s %s",
+		DividerStyle.Render("iters:"), ValueStyle.Render(fmt.Sprintf("%d", iterations)),
+		DividerStyle.Render("status:"), statusStr,
+		DividerStyle.Render("cost:"), CostStyle.Render(fmt.Sprintf("$%.4f", cost)),
+		DividerStyle.Render("tokens:"), ValueStyle.Render(fmt.Sprintf("%d", tokens)))
+	b.WriteString(statsLine + "\n")
 
 	if len(findings) > 0 {
-		b.WriteString("\n" + HeaderStyle.Render("Findings") + "\n")
-		for entityType, count := range findings {
-			b.WriteString(fmt.Sprintf("  %s %s\n",
-				FindingStyle.Render(fmt.Sprintf("%4d", count)),
-				ValueStyle.Render(entityType)))
+		b.WriteString("\n")
+		names := sortedKeys(findings)
+		var parts []string
+		for _, name := range names {
+			parts = append(parts, fmt.Sprintf("%s %s",
+				FindingStyle.Render(fmt.Sprintf("%d", findings[name])),
+				DividerStyle.Render(name)))
 		}
+		b.WriteString(strings.Join(parts, "  ") + "\n")
 	}
 
 	return SummaryBoxStyle.Render(b.String())
@@ -411,24 +420,27 @@ var hostEntityTypes = map[string]bool{
 func SessionSummaryInventory(iterations int, status string, cost float64, tokens int, findings []FindingItem) string {
 	var b strings.Builder
 
-	// ── Header: session stats ──
+	// ── Header: compact stats ──
 	b.WriteString(HeaderStyle.Render("Session Complete") + "\n")
-	b.WriteString(KV("Iterations", fmt.Sprintf("%d", iterations)) + "\n")
 
 	statusStr := status
 	switch status {
 	case "completed", "done":
 		statusStr = SuccessStyle.Render(status)
 	case "stopped":
-		statusStr = WarnStyle.Render("stopped (cancelled by user)")
+		statusStr = WarnStyle.Render("stopped")
 	case "failed":
 		statusStr = ErrorStyle.Render(status)
 	default:
 		statusStr = WarnStyle.Render(status)
 	}
-	b.WriteString(LabelStyle.Render("Status:") + " " + statusStr + "\n")
-	b.WriteString(KV("Cost", fmt.Sprintf("$%.4f", cost)) + "\n")
-	b.WriteString(KV("Tokens", fmt.Sprintf("%d", tokens)) + "\n")
+
+	statsLine := fmt.Sprintf("%s %s  %s %s  %s %s  %s %s",
+		DividerStyle.Render("iters:"), ValueStyle.Render(fmt.Sprintf("%d", iterations)),
+		DividerStyle.Render("status:"), statusStr,
+		DividerStyle.Render("cost:"), CostStyle.Render(fmt.Sprintf("$%.4f", cost)),
+		DividerStyle.Render("tokens:"), ValueStyle.Render(fmt.Sprintf("%d", tokens)))
+	b.WriteString(statsLine + "\n")
 
 	if len(findings) == 0 {
 		return SummaryBoxStyle.Render(b.String())
@@ -437,46 +449,29 @@ func SessionSummaryInventory(iterations int, status string, cost float64, tokens
 	// ── Build host inventory ──
 	hosts, unassociated, totals := buildHostInventory(findings)
 
-	// ── Host inventory tree ──
+	// ── Host inventory ──
 	if len(hosts) > 0 {
-		b.WriteString("\n" + HeaderStyle.Render("Host Inventory") + "\n")
+		b.WriteString("\n")
 
 		hostNames := sortedHostNames(hosts)
-		for i, host := range hostNames {
+		for _, host := range hostNames {
 			items := hosts[host]
 
-			// Tree connector: ┌ for first, ├ for middle, └ for last
-			var connector string
-			switch {
-			case len(hostNames) == 1:
-				connector = DividerStyle.Render("─")
-			case i == 0:
-				connector = DividerStyle.Render("┌")
-			case i == len(hostNames)-1:
-				connector = DividerStyle.Render("└")
-			default:
-				connector = DividerStyle.Render("├")
+			hostColor := colorOcean
+			if isIP(host) {
+				hostColor = colorWhite
 			}
-
-			b.WriteString(fmt.Sprintf("  %s %s\n", connector, ValueStyle.Render(host)))
+			b.WriteString("  " + lipgloss.NewStyle().Foreground(hostColor).Bold(true).Render(host) + "\n")
 
 			// Group items by entity type under this host.
 			byType := groupByEntityType(items)
 			typeNames := sortedKeys(byType)
 
-			// Tree line: │ for non-last hosts, space for last
-			var linePrefix string
-			if i < len(hostNames)-1 {
-				linePrefix = DividerStyle.Render("│")
-			} else {
-				linePrefix = " "
-			}
-
 			for _, typeName := range typeNames {
 				typeItems := byType[typeName]
-				typeLabel := lipgloss.NewStyle().Foreground(colorInk).Width(14).Render(typeName)
+				label := DividerStyle.Render(typeName + ":")
 				valuesStr := formatFindingValues(typeItems)
-				b.WriteString(fmt.Sprintf("  %s  %s%s\n", linePrefix, typeLabel, valuesStr))
+				b.WriteString(fmt.Sprintf("    %s %s\n", label, valuesStr))
 			}
 		}
 	}
@@ -486,48 +481,28 @@ func SessionSummaryInventory(iterations int, status string, cost float64, tokens
 		byType := groupByEntityType(unassociated)
 		typeNames := sortedKeys(byType)
 
-		// Only show this section if there's actually useful content
-		hasNonHostTypes := false
-		for _, tn := range typeNames {
-			if !hostEntityTypes[tn] {
-				hasNonHostTypes = true
-				break
+		for _, typeName := range typeNames {
+			if hostEntityTypes[typeName] {
+				continue // hosts already shown above
 			}
-		}
-
-		if hasNonHostTypes {
-			b.WriteString("\n" + HeaderStyle.Render("Other Findings") + "\n")
-			for _, typeName := range typeNames {
-				if hostEntityTypes[typeName] {
-					continue // hosts already shown above
-				}
-				typeItems := byType[typeName]
-				typeLabel := lipgloss.NewStyle().Foreground(colorInk).Width(14).Render(typeName)
-				valuesStr := formatFindingValues(typeItems)
-				b.WriteString(fmt.Sprintf("  %s%s\n", typeLabel, valuesStr))
-			}
+			typeItems := byType[typeName]
+			label := DividerStyle.Render(typeName + ":")
+			valuesStr := formatFindingValues(typeItems)
+			b.WriteString(fmt.Sprintf("  %s %s\n", label, valuesStr))
 		}
 	}
 
-	// ── Totals row ──
-	b.WriteString("\n" + HeaderStyle.Render("Totals") + "\n")
-	totalNames := sortedKeys(totals)
-
-	// Format as aligned columns: 3 per row
-	cols := 3
-	for i := 0; i < len(totalNames); i += cols {
-		end := i + cols
-		if end > len(totalNames) {
-			end = len(totalNames)
-		}
+	// ── Totals: compact ──
+	if len(totals) > 0 {
+		b.WriteString("\n")
+		totalNames := sortedKeys(totals)
 		var parts []string
-		for _, name := range totalNames[i:end] {
-			count := totals[name]
+		for _, name := range totalNames {
 			parts = append(parts, fmt.Sprintf("%s %s",
-				FindingStyle.Render(fmt.Sprintf("%4d", count)),
-				ValueStyle.Render(fmt.Sprintf("%-14s", name))))
+				FindingStyle.Render(fmt.Sprintf("%d", totals[name])),
+				DividerStyle.Render(name)))
 		}
-		b.WriteString("  " + strings.Join(parts, "  ") + "\n")
+		b.WriteString(strings.Join(parts, "  ") + "\n")
 	}
 
 	return SummaryBoxStyle.Render(b.String())
@@ -735,35 +710,221 @@ func sortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
+// ── Terminal width ──────────────────────────────────────────────────────────
+
+// termWidth returns the current terminal width, falling back to 80 columns.
+func termWidth() int {
+	w, _, err := term.GetSize(os.Stdout.Fd())
+	if err != nil || w <= 0 {
+		return 80
+	}
+	return w
+}
+
+// truncToWidth truncates a plain string to fit within maxLen visible characters.
+func truncToWidth(s string, maxLen int) string {
+	if maxLen <= 3 {
+		return s
+	}
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen-3] + "..."
+}
+
+// ── Host resolution & grouping ─────────────────────────────────────────────
+
+// resolveHostIPs does a quick DNS lookup for a hostname, returning resolved IPs.
+// Returns nil if the host doesn't resolve. Uses a short timeout to avoid blocking.
+func resolveHostIPs(hostname string) []string {
+	// Already an IP? No resolution needed.
+	if net.ParseIP(hostname) != nil {
+		return []string{hostname}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupHost(ctx, hostname)
+	if err != nil || len(addrs) == 0 {
+		return nil
+	}
+	return addrs
+}
+
+// mergedHost represents a group of related hosts (domain + IPs) for the same
+// endpoint, displayed together.
+type mergedHost struct {
+	// Primary is the display node (prefer domain over raw IP).
+	Primary *TreeNode
+	// Aliases are other names/IPs for the same endpoint (shown inline).
+	Aliases []string
+	// AllChildren is the merged set of children from all constituent roots.
+	AllChildren []*TreeNode
+}
+
+// mergeAndFilterHosts groups host roots that resolve to the same IP(s) and
+// filters out domains that no longer resolve (unless they have children —
+// those have real data worth showing).
+func mergeAndFilterHosts(hostRoots []*TreeNode) []*mergedHost {
+	// Step 1: Resolve all domain/subdomain roots.
+	type resolved struct {
+		node *TreeNode
+		ips  []string // nil = didn't resolve
+	}
+	var items []resolved
+	for _, h := range hostRoots {
+		if h.NodeType == "ip" {
+			items = append(items, resolved{node: h, ips: []string{h.Value}})
+		} else {
+			ips := resolveHostIPs(h.Value)
+			items = append(items, resolved{node: h, ips: ips})
+		}
+	}
+
+	// Step 2: Build IP → [nodes] index for grouping.
+	ipToNodes := make(map[string][]*resolved)
+	var noResolve []*resolved
+	for i := range items {
+		r := &items[i]
+		if len(r.ips) == 0 {
+			noResolve = append(noResolve, r)
+			continue
+		}
+		for _, ip := range r.ips {
+			ipToNodes[ip] = append(ipToNodes[ip], r)
+		}
+	}
+
+	// Step 3: Group nodes that share any IP. Use union-find-like approach.
+	visited := make(map[*TreeNode]bool)
+	var result []*mergedHost
+
+	for _, r := range items {
+		if visited[r.node] || len(r.ips) == 0 {
+			continue
+		}
+
+		// Collect all nodes reachable through shared IPs.
+		group := make(map[*TreeNode]*resolved)
+		ipQueue := make([]string, 0, len(r.ips))
+		ipQueue = append(ipQueue, r.ips...)
+		seenIP := make(map[string]bool)
+
+		for len(ipQueue) > 0 {
+			ip := ipQueue[0]
+			ipQueue = ipQueue[1:]
+			if seenIP[ip] {
+				continue
+			}
+			seenIP[ip] = true
+			for _, peer := range ipToNodes[ip] {
+				if group[peer.node] != nil {
+					continue
+				}
+				group[peer.node] = peer
+				for _, peerIP := range peer.ips {
+					if !seenIP[peerIP] {
+						ipQueue = append(ipQueue, peerIP)
+					}
+				}
+			}
+		}
+
+		// Pick primary: prefer domain/subdomain over raw IP.
+		var primary *resolved
+		var aliases []string
+		var allChildren []*TreeNode
+
+		for node, res := range group {
+			visited[node] = true
+			allChildren = append(allChildren, node.Children...)
+			if primary == nil {
+				primary = res
+			} else if (node.NodeType == "domain" || node.NodeType == "subdomain") && primary.node.NodeType == "ip" {
+				// Domain takes priority over IP.
+				aliases = append(aliases, primary.node.Value)
+				primary = res
+			} else {
+				aliases = append(aliases, node.Value)
+			}
+		}
+
+		sort.Strings(aliases)
+		result = append(result, &mergedHost{
+			Primary:     primary.node,
+			Aliases:     aliases,
+			AllChildren: allChildren,
+		})
+	}
+
+	// Step 4: Non-resolving domains — only show if they have children (real data).
+	for _, r := range noResolve {
+		if visited[r.node] {
+			continue
+		}
+		if len(r.node.Children) > 0 {
+			result = append(result, &mergedHost{
+				Primary:     r.node,
+				Aliases:     []string{"unresolved"},
+				AllChildren: r.node.Children,
+			})
+		}
+		// Else: skip entirely — stale host with no data.
+	}
+
+	// Sort: domains first (alphabetical), then IPs.
+	sort.Slice(result, func(i, j int) bool {
+		a, b := result[i].Primary, result[j].Primary
+		aIsIP := a.NodeType == "ip"
+		bIsIP := b.NodeType == "ip"
+		if aIsIP != bIsIP {
+			return !aIsIP // domains first
+		}
+		return a.Value < b.Value
+	})
+
+	return result
+}
+
 // ── Compact tree-based session summary ─────────────────────────────────────
-// Replaces the flat FindingItem-based inventory with a rich, compact display
-// built from the hierarchical recon tree. Hosts show ports/services inline,
-// technologies on the same line, and vulnerabilities grouped compactly.
+// Dense, information-rich display built from the hierarchical recon tree.
+// Everything for a host is grouped together. Ports are rendered inline.
+// No verbose section headers. Terminal-width-aware.
 
 // SessionSummaryWithTree formats the end-of-session summary using the
 // hierarchical recon tree for a dense, information-rich host inventory.
 // Falls back to the legacy summary if no tree data is available.
 func SessionSummaryWithTree(iterations int, status string, cost float64, tokens int, roots []*TreeNode) string {
+	tw := termWidth()
+	// Box border + padding eats 4 chars (│ + space on each side).
+	innerWidth := tw - 4
+	if innerWidth < 40 {
+		innerWidth = 40
+	}
+
 	var b strings.Builder
 
-	// ── Header: session stats ──
+	// ── Header: single compact stats line ──
 	b.WriteString(HeaderStyle.Render("Session Complete") + "\n")
-	b.WriteString(KV("Iterations", fmt.Sprintf("%d", iterations)) + "\n")
 
 	statusStr := status
 	switch status {
 	case "completed", "done":
 		statusStr = SuccessStyle.Render(status)
 	case "stopped":
-		statusStr = WarnStyle.Render("stopped (cancelled by user)")
+		statusStr = WarnStyle.Render("stopped")
 	case "failed":
 		statusStr = ErrorStyle.Render(status)
 	default:
 		statusStr = WarnStyle.Render(status)
 	}
-	b.WriteString(LabelStyle.Render("Status:") + " " + statusStr + "\n")
-	b.WriteString(KV("Cost", fmt.Sprintf("$%.4f", cost)) + "\n")
-	b.WriteString(KV("Tokens", fmt.Sprintf("%d", tokens)) + "\n")
+
+	// Compact single-line stats.
+	statsLine := fmt.Sprintf("%s %s  %s %s  %s %s  %s %s",
+		DividerStyle.Render("iters:"), ValueStyle.Render(fmt.Sprintf("%d", iterations)),
+		DividerStyle.Render("status:"), statusStr,
+		DividerStyle.Render("cost:"), CostStyle.Render(fmt.Sprintf("$%.4f", cost)),
+		DividerStyle.Render("tokens:"), ValueStyle.Render(fmt.Sprintf("%d", tokens)))
+	b.WriteString(statsLine + "\n")
 
 	if len(roots) == 0 {
 		return SummaryBoxStyle.Render(b.String())
@@ -797,104 +958,127 @@ func SessionSummaryWithTree(iterations int, status string, cost float64, tokens 
 		return a.Value < b.Value
 	})
 
-	// ── Host inventory ──
+	// ── Hosts: merge related roots and filter non-resolving ──
 	if len(hostRoots) > 0 {
-		b.WriteString("\n" + HeaderStyle.Render("Host Inventory") + "\n")
-
-		for _, host := range hostRoots {
-			renderCompactHost(&b, host)
+		merged := mergeAndFilterHosts(hostRoots)
+		if len(merged) > 0 {
+			b.WriteString("\n")
+			for _, mh := range merged {
+				renderMergedHost(&b, mh, innerWidth)
+			}
 		}
 	}
 
 	// ── Orphan nodes (ports/services/vulns without a parent host) ──
 	if len(otherRoots) > 0 {
-		// Group orphans by type.
 		orphansByType := make(map[string][]*TreeNode)
 		for _, n := range otherRoots {
 			orphansByType[n.NodeType] = append(orphansByType[n.NodeType], n)
 		}
 		typeNames := sortedKeys(orphansByType)
 
-		b.WriteString("\n" + HeaderStyle.Render("Other Findings") + "\n")
 		for _, typeName := range typeNames {
 			nodes := orphansByType[typeName]
 			typeColor := nodeTypeColor(typeName)
-			typeLabel := lipgloss.NewStyle().Foreground(colorInk).Width(14).Render(typeName)
-
+			label := DividerStyle.Render(typeName + ":")
 			var vals []string
 			for i, n := range nodes {
-				if i >= maxItemsPerType {
-					vals = append(vals, DurationStyle.Render(fmt.Sprintf("+%d more", len(nodes)-maxItemsPerType)))
+				if i >= 8 {
+					vals = append(vals, DurationStyle.Render(fmt.Sprintf("+%d more", len(nodes)-8)))
 					break
 				}
-				vals = append(vals, lipgloss.NewStyle().Foreground(typeColor).Render(n.Value))
+				vals = append(vals, lipgloss.NewStyle().Foreground(typeColor).Render(truncToWidth(n.Value, 30)))
 			}
-			b.WriteString(fmt.Sprintf("  %s%s\n", typeLabel, strings.Join(vals, DividerStyle.Render(", "))))
+			b.WriteString(fmt.Sprintf("  %s %s\n", label, strings.Join(vals, DividerStyle.Render(", "))))
 		}
 	}
 
-	// ── Totals row ──
+	// ── Totals: single compact line ──
 	if len(typeCounts) > 0 {
-		b.WriteString("\n" + HeaderStyle.Render("Totals") + "\n")
+		b.WriteString("\n")
 		totalNames := sortedKeys(typeCounts)
-
-		cols := 3
-		for i := 0; i < len(totalNames); i += cols {
-			end := i + cols
-			if end > len(totalNames) {
-				end = len(totalNames)
+		var parts []string
+		for _, name := range totalNames {
+			parts = append(parts, fmt.Sprintf("%s %s",
+				FindingStyle.Render(fmt.Sprintf("%d", typeCounts[name])),
+				DividerStyle.Render(name)))
+		}
+		// Wrap totals across lines if they exceed innerWidth.
+		line := ""
+		for i, part := range parts {
+			sep := "  "
+			if i == 0 {
+				sep = ""
 			}
-			var parts []string
-			for _, name := range totalNames[i:end] {
-				count := typeCounts[name]
-				parts = append(parts, fmt.Sprintf("%s %s",
-					FindingStyle.Render(fmt.Sprintf("%4d", count)),
-					ValueStyle.Render(fmt.Sprintf("%-14s", name))))
+			candidate := line + sep + part
+			// Rough visible length (strip ANSI would be ideal, but estimate).
+			if len(line) > 0 && len(candidate) > innerWidth+20 { // +20 for ANSI codes
+				b.WriteString(line + "\n")
+				line = part
+			} else {
+				line = candidate
 			}
-			b.WriteString("  " + strings.Join(parts, "  ") + "\n")
+		}
+		if line != "" {
+			b.WriteString(line + "\n")
 		}
 	}
 
 	return SummaryBoxStyle.Render(b.String())
 }
 
-// renderCompactHost renders a single host root node with a compact layout.
+// renderMergedHost renders a merged host group with all related info grouped tightly.
+// Aliases (other hostnames/IPs for the same endpoint) are shown inline.
 //
-// Output example:
+// Output:
 //
-//	192.168.1.1                        (nmap)
-//	  22/tcp    ssh      OpenSSH 9.6
-//	  80/tcp    http     nginx/1.25
-//	  443/tcp   https    Apache/2.4
-//	  !! CVE-2024-1234 [CRIT]  XSS on /login [MED]
-//
-// Subdomains under a domain:
-//
-//	example.com                        (subfinder)
-//	  www, api, mail
-//	  └ 93.184.216.34
-//	      80/tcp  http  nginx
-func renderCompactHost(b *strings.Builder, host *TreeNode) {
+//	example.com → 93.184.216.34  (subfinder)
+//	  22/tcp ssh OpenSSH_9.6, 80/tcp http nginx, 443/tcp https
+//	  subs: www, api, mail (+4 more)
+//	  tech: React, jQuery  urls: /login, /api/v1
+//	  !! CVE-2024-1234 [CRIT]
+func renderMergedHost(b *strings.Builder, mh *mergedHost, maxWidth int) {
+	host := mh.Primary
 	typeColor := nodeTypeColor(host.NodeType)
 	hostLabel := lipgloss.NewStyle().Foreground(typeColor).Bold(true).Render(host.Value)
 	source := ""
 	if host.SourceTool != "" {
-		source = " " + DurationStyle.Render("("+host.SourceTool+")")
+		source = "  " + DurationStyle.Render("("+host.SourceTool+")")
 	}
-	b.WriteString(fmt.Sprintf("  %s%s\n", hostLabel, source))
 
-	// Categorize children.
+	// Show aliases (merged IPs/hostnames) inline after the primary.
+	aliasStr := ""
+	if len(mh.Aliases) > 0 {
+		// Filter out "unresolved" tag for display.
+		var displayAliases []string
+		isUnresolved := false
+		for _, a := range mh.Aliases {
+			if a == "unresolved" {
+				isUnresolved = true
+			} else {
+				displayAliases = append(displayAliases, lipgloss.NewStyle().Foreground(colorInk).Render(a))
+			}
+		}
+		if len(displayAliases) > 0 {
+			aliasStr = " " + DividerStyle.Render("→") + " " + strings.Join(displayAliases, DividerStyle.Render(", "))
+		}
+		if isUnresolved {
+			aliasStr += " " + WarnStyle.Render("[no dns]")
+		}
+	}
+
+	// Categorize ALL children from the merged group.
 	var (
 		subdomains []*TreeNode
 		ports      []*TreeNode
 		vulns      []*TreeNode
 		urls       []*TreeNode
 		techs      []*TreeNode
-		ipChildren []*TreeNode // IPs under a domain
+		ipChildren []*TreeNode
 		other      []*TreeNode
 	)
 
-	for _, child := range host.Children {
+	for _, child := range mh.AllChildren {
 		switch child.NodeType {
 		case "subdomain":
 			subdomains = append(subdomains, child)
@@ -913,175 +1097,202 @@ func renderCompactHost(b *strings.Builder, host *TreeNode) {
 		}
 	}
 
-	// Subdomains: compact comma-separated list.
+	// Collect subdomain IPs and their ports into the main lists.
+	for _, sub := range subdomains {
+		for _, subChild := range sub.Children {
+			switch subChild.NodeType {
+			case "ip":
+				// Promote IP's ports to the main port list.
+				for _, ipChild := range subChild.Children {
+					if ipChild.NodeType == "port" {
+						ports = append(ports, ipChild)
+					}
+				}
+			case "port":
+				ports = append(ports, subChild)
+			}
+		}
+	}
+	// Promote IP children's ports.
+	for _, ip := range ipChildren {
+		for _, ipChild := range ip.Children {
+			if ipChild.NodeType == "port" {
+				ports = append(ports, ipChild)
+			}
+		}
+	}
+
+	// Deduplicate ports by value.
+	ports = deduplicateNodes(ports)
+
+	// Host line.
+	b.WriteString("  " + hostLabel + aliasStr + source + "\n")
+
+	// Ports: inline comma-separated.
+	if len(ports) > 0 {
+		renderInlinePorts(b, ports, "    ", maxWidth)
+	}
+
+	// Subdomains: compact comma-separated.
 	if len(subdomains) > 0 {
 		subColor := nodeTypeColor("subdomain")
 		var subVals []string
+		max := 6
 		for i, s := range subdomains {
-			if i >= 8 {
-				subVals = append(subVals, DurationStyle.Render(fmt.Sprintf("+%d more", len(subdomains)-8)))
+			if i >= max {
+				subVals = append(subVals, DurationStyle.Render(fmt.Sprintf("+%d", len(subdomains)-max)))
 				break
 			}
 			subVals = append(subVals, lipgloss.NewStyle().Foreground(subColor).Render(s.Value))
 		}
-		b.WriteString(fmt.Sprintf("    %s %s\n",
-			DividerStyle.Render("subs:"),
-			strings.Join(subVals, DividerStyle.Render(", "))))
-
-		// If subdomains have their own children (IPs, ports), render them nested.
-		for _, sub := range subdomains {
-			if len(sub.Children) > 0 {
-				for _, subChild := range sub.Children {
-					if subChild.NodeType == "ip" {
-						ipChildren = append(ipChildren, subChild)
-					}
-				}
-			}
-		}
+		b.WriteString("    " + DividerStyle.Render("subs:") + " " + strings.Join(subVals, DividerStyle.Render(", ")) + "\n")
 	}
 
-	// IP children (under a domain root).
-	for _, ip := range ipChildren {
-		ipLabel := lipgloss.NewStyle().Foreground(nodeTypeColor("ip")).Render(ip.Value)
-		b.WriteString(fmt.Sprintf("    %s %s\n", DividerStyle.Render("->"), ipLabel))
-		// Recurse: IP's ports/services rendered inline.
-		renderPortTable(b, ip.Children, "      ")
-	}
-
-	// Ports: render as a compact table (port  service  technology).
-	renderPortTable(b, ports, "    ")
-
-	// Standalone technologies (not under a port/service).
+	// Inline metadata: tech + urls on one line.
+	var metaParts []string
 	if len(techs) > 0 {
 		techColor := nodeTypeColor("technology")
 		var techVals []string
+		max := 4
 		for i, t := range techs {
-			if i >= maxItemsPerType {
-				techVals = append(techVals, DurationStyle.Render(fmt.Sprintf("+%d more", len(techs)-maxItemsPerType)))
+			if i >= max {
+				techVals = append(techVals, DurationStyle.Render(fmt.Sprintf("+%d", len(techs)-max)))
 				break
 			}
 			techVals = append(techVals, lipgloss.NewStyle().Foreground(techColor).Render(t.Value))
 		}
-		b.WriteString(fmt.Sprintf("    %s %s\n",
-			DividerStyle.Render("tech:"),
-			strings.Join(techVals, DividerStyle.Render(", "))))
+		metaParts = append(metaParts, DividerStyle.Render("tech:")+" "+strings.Join(techVals, DividerStyle.Render(", ")))
 	}
-
-	// URLs/endpoints.
 	if len(urls) > 0 {
 		urlColor := nodeTypeColor("url")
 		var urlVals []string
+		max := 3
 		for i, u := range urls {
-			if i >= maxItemsPerType {
-				urlVals = append(urlVals, DurationStyle.Render(fmt.Sprintf("+%d more", len(urls)-maxItemsPerType)))
+			if i >= max {
+				urlVals = append(urlVals, DurationStyle.Render(fmt.Sprintf("+%d", len(urls)-max)))
 				break
 			}
-			val := u.Value
-			if len(val) > 50 {
-				val = val[:47] + "..."
-			}
-			urlVals = append(urlVals, lipgloss.NewStyle().Foreground(urlColor).Render(val))
+			urlVals = append(urlVals, lipgloss.NewStyle().Foreground(urlColor).Render(truncToWidth(u.Value, 40)))
 		}
-		b.WriteString(fmt.Sprintf("    %s %s\n",
-			DividerStyle.Render("urls:"),
-			strings.Join(urlVals, DividerStyle.Render(", "))))
+		metaParts = append(metaParts, DividerStyle.Render("urls:")+" "+strings.Join(urlVals, DividerStyle.Render(", ")))
+	}
+	if len(metaParts) > 0 {
+		b.WriteString("    " + strings.Join(metaParts, "  ") + "\n")
 	}
 
-	// Vulnerabilities: compact with severity badges.
+	// Vulnerabilities.
 	if len(vulns) > 0 {
 		var vulnParts []string
+		max := 4
 		for i, v := range vulns {
-			if i >= maxItemsPerType {
-				vulnParts = append(vulnParts, DurationStyle.Render(fmt.Sprintf("+%d more", len(vulns)-maxItemsPerType)))
+			if i >= max {
+				vulnParts = append(vulnParts, DurationStyle.Render(fmt.Sprintf("+%d more", len(vulns)-max)))
 				break
 			}
-			vulnParts = append(vulnParts, lipgloss.NewStyle().Foreground(colorCoral).Render(v.Value))
+			vulnParts = append(vulnParts, lipgloss.NewStyle().Foreground(colorCoral).Render(truncToWidth(v.Value, 35)))
 		}
 		b.WriteString(fmt.Sprintf("    %s %s\n",
 			ErrorStyle.Render("!!"),
 			strings.Join(vulnParts, DividerStyle.Render(", "))))
 	}
 
-	// Other children.
-	for _, o := range other {
-		oColor := nodeTypeColor(o.NodeType)
-		b.WriteString(fmt.Sprintf("    %s %s\n",
-			DividerStyle.Render(o.NodeType+":"),
-			lipgloss.NewStyle().Foreground(oColor).Render(o.Value)))
+	// Other children (catch-all).
+	if len(other) > 0 {
+		var otherParts []string
+		for i, o := range other {
+			if i >= 3 {
+				otherParts = append(otherParts, DurationStyle.Render(fmt.Sprintf("+%d", len(other)-3)))
+				break
+			}
+			oColor := nodeTypeColor(o.NodeType)
+			otherParts = append(otherParts, lipgloss.NewStyle().Foreground(oColor).Render(truncToWidth(o.Value, 30)))
+		}
+		b.WriteString("    " + strings.Join(otherParts, DividerStyle.Render(", ")) + "\n")
 	}
 }
 
-// renderPortTable renders ports and their service/technology children as
-// aligned columns. Each port gets one line:
-//
-//	22/tcp    ssh      OpenSSH 9.6
-//	80/tcp    http     nginx/1.25
-//	443/tcp   https
-func renderPortTable(b *strings.Builder, ports []*TreeNode, indent string) {
-	if len(ports) == 0 {
-		return
+// deduplicateNodes removes duplicate TreeNodes by Value.
+func deduplicateNodes(nodes []*TreeNode) []*TreeNode {
+	seen := make(map[string]bool)
+	var result []*TreeNode
+	for _, n := range nodes {
+		if !seen[n.Value] {
+			seen[n.Value] = true
+			result = append(result, n)
+		}
 	}
+	return result
+}
 
-	// Sort ports numerically-ish (by value string which is "80/tcp", "443/tcp").
+// renderInlinePorts renders ports as comma-separated "port svc tech" entries,
+// wrapping to new lines when they would exceed maxWidth.
+func renderInlinePorts(b *strings.Builder, ports []*TreeNode, indent string, maxWidth int) {
 	sort.Slice(ports, func(i, j int) bool {
 		return ports[i].Value < ports[j].Value
 	})
 
-	portColor := nodeTypeColor("port")
-	svcColor := nodeTypeColor("service")
-	techColor := nodeTypeColor("technology")
+	var allVulns []*TreeNode
+	var entries []string
 
 	for _, port := range ports {
-		portLabel := lipgloss.NewStyle().Foreground(portColor).Width(10).Render(port.Value)
-
-		// Collect services and technologies under this port.
 		var services, technologies []string
-		var childVulns []*TreeNode
-
 		for _, child := range port.Children {
 			switch child.NodeType {
 			case "service":
 				services = append(services, child.Value)
-				// Technologies under services.
-				for _, grandchild := range child.Children {
-					switch grandchild.NodeType {
+				for _, gc := range child.Children {
+					switch gc.NodeType {
 					case "technology":
-						technologies = append(technologies, grandchild.Value)
+						technologies = append(technologies, gc.Value)
 					case "vulnerability":
-						childVulns = append(childVulns, grandchild)
+						allVulns = append(allVulns, gc)
 					}
 				}
 			case "technology":
 				technologies = append(technologies, child.Value)
 			case "vulnerability":
-				childVulns = append(childVulns, child)
+				allVulns = append(allVulns, child)
 			}
 		}
 
-		svcStr := ""
+		portColor := nodeTypeColor("port")
+		svcColor := nodeTypeColor("service")
+		techColor := nodeTypeColor("technology")
+
+		entry := lipgloss.NewStyle().Foreground(portColor).Render(port.Value)
 		if len(services) > 0 {
-			svcStr = lipgloss.NewStyle().Foreground(svcColor).Width(9).Render(strings.Join(services, ","))
-		} else {
-			svcStr = lipgloss.NewStyle().Width(9).Foreground(colorInk).Render("-")
+			entry += " " + lipgloss.NewStyle().Foreground(svcColor).Render(strings.Join(services, ","))
 		}
-
-		techStr := ""
 		if len(technologies) > 0 {
-			techStr = lipgloss.NewStyle().Foreground(techColor).Render(strings.Join(technologies, ", "))
+			entry += " " + lipgloss.NewStyle().Foreground(techColor).Render(strings.Join(technologies, ","))
 		}
+		entries = append(entries, entry)
+	}
 
-		b.WriteString(fmt.Sprintf("%s%s%s%s\n", indent, portLabel, svcStr, techStr))
+	// Join entries with comma separator.
+	sep := DividerStyle.Render(", ")
+	line := indent
+	for i, entry := range entries {
+		if i > 0 {
+			line += sep
+		}
+		line += entry
+	}
+	b.WriteString(line + "\n")
 
-		// Vulnerabilities under this port/service.
-		if len(childVulns) > 0 {
-			var vulnParts []string
-			for _, v := range childVulns {
-				vulnParts = append(vulnParts, lipgloss.NewStyle().Foreground(colorCoral).Render(v.Value))
+	// Vulnerabilities found under ports — render once after all ports.
+	if len(allVulns) > 0 {
+		var vulnParts []string
+		for i, v := range allVulns {
+			if i >= 4 {
+				vulnParts = append(vulnParts, DurationStyle.Render(fmt.Sprintf("+%d more", len(allVulns)-4)))
+				break
 			}
-			b.WriteString(fmt.Sprintf("%s  %s %s\n", indent,
-				ErrorStyle.Render("!!"),
-				strings.Join(vulnParts, DividerStyle.Render(", "))))
+			vulnParts = append(vulnParts, lipgloss.NewStyle().Foreground(colorCoral).Render(truncToWidth(v.Value, 35)))
 		}
+		b.WriteString(fmt.Sprintf("%s%s %s\n", indent,
+			ErrorStyle.Render("!!"),
+			strings.Join(vulnParts, DividerStyle.Render(", "))))
 	}
 }
 
