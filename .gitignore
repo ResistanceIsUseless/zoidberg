@@ -35,6 +35,9 @@
 /tmp/
 ./tmp/
 
+# Tool artifacts
+resume.cfg
+
 # Session data
 /sessions/
 
