@@ -1,6 +1,6 @@
 # tools/subfinder.yaml
 name: subfinder
-description: "Passive subdomain enumeration — queries multiple sources for subdomains of a target domain"
+description: "Passive subdomain enumeration — queries multiple sources for subdomains of a target domain. Best results when given a root/apex domain (e.g. 'example.com') rather than a subdomain (e.g. 'www.example.com'). If the target is already a subdomain, consider passing the parent domain instead."
 install: "go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest"
 command: "subfinder -d {target} -silent -json"
 timeout: 300

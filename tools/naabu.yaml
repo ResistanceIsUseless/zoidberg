@@ -26,15 +26,15 @@ presets:
   # ── Stage 1: Host Discovery ──────────────────────────────────────────
   ping:
     flags: "-sn -rate 1000"
-    description: "Host discovery only — find live hosts (no port scan). Use FIRST on subnets/ranges."
+    description: "Host discovery only — find live hosts (no port scan). REQUIRES ROOT/SUDO — do NOT use without elevated privileges. Use nmap ping preset instead if unprivileged."
 
   # ── Stage 2: Port Discovery (fast) ───────────────────────────────────
   quick:
-    flags: "-top-ports 100 -rate 1000"
-    description: "Top 100 ports at high speed. Default first step for port scanning on known-live hosts."
+    flags: "-tp 100 -rate 1000"
+    description: "Top 100 ports at high speed. Default first step for port scanning. Works without root."
   standard:
-    flags: "-top-ports 1000 -rate 1000"
-    description: "Top 1000 ports. Good balance of speed and coverage."
+    flags: "-tp 1000 -rate 1000"
+    description: "Top 1000 ports. Good balance of speed and coverage. Works without root."
   full:
     flags: "-p - -rate 500 -retries 2"
     description: "All 65535 ports. SLOW — only use after quick/standard found interesting hosts."
@@ -49,8 +49,8 @@ presets:
 
   # ── Network-specific ─────────────────────────────────────────────────
   stealth:
-    flags: "-s s -top-ports 100 -rate 300"
-    description: "SYN scan with slow rate for IDS evasion. Requires root/sudo."
+    flags: "-s s -tp 100 -rate 300"
+    description: "SYN scan with slow rate for IDS evasion. REQUIRES ROOT/SUDO."
 
 parsing:
   format: "jsonl"

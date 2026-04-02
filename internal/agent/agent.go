@@ -968,6 +968,16 @@ func (a *Agent) runTool(ctx context.Context, sessionID string, manifest *tools.T
 	if stdin != nil {
 		return a.runner.RunWithStdin(ctx, manifest, args, stdin)
 	}
+
+	// For stdin-based tools with no findings available yet, use the target
+	// as stdin input. This handles bootstrap cases like "dnsx requires domain
+	// findings, but the target IS the domain" — common at session start.
+	if manifest.AcceptsStdin && args["target"] != "" {
+		target := args["target"]
+		log.Printf("[agent] No prior findings for %s stdin — using target %q as input", manifest.Name, target)
+		return a.runner.RunWithStdin(ctx, manifest, args, []byte(target+"\n"))
+	}
+
 	return a.runner.Run(ctx, manifest, args)
 }
 
@@ -1135,6 +1145,21 @@ func (a *Agent) resolveTargetForTool(sessionID string, manifest *tools.ToolManif
 		log.Printf("[agent] Substituting domain %q with resolved IP %q for %s",
 			target, ips[0], manifest.Name)
 		args["target"] = ips[0]
+		return
+	}
+
+	// ── Case 4: subdomain tool and target is already a subdomain ────────────
+	// Subdomain enumeration tools (subfinder, subscope) work best on apex/root
+	// domains. If the target has 3+ labels (e.g., "app.example.com"), strip
+	// the leftmost label so the tool enumerates siblings, not sub-subdomains.
+	if isSubdomainTool(manifest) && !looksLikeIP(target) && !strings.Contains(target, "/") {
+		labels := strings.Split(target, ".")
+		if len(labels) >= 3 {
+			parent := strings.Join(labels[1:], ".")
+			log.Printf("[agent] Target %q looks like a subdomain — using parent domain %q for %s",
+				target, parent, manifest.Name)
+			args["target"] = parent
+		}
 	}
 }
 
@@ -1212,4 +1237,15 @@ func looksLikeIP(s string) bool {
 		}
 	}
 	return strings.Contains(s, ".")
+}
+
+// isSubdomainTool returns true if the tool is a subdomain enumeration tool.
+// These tools work best with apex/root domains rather than subdomains.
+func isSubdomainTool(manifest *tools.ToolManifest) bool {
+	for _, tag := range manifest.Tags {
+		if strings.EqualFold(tag, "subdomain") {
+			return true
+		}
+	}
+	return false
 }

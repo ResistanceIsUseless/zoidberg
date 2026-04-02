@@ -1,6 +1,6 @@
 # tools/subscope.yaml
 name: subscope
-description: "Compound subdomain enumeration — wraps subfinder+httpx+shuffledns+alterx with wildcard filtering, cloud detection, geographic DNS, and structured JSON output. Includes HTTP probing for domain validation. Preferred over individual subdomain tools."
+description: "Compound subdomain enumeration — wraps subfinder+httpx+shuffledns+alterx with wildcard filtering, cloud detection, geographic DNS, and structured JSON output. Includes HTTP probing for domain validation. Best results when given a root/apex domain (e.g. 'example.com') rather than a subdomain. Preferred over individual subdomain tools."
 install: "go install -v github.com/resistanceisuseless/subscope/cmd/subscope@latest"
 command: "subscope -d {target} -o {output_file} -f json {flags}"
 timeout: 600  # longer timeout — runs a full pipeline internally
@@ -14,6 +14,7 @@ replaces:
   - shuffledns
 
 requires: []  # domain target only, no prior findings needed
+tags: [recon, active, subdomain, dns, compound]
 produces:
   - domain
   - ip
