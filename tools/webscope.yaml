@@ -30,20 +30,24 @@ produces:
 
 # Profile presets for the agent to select from
 # Profiles: stealth, normal, aggressive, thorough
-# Modules: httpx-lib, robots, sitemap, paths, katana-lib, javascript, advanced-javascript, patterns
+# Modules: httpx-lib, robots, sitemap, paths, katana-lib*, javascript, advanced-javascript, patterns
+# *katana-lib removed from defaults in v1.1.2 (goroutine leak risk in bulk scans)
 presets:
   quick:
     flags: "-profile normal -modules robots,sitemap,paths"
     description: "robots.txt + sitemap + basic paths (~30 requests)"
   standard:
     flags: "-profile normal"
-    description: "Default modules: robots, sitemap, paths, katana crawl, patterns (~100 requests)"
+    description: "Default modules: robots, sitemap, paths, patterns (~100 requests)"
+  crawl:
+    flags: "-profile normal -modules robots,sitemap,paths,katana-lib,patterns"
+    description: "Default + katana crawling for deeper link discovery (~200 requests)"
   thorough:
-    flags: "-profile thorough"
-    description: "All modules including javascript analysis (~300+ requests)"
+    flags: "-profile thorough -modules robots,sitemap,paths,katana-lib,javascript,advanced-javascript,patterns"
+    description: "All modules including crawling + javascript analysis (~300+ requests)"
   aggressive:
-    flags: "-profile aggressive"
-    description: "Maximum coverage with aggressive rate limits (~500+ requests)"
+    flags: "-profile aggressive -modules robots,sitemap,paths,katana-lib,javascript,advanced-javascript,patterns"
+    description: "All modules with aggressive rate limits (~500+ requests)"
   stealth:
     flags: "-profile stealth -rate-limit 2 -timeout 30"
     description: "Low rate limit, longer timeouts for stealth"
