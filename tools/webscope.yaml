@@ -48,9 +48,6 @@ presets:
   aggressive:
     flags: "-profile aggressive -modules robots,sitemap,paths,katana-lib,javascript,advanced-javascript,patterns"
     description: "All modules with aggressive rate limits (~500+ requests)"
-  js:
-    flags: "-profile normal -modules javascript,advanced-javascript"
-    description: "JavaScript analysis only — extract endpoints, secrets, and API calls from JS files (~50 requests)"
   stealth:
     flags: "-profile stealth -rate-limit 2 -timeout 30"
     description: "Low rate limit, longer timeouts for stealth"

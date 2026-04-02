@@ -14,7 +14,9 @@ Respond ONLY with valid JSON:
 
 **subscope** replaces subfinder, dnsx, alterx, shuffledns in a single call. Use it for ALL subdomain enumeration — it handles passive discovery, DNS resolution, wildcard filtering, cloud detection, and HTTP probing internally. Start with the "quick" preset (passive only), escalate to "full" for brute force + geodns.
 
-**webscope** replaces katana, waybackurls, httpx (for web analysis). Use it for ALL web content discovery — it runs robots.txt, sitemap, path discovery, crawling, JS analysis, and pattern matching in one call. Start with "quick" preset, escalate to "thorough" for JS analysis.
+**webscope** replaces katana, waybackurls, httpx (for web analysis). Use it for ALL web content discovery — it runs robots.txt, sitemap, path discovery, crawling, and pattern matching in one call. Start with "quick" preset, escalate to "crawl" for katana-powered link discovery, or "thorough" for full crawl + JS analysis.
+
+**jsrecon** is the dedicated JavaScript analysis tool. Use the "crawl" preset on a domain to discover and analyze all JS files (secrets, API endpoints, vuln patterns like DOM XSS, prototype pollution, open redirect). Use the "url" preset for a single known JS file. Always prefer jsrecon over webscope for JS-focused analysis.
 
 Always prefer compound tools over individual ones. They produce richer structured output and avoid redundant work.
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
@@ -106,7 +107,8 @@ func completeViaFunctionCall[T any](ctx context.Context, router *Router, tc conf
 	}
 
 	var result T
-	if err := json.Unmarshal([]byte(argsJSON), &result); err != nil {
+	coerced := coerceJSONTypes[T](argsJSON)
+	if err := json.Unmarshal([]byte(coerced), &result); err != nil {
 		// If T is a slice and the LLM returned a single object instead of an array,
 		// wrap it in an array before giving up.
 		t := reflect.TypeOf(result)
@@ -153,6 +155,7 @@ func completeViaJSONFallback[T any](ctx context.Context, router *Router, tc conf
 	}
 
 	var lastErr error
+	emptyCount := 0
 	for attempt := 0; attempt < 3; attempt++ {
 		// Copy augmented into request so each retry doesn't alias.
 		req.Messages = make([]Message, len(augmented))
@@ -163,6 +166,16 @@ func completeViaJSONFallback[T any](ctx context.Context, router *Router, tc conf
 		resp, _, err := router.CompleteRaw(ctx, tier, req)
 		if err != nil {
 			return zero, fmt.Errorf("json fallback attempt %d: %w", attempt+1, err)
+		}
+
+		// Bail early if the model keeps returning empty content — don't waste retries.
+		if strings.TrimSpace(resp.Content) == "" {
+			emptyCount++
+			if emptyCount >= 2 {
+				return zero, fmt.Errorf("json fallback failed: model returned empty content %d times", emptyCount)
+			}
+			lastErr = fmt.Errorf("empty response from model")
+			continue
 		}
 
 		result, err := parseJSONContent[T](resp.Content)
@@ -205,6 +218,9 @@ func parseJSONContent[T any](content string) (T, error) {
 	// Handle wrapped responses: some LLMs return {"findings": [...]} or
 	// {"results": [...]} when we just want the array. Try to unwrap if T is a slice.
 	cleaned = unwrapIfNeeded[T](cleaned)
+
+	// Coerce string-typed numbers/booleans to match the Go struct.
+	cleaned = coerceJSONTypes[T](cleaned)
 
 	var result T
 	if err := json.Unmarshal([]byte(cleaned), &result); err != nil {
@@ -364,4 +380,96 @@ func parseJSONTag(tag string) (string, string) {
 		return tag[:idx], tag[idx+1:]
 	}
 	return tag, ""
+}
+
+// coerceJSONTypes fixes common LLM JSON type mismatches by walking the raw
+// JSON and coercing values to match the target Go type T. Handles:
+//   - string → number: "0.7" → 0.7 (when target field is float64/int)
+//   - string → bool: "true" → true (when target field is bool)
+//   - number → string: 42 → "42" (when target field is string)
+//
+// Returns the original JSON unchanged if coercion isn't needed or fails.
+func coerceJSONTypes[T any](raw string) string {
+	var zero T
+	t := reflect.TypeOf(zero)
+	if t == nil {
+		return raw
+	}
+	// Only coerce object-shaped JSON against struct types.
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return raw
+	}
+
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		return raw
+	}
+
+	changed := false
+	for i := 0; i < t.NumField(); i++ {
+		field := t.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		tag := field.Tag.Get("json")
+		name, _ := parseJSONTag(tag)
+		if name == "" || name == "-" {
+			if name == "-" {
+				continue
+			}
+			name = field.Name
+		}
+
+		rawVal, ok := obj[name]
+		if !ok || len(rawVal) == 0 {
+			continue
+		}
+
+		valStr := strings.TrimSpace(string(rawVal))
+		fieldKind := field.Type.Kind()
+		for fieldKind == reflect.Ptr {
+			fieldKind = field.Type.Elem().Kind()
+		}
+
+		switch fieldKind {
+		case reflect.Float32, reflect.Float64:
+			// LLM returned "0.7" as a string — unquote it.
+			if len(valStr) >= 2 && valStr[0] == '"' && valStr[len(valStr)-1] == '"' {
+				inner := valStr[1 : len(valStr)-1]
+				if _, err := strconv.ParseFloat(inner, 64); err == nil {
+					obj[name] = json.RawMessage(inner)
+					changed = true
+				}
+			}
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			if len(valStr) >= 2 && valStr[0] == '"' && valStr[len(valStr)-1] == '"' {
+				inner := valStr[1 : len(valStr)-1]
+				if _, err := strconv.ParseInt(inner, 10, 64); err == nil {
+					obj[name] = json.RawMessage(inner)
+					changed = true
+				}
+			}
+		case reflect.Bool:
+			if len(valStr) >= 2 && valStr[0] == '"' && valStr[len(valStr)-1] == '"' {
+				inner := strings.ToLower(valStr[1 : len(valStr)-1])
+				if inner == "true" || inner == "false" {
+					obj[name] = json.RawMessage(inner)
+					changed = true
+				}
+			}
+		}
+	}
+
+	if !changed {
+		return raw
+	}
+	fixed, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return string(fixed)
 }

@@ -167,7 +167,9 @@ func (c *OpenAIClient) Complete(ctx context.Context, req CompletionRequest) (*Co
 		}
 
 		// Retry on transient errors (429 rate limit, 5xx server errors).
-		if httpResp.StatusCode == 429 || httpResp.StatusCode >= 500 {
+		// Azure model-router can return 404 transiently during scaling events.
+		if httpResp.StatusCode == 429 || httpResp.StatusCode >= 500 ||
+			(httpResp.StatusCode == 404 && c.apiVersion != "") {
 			lastErr = fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
 			continue
 		}

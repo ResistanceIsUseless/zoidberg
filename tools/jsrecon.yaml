@@ -3,18 +3,16 @@
 # Extracts secrets, API paths, HTTP call patterns, client-side behaviors, GraphQL operations,
 # request parameters, object schemas, route definitions, and vulnerability patterns (XSS,
 # prototype pollution, open redirect, postMessage, CORS).
-# Supports URL monitoring with change detection for continuous JS diffing.
-# Requires jsRecon server running: cd tmp/jsRecon && node src/index.js
-# Server listens on http://localhost:37232 (configurable via JSRECON_PORT)
+# Supports crawl mode (katana-powered JS discovery) and URL monitoring with change detection.
 name: jsrecon
-description: "JavaScript static analysis — extracts secrets, API endpoints, request parameters, HTTP call patterns, client behaviors, GraphQL operations, vulnerability patterns (DOM XSS, prototype pollution, open redirect, postMessage), and route definitions from JS source via AST parsing. Supports URL monitoring with change detection. Requires jsRecon server running locally."
-install: "cd tmp/jsRecon && npm install && node src/index.js &"
-command: "tools/scripts/jsrecon-analyze.sh {mode:--url} {target} {flags}"
-timeout: 120
+description: "JavaScript static analysis — extracts secrets, API endpoints, request parameters, HTTP call patterns, client behaviors, GraphQL operations, vulnerability patterns (DOM XSS, prototype pollution, open redirect, postMessage), and route definitions from JS source via AST parsing. Use 'crawl' preset for domain-wide JS discovery, 'url' preset for single JS file analysis."
+install: "npm install -g @nichetools/jsrecon"
+command: "{cmd:tools/scripts/jsrecon-analyze.sh} {mode:--url} {target} {flags}"
+timeout: 300
 
 requires:
-  - endpoint # needs a JS URL or discovered endpoint
-  - javascript_source # or JS source from katana/waybackurls
+  - domain     # crawl mode works on any domain
+  - endpoint   # url mode needs a JS URL or discovered endpoint
 
 produces:
   - secret
@@ -43,11 +41,17 @@ tags:
   ]
 
 presets:
+  crawl:
+    flags: "--json --js-only --concurrency 5"
+    params:
+      cmd: "jsrecon crawl --target"
+      mode: ""
+    description: "Crawl a domain and analyze all discovered JavaScript — uses katana for JS discovery + AST analysis (~2-5 min)"
   url:
     flags: ""
     params:
       mode: "--url"
-    description: "Analyze JavaScript from a URL (jsRecon fetches it)"
+    description: "Analyze JavaScript from a single URL (jsRecon fetches and analyzes it)"
   file:
     flags: ""
     params:
