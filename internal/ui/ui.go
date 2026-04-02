@@ -360,6 +360,8 @@ func SessionSummary(iterations int, status string, cost float64, tokens int, fin
 	switch status {
 	case "completed", "done":
 		statusStr = SuccessStyle.Render(status)
+	case "stopped":
+		statusStr = WarnStyle.Render("stopped (cancelled by user)")
 	case "failed":
 		statusStr = ErrorStyle.Render(status)
 	default:
@@ -417,6 +419,8 @@ func SessionSummaryInventory(iterations int, status string, cost float64, tokens
 	switch status {
 	case "completed", "done":
 		statusStr = SuccessStyle.Render(status)
+	case "stopped":
+		statusStr = WarnStyle.Render("stopped (cancelled by user)")
 	case "failed":
 		statusStr = ErrorStyle.Render(status)
 	default:
@@ -750,6 +754,8 @@ func SessionSummaryWithTree(iterations int, status string, cost float64, tokens 
 	switch status {
 	case "completed", "done":
 		statusStr = SuccessStyle.Render(status)
+	case "stopped":
+		statusStr = WarnStyle.Render("stopped (cancelled by user)")
 	case "failed":
 		statusStr = ErrorStyle.Render(status)
 	default:

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -216,10 +217,14 @@ func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
 	// When subagents are enabled, we run iterations manually and check for
 	// reactive gaps between each one. When disabled, just delegate to Run().
 	if !c.config.SubAgent.Enabled {
-		mainAgent.Run(ctx, sessionID)
-		c.taskRegistry.TaskStop(mainTaskID, StopCompleted)
+		runErr := mainAgent.Run(ctx, sessionID)
+		if errors.Is(runErr, context.Canceled) {
+			c.taskRegistry.TaskStop(mainTaskID, StopCancelled)
+		} else {
+			c.taskRegistry.TaskStop(mainTaskID, StopCompleted)
+		}
 		c.waitForSubAgents()
-		return nil
+		return runErr
 	}
 
 	// ── Subagent-enabled mode: iterate manually with reactive gap checks ──

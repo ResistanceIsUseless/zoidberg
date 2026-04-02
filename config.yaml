@@ -31,40 +31,50 @@ llm:
       supports_tool_use: false
     azure_openai:
       api_key: "${AZURE_OPENAI_API_KEY}"
-      base_url: "https://matth-mbppp40b-eastus2.cognitiveservices.azure.com/openai/deployments/model-router"
+      base_url: "https://oai-matttesting.openai.azure.com/openai/deployments/model-router"
       api_version: "2025-04-01-preview"
+    bedrock:
+      region: "us-east-2"
+      profile: "ClaudeCodeBedrockAccess-246412345424"
 
   tiers:
     cheap:
-      provider: claude
-      model: "claude-haiku-4-5"
+      provider: azure_openai
+      model: "model-router"       # Azure picks cheapest model (Cost routing mode)
       max_tokens: 1024
       temperature: 0.5
     smart:
-      provider: claude
-      model: "claude-sonnet-4-5"
+      provider: azure_openai
+      model: "model-router"       # Azure picks best model (Quality/Balanced routing mode)
       max_tokens: 4096
       temperature: 0.7
     parse:
-      provider: claude
-      model: "claude-haiku-4-5"
+      provider: azure_openai
+      model: "model-router"
       max_tokens: 512
       temperature: 0.1
     chat:
-      provider: claude
-      model: "claude-sonnet-4-5"
+      provider: azure_openai
+      model: "model-router"
       max_tokens: 2048
       temperature: 0.5
 
-  # Fallback chains — multiple entries for the same "from" form an ordered chain.
-  # When a provider fails (rate limit, credit exhaustion, outage), the next
-  # provider in the chain is tried. Each entry can specify a model override.
+  # Fallback chains — Model Router handles routing server-side, so the
+  # fallback chain is only for when Azure itself is unreachable.
   fallbacks:
+    # Azure down → try Claude OAuth, then Bedrock, then commodity providers
+    - { from: azure_openai, to: claude, model: "claude-sonnet-4-5" }
+    - { from: azure_openai, to: bedrock, model: "us.anthropic.claude-sonnet-4-20250514-v1:0" }
+    - { from: azure_openai, to: groq, model: "llama-3.3-70b-versatile" }
+    - { from: azure_openai, to: gemini, model: "gemini-2.5-flash" }
+    # Claude fallback chain (if we land here from Azure fallback)
+    - { from: claude, to: bedrock, model: "us.anthropic.claude-sonnet-4-20250514-v1:0" }
     - { from: claude, to: groq, model: "llama-3.3-70b-versatile" }
     - { from: claude, to: gemini, model: "gemini-2.5-flash" }
-    - { from: claude, to: mistral, model: "mistral-small-latest" }
     - { from: claude, to: openrouter, model: "meta-llama/llama-3.3-70b-instruct" }
-    # Groq fallback chain (if Groq also goes down)
+    # Bedrock fallback
+    - { from: bedrock, to: groq, model: "llama-3.3-70b-versatile" }
+    # Groq fallback
     - { from: groq, to: gemini, model: "gemini-2.5-flash" }
     - { from: groq, to: openrouter, model: "meta-llama/llama-3.3-70b-instruct" }
     # Gemini fallback

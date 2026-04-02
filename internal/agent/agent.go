@@ -261,6 +261,12 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 	// Persist session cost and volatile memory to DB on every exit path.
 	defer a.persistSessionCost(sessionID)
 	defer a.persistMemory(sessionID)
+	// Ensure session status reflects cancellation even if we're mid-operation.
+	defer func() {
+		if ctx.Err() != nil {
+			a.store.UpdateSessionStatus(sessionID, "stopped")
+		}
+	}()
 
 	// Restore volatile state from previous session (if resuming).
 	// Also initialize cost delta baseline from persisted totals so the first
@@ -279,7 +285,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 		// Check context cancellation.
 		select {
 		case <-ctx.Done():
-			a.store.UpdateSessionStatus(sessionID, "paused")
+			a.store.UpdateSessionStatus(sessionID, "stopped")
 			return ctx.Err()
 		default:
 		}
@@ -337,7 +343,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 				select {
 				case <-time.After(5 * time.Second):
 				case <-ctx.Done():
-					a.store.UpdateSessionStatus(sessionID, "paused")
+					a.store.UpdateSessionStatus(sessionID, "stopped")
 					return ctx.Err()
 				}
 				continue
@@ -520,7 +526,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 				reason := fmt.Sprintf("all LLM providers failed %d consecutive times — pausing session", a.consecutiveLLMFailures)
 				a.emit("error", EventError{Message: reason})
 				a.emit("done", EventDone{Reason: reason, Iterations: session.Iteration})
-				a.store.UpdateSessionStatus(sessionID, "paused")
+				a.store.UpdateSessionStatus(sessionID, "stopped")
 				log.Printf("[agent] %s", reason)
 				return fmt.Errorf("%s", reason)
 			}
@@ -528,7 +534,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 			select {
 			case <-time.After(backoff):
 			case <-ctx.Done():
-				a.store.UpdateSessionStatus(sessionID, "paused")
+				a.store.UpdateSessionStatus(sessionID, "stopped")
 				return ctx.Err()
 			}
 			// Don't increment iteration — the LLM failure isn't a real attempt.
