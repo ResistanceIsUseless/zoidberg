@@ -1,14 +1,15 @@
 # tools/webscope.yaml
 name: webscope
-description: "Compound web analysis — progressive discovery flows with built-in crawling, JS analysis (jsluice), GraphQL/WebSocket detection, pattern matching, and structured JSONL output. Preferred over individual web tools."
+description: "Compound web analysis — progressive discovery with built-in crawling (katana-lib), JS analysis, pattern matching, and structured JSONL output. Preferred over individual web tools."
 install: "go install github.com/resistanceisuseless/webscope@latest"
-command: "webscope -target {target} -flow {flow:in-depth} -of jsonl {flags}"
+command: "webscope -target {target} -of jsonl -o {output_file} {flags}"
+output_file: true
 timeout: 600  # longer timeout — runs full discovery pipeline internally
 
 # WebScope replaces multiple individual web analysis tools
 replaces:
   - katana       # built-in crawling via katana Go library
-  - waybackurls  # historical endpoint discovery covered by in-depth/intense flows
+  - waybackurls  # historical endpoint discovery covered by thorough profile
   - httpx        # for web content analysis (not subdomain-level HTTP probing)
 
 requires:
@@ -27,23 +28,28 @@ produces:
   - websocket_endpoint
   - vulnerability
 
-# Flow presets for the agent to select from
+# Profile presets for the agent to select from
+# Profiles: stealth, normal, aggressive, thorough
+# Modules: httpx-lib, robots, sitemap, paths, katana-lib, javascript, advanced-javascript, patterns
 presets:
   quick:
-    flags: "-flow quick"
+    flags: "-profile normal -modules robots,sitemap,paths"
     description: "robots.txt + sitemap + basic paths (~30 requests)"
-  in-depth:
-    flags: "-flow in-depth"
-    description: "Default: + crawling + jsluice + deeper analysis (~100 requests)"
-  intense:
-    flags: "-flow intense -depth 3 -max-requests 1000"
-    description: "Maximum coverage: + large wordlists + deep crawling + GraphQL + WebSocket + patterns (~500+ requests)"
+  standard:
+    flags: "-profile normal"
+    description: "Default modules: robots, sitemap, paths, katana crawl, patterns (~100 requests)"
+  thorough:
+    flags: "-profile thorough"
+    description: "All modules including javascript analysis (~300+ requests)"
+  aggressive:
+    flags: "-profile aggressive"
+    description: "Maximum coverage with aggressive rate limits (~500+ requests)"
   stealth:
-    flags: "-flow in-depth -rate 2 -timeout 30"
+    flags: "-profile stealth -rate-limit 2 -timeout 30"
     description: "Low rate limit, longer timeouts for stealth"
 
 parsing:
-  # WebScope outputs JSONL by default — each line is a self-contained JSON record
+  # WebScope outputs JSONL — one record per target + one summary record
   format: "jsonl"
 
   extractors:
