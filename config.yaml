@@ -29,6 +29,10 @@ llm:
     lmstudio:
       base_url: "http://192.168.0.30:1234/v1"
       supports_tool_use: false
+    azure_openai:
+      api_key: "${AZURE_OPENAI_API_KEY}"
+      base_url: "https://matth-mbppp40b-eastus2.cognitiveservices.azure.com/openai/deployments/model-router"
+      api_version: "2025-04-01-preview"
 
   tiers:
     cheap:

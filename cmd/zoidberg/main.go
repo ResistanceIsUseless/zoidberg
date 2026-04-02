@@ -408,25 +408,26 @@ func main() {
 	if err == nil {
 		fmt.Println("\n" + ui.Divider(60))
 
-		allFindings, _ := db.GetAllFindings(sessionID)
-		items := make([]ui.FindingItem, 0, len(allFindings))
-		for _, f := range allFindings {
-			items = append(items, ui.FindingItem{
-				EntityType: f.EntityType,
-				Value:      f.Value,
-				SourceTool: f.SourceTool,
-				Severity:   f.Severity,
-			})
-		}
-
-		fmt.Println(ui.SessionSummaryInventory(session.Iteration, session.Status,
-			session.TotalCost, session.TotalTokens, items))
-
-		// Show recon tree if available.
+		// Prefer recon tree for a compact, hierarchical summary.
 		reconTree, treeErr := db.GetReconTree(sessionID)
 		if treeErr == nil && len(reconTree) > 0 {
 			uiNodes := convertReconTreeNodes(reconTree)
-			fmt.Println(ui.ReconTree(uiNodes))
+			fmt.Println(ui.SessionSummaryWithTree(session.Iteration, session.Status,
+				session.TotalCost, session.TotalTokens, uiNodes))
+		} else {
+			// Fallback to flat findings summary when no recon tree exists.
+			allFindings, _ := db.GetAllFindings(sessionID)
+			items := make([]ui.FindingItem, 0, len(allFindings))
+			for _, f := range allFindings {
+				items = append(items, ui.FindingItem{
+					EntityType: f.EntityType,
+					Value:      f.Value,
+					SourceTool: f.SourceTool,
+					Severity:   f.Severity,
+				})
+			}
+			fmt.Println(ui.SessionSummaryInventory(session.Iteration, session.Status,
+				session.TotalCost, session.TotalTokens, items))
 		}
 	}
 }

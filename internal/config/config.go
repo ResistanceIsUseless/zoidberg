@@ -107,6 +107,11 @@ type ProviderConfig struct {
 	APIKey          string `yaml:"api_key"`
 	BaseURL         string `yaml:"base_url"`
 	SupportsToolUse *bool  `yaml:"supports_tool_use"` // nil means auto-detect (true for OpenAI-compatible)
+	// AWS Bedrock-specific fields.
+	Region  string `yaml:"region,omitempty"`  // AWS region (e.g. "us-east-2")
+	Profile string `yaml:"profile,omitempty"` // AWS SSO/CLI profile name
+	// Azure OpenAI-specific fields.
+	APIVersion string `yaml:"api_version,omitempty"` // API version (e.g. "2024-12-01-preview"); triggers Azure auth mode in OpenAIClient
 }
 
 // TierConfig maps a tier name (cheap/smart/parse) to a provider+model.
@@ -353,11 +358,13 @@ func (c *Config) validate() error {
 
 	// Detect unresolved ${VAR} in API keys — these indicate missing env vars.
 	// Skip the "claude" provider — it uses Claude Code OAuth, no API key needed.
+	// Skip "bedrock" — uses AWS SDK credential chain (SSO, env vars, instance metadata).
+	// Skip "copilot" — uses GitHub token from gh CLI or GITHUB_TOKEN env var.
 	// Required providers (used by a tier): hard error.
 	// Optional providers (fallback-only): warn and remove from config.
 	var removedProviders []string
 	for name, p := range c.LLM.Providers {
-		if name == "claude" {
+		if name == "claude" || name == "bedrock" || name == "copilot" {
 			continue
 		}
 		if !envVarRegex.MatchString(p.APIKey) {
@@ -570,9 +577,17 @@ func (c *Config) applyDefaults() {
 				p.BaseURL = "https://api.mistral.ai/v1"
 			case "lmstudio":
 				p.BaseURL = "http://localhost:1234/v1"
+			case "copilot":
+				p.BaseURL = "https://api.githubcopilot.com/chat/completions"
 			}
 			c.LLM.Providers[name] = p
 		}
+	}
+
+	// Default API version for Azure OpenAI.
+	if p, ok := c.LLM.Providers["azure_openai"]; ok && p.APIVersion == "" {
+		p.APIVersion = "2025-04-01-preview"
+		c.LLM.Providers["azure_openai"] = p
 	}
 
 	// Intelligence layer defaults.

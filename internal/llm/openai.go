@@ -20,11 +20,12 @@ const (
 )
 
 // OpenAIClient implements LLMClient for OpenAI-compatible APIs.
-// Covers: OpenAI, OpenRouter, Ollama, LM Studio, Groq, DeepSeek.
+// Covers: OpenAI, OpenRouter, Ollama, LM Studio, Groq, DeepSeek, Azure OpenAI.
 type OpenAIClient struct {
 	name            string
 	apiKey          string
 	baseURL         string
+	apiVersion      string // non-empty triggers Azure mode: api-key header + ?api-version= query param
 	http            *http.Client
 	supportsToolUse bool
 }
@@ -46,6 +47,7 @@ func NewOpenAIClient(name string, cfg config.ProviderConfig) *OpenAIClient {
 		name:            name,
 		apiKey:          cfg.APIKey,
 		baseURL:         baseURL,
+		apiVersion:      cfg.APIVersion,
 		supportsToolUse: supportsToolUse,
 		http: &http.Client{
 			Timeout: 120 * time.Second,
@@ -120,6 +122,9 @@ func (c *OpenAIClient) Complete(ctx context.Context, req CompletionRequest) (*Co
 	}
 
 	url := c.baseURL + "/chat/completions"
+	if c.apiVersion != "" {
+		url += "?api-version=" + c.apiVersion
+	}
 
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
@@ -140,7 +145,12 @@ func (c *OpenAIClient) Complete(ctx context.Context, req CompletionRequest) (*Co
 
 		httpReq.Header.Set("Content-Type", "application/json")
 		if c.apiKey != "" {
-			httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+			if c.apiVersion != "" {
+				// Azure OpenAI uses api-key header instead of Bearer token.
+				httpReq.Header.Set("api-key", c.apiKey)
+			} else {
+				httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+			}
 		}
 
 		httpResp, err := c.http.Do(httpReq)

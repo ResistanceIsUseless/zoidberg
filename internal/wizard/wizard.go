@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 )
@@ -123,6 +124,38 @@ var knownProviders = []ProviderDef{
 		NeedsAPIKey: true,
 	},
 	{
+		Name:        "bedrock",
+		Display:     "Amazon Bedrock (AWS SSO)",
+		EnvVar:      "AWS_PROFILE",
+		BaseURL:     "", // N/A — uses AWS SDK
+		TestModel:   "us.anthropic.claude-3-5-haiku-20241022-v1:0",
+		CheapModel:  "us.anthropic.claude-3-5-haiku-20241022-v1:0",
+		SmartModel:  "us.anthropic.claude-sonnet-4-20250514-v1:0",
+		NeedsAPIKey: false,
+		AltEnvVars:  []string{"AWS_ACCESS_KEY_ID"},
+	},
+	{
+		Name:        "copilot",
+		Display:     "GitHub Copilot",
+		EnvVar:      "GITHUB_TOKEN",
+		BaseURL:     "https://api.githubcopilot.com/chat/completions",
+		TestModel:   "gpt-4o",
+		CheapModel:  "gpt-4o-mini",
+		SmartModel:  "claude-sonnet-4",
+		NeedsAPIKey: false,
+		AltEnvVars:  []string{"GH_TOKEN"},
+	},
+	{
+		Name:        "azure_openai",
+		Display:     "Azure OpenAI (Model Router)",
+		EnvVar:      "AZURE_OPENAI_API_KEY",
+		BaseURL:     "", // user must provide their Azure resource endpoint
+		TestModel:   "model-router",
+		CheapModel:  "model-router",
+		SmartModel:  "model-router",
+		NeedsAPIKey: true,
+	},
+	{
 		Name:        "lmstudio",
 		Display:     "LM Studio (local)",
 		EnvVar:      "LMSTUDIO_API_ENDPOINT",
@@ -175,6 +208,38 @@ func Run(configPath string) error {
 		if !p.NeedsAPIKey {
 			// For local providers (ollama, lmstudio), check if endpoint env var is set
 			// or just list them as available.
+			if p.Name == "bedrock" {
+				// Bedrock: check for AWS SSO profile or credentials.
+				profile := os.Getenv("AWS_PROFILE")
+				if profile != "" {
+					detected = append(detected, p)
+					fmt.Printf("  %-20s found  profile=%s\n", p.Display, profile)
+				} else if os.Getenv("AWS_ACCESS_KEY_ID") != "" {
+					detected = append(detected, p)
+					fmt.Printf("  %-20s found  (AWS credentials)\n", p.Display)
+				} else {
+					undetected = append(undetected, p)
+					fmt.Printf("  %-20s not set (AWS_PROFILE or AWS_ACCESS_KEY_ID)\n", p.Display)
+				}
+				continue
+			}
+			if p.Name == "copilot" {
+				// Copilot: check GITHUB_TOKEN or gh CLI.
+				if v := os.Getenv("GITHUB_TOKEN"); v != "" {
+					detected = append(detected, p)
+					fmt.Printf("  %-20s found  %s (GITHUB_TOKEN)\n", p.Display, maskKey(v))
+				} else if v := os.Getenv("GH_TOKEN"); v != "" {
+					detected = append(detected, p)
+					fmt.Printf("  %-20s found  %s (GH_TOKEN)\n", p.Display, maskKey(v))
+				} else if out, err := exec.Command("gh", "auth", "token").Output(); err == nil && len(out) > 0 {
+					detected = append(detected, p)
+					fmt.Printf("  %-20s found  (gh CLI)\n", p.Display)
+				} else {
+					undetected = append(undetected, p)
+					fmt.Printf("  %-20s not set (GITHUB_TOKEN or gh auth login)\n", p.Display)
+				}
+				continue
+			}
 			if p.EnvVar != "" {
 				// LM Studio: uses env var as endpoint override, not API key.
 				if v := os.Getenv(p.EnvVar); v != "" {
@@ -440,8 +505,8 @@ func isLocalProvider(name string) bool {
 func recommendTier(working []ProviderDef, tier string) (ProviderDef, string) {
 	// Priority order for cheap: openai > groq > gemini > glm > mistral > deepseek > nvidia > openrouter > lmstudio > ollama > anthropic
 	// Priority order for smart: anthropic > openai > gemini > glm > mistral > deepseek > groq > nvidia > openrouter > lmstudio > ollama
-	cheapPriority := []string{"openai", "groq", "gemini", "glm", "mistral", "deepseek", "nvidia", "openrouter", "lmstudio", "ollama", "anthropic"}
-	smartPriority := []string{"anthropic", "openai", "gemini", "glm", "mistral", "deepseek", "groq", "nvidia", "openrouter", "lmstudio", "ollama"}
+	cheapPriority := []string{"openai", "groq", "copilot", "gemini", "glm", "mistral", "deepseek", "nvidia", "openrouter", "bedrock", "lmstudio", "ollama", "anthropic"}
+	smartPriority := []string{"anthropic", "bedrock", "openai", "copilot", "gemini", "glm", "mistral", "deepseek", "groq", "nvidia", "openrouter", "lmstudio", "ollama"}
 
 	priority := cheapPriority
 	if tier == "smart" {
@@ -481,6 +546,16 @@ func testProvider(p ProviderDef) TestResult {
 	// Special handling for Anthropic (different API format).
 	if p.Name == "anthropic" {
 		return testAnthropic(p, apiKey)
+	}
+
+	// Special handling for Bedrock (uses AWS SDK, not HTTP).
+	if p.Name == "bedrock" {
+		return testBedrock(p)
+	}
+
+	// Special handling for Copilot (uses session token exchange).
+	if p.Name == "copilot" {
+		return testCopilot(p)
 	}
 
 	// For LM Studio, use the env var as base URL override.
@@ -591,6 +666,138 @@ func testAnthropic(p ProviderDef, apiKey string) TestResult {
 	return result
 }
 
+// testBedrock tests Amazon Bedrock connectivity using the AWS SDK.
+func testBedrock(p ProviderDef) TestResult {
+	result := TestResult{Provider: p.Name, Model: p.TestModel}
+
+	// Shell out to the aws CLI for a lightweight connectivity test.
+	// This avoids importing the full AWS SDK into the wizard package.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	profile := os.Getenv("AWS_PROFILE")
+	region := os.Getenv("AWS_DEFAULT_REGION")
+	if region == "" {
+		region = "us-east-2"
+	}
+
+	// Use aws bedrock list-foundation-models as a liveness check.
+	args := []string{"bedrock", "list-foundation-models",
+		"--region", region,
+		"--max-results", "1",
+		"--output", "json",
+	}
+	if profile != "" {
+		args = append(args, "--profile", profile)
+	}
+
+	start := time.Now()
+	cmd := exec.CommandContext(ctx, "aws", args...)
+	out, err := cmd.CombinedOutput()
+	result.Latency = time.Since(start)
+
+	if err != nil {
+		result.Error = fmt.Sprintf("aws CLI: %v: %s", err, truncate(string(out), 120))
+		return result
+	}
+
+	result.Connected = true
+	result.ToolUseWorks = true // Bedrock Converse API supports tool_use natively.
+	return result
+}
+
+// testCopilot tests GitHub Copilot connectivity by exchanging the token
+// for a session token, then sending a minimal completion.
+func testCopilot(p ProviderDef) TestResult {
+	result := TestResult{Provider: p.Name, Model: p.TestModel}
+
+	// Resolve GitHub token.
+	ghToken := os.Getenv("GITHUB_TOKEN")
+	if ghToken == "" {
+		ghToken = os.Getenv("GH_TOKEN")
+	}
+	if ghToken == "" {
+		if out, err := exec.Command("gh", "auth", "token").Output(); err == nil {
+			ghToken = strings.TrimSpace(string(out))
+		}
+	}
+	if ghToken == "" {
+		result.Error = "no GitHub token found"
+		return result
+	}
+
+	// Step 1: Get Copilot session token.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	tokenReq, _ := http.NewRequestWithContext(ctx, "GET", "https://api.github.com/copilot_internal/v2/token", nil)
+	tokenReq.Header.Set("Authorization", "token "+ghToken)
+	tokenReq.Header.Set("Accept", "application/json")
+	tokenReq.Header.Set("Editor-Version", "zoidberg/1.0")
+	tokenReq.Header.Set("Editor-Plugin-Version", "zoidberg/1.0")
+
+	start := time.Now()
+	tokenResp, err := http.DefaultClient.Do(tokenReq)
+	if err != nil {
+		result.Error = fmt.Sprintf("token exchange: %v", err)
+		return result
+	}
+	defer tokenResp.Body.Close()
+
+	tokenBody, _ := io.ReadAll(io.LimitReader(tokenResp.Body, 4096))
+	if tokenResp.StatusCode != 200 {
+		result.Error = fmt.Sprintf("token exchange HTTP %d: %s", tokenResp.StatusCode, truncate(string(tokenBody), 120))
+		return result
+	}
+
+	var tok struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(tokenBody, &tok); err != nil || tok.Token == "" {
+		result.Error = "invalid session token response"
+		return result
+	}
+
+	// Step 2: Send a minimal completion to verify model access.
+	reqBody := map[string]interface{}{
+		"model": p.TestModel,
+		"messages": []map[string]string{
+			{"role": "user", "content": "Say 'ok' and nothing else."},
+		},
+		"max_tokens":  10,
+		"temperature": 0,
+	}
+	jsonData, _ := json.Marshal(reqBody)
+
+	httpReq, _ := http.NewRequestWithContext(ctx, "POST",
+		"https://api.githubcopilot.com/chat/completions",
+		bytes.NewReader(jsonData))
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+tok.Token)
+	httpReq.Header.Set("Editor-Version", "zoidberg/1.0")
+	httpReq.Header.Set("Editor-Plugin-Version", "zoidberg/1.0")
+	httpReq.Header.Set("Copilot-Integration-Id", "vscode-chat")
+	httpReq.Header.Set("Openai-Intent", "conversation-panel")
+
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		result.Error = fmt.Sprintf("completion: %v", err)
+		return result
+	}
+	defer resp.Body.Close()
+	result.Latency = time.Since(start)
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != 200 {
+		result.Error = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, truncate(string(body), 120))
+		return result
+	}
+
+	result.Connected = true
+	result.ToolUseWorks = true // Copilot supports function calling via OpenAI format.
+	return result
+}
+
 // testToolUse sends a minimal function-calling request to verify structured output.
 func testToolUse(p ProviderDef, apiKey string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -682,12 +889,27 @@ func generateConfig(working []ProviderDef,
 			envVar := p.EnvVar
 			b.WriteString(fmt.Sprintf("      api_key: \"${%s}\"\n", envVar))
 		}
-		// Write explicit base_url for non-standard providers.
-		if p.Name == "lmstudio" {
+		// Provider-specific config.
+		if p.Name == "bedrock" {
+			region := os.Getenv("AWS_DEFAULT_REGION")
+			if region == "" {
+				region = "us-east-2"
+			}
+			b.WriteString(fmt.Sprintf("      region: \"%s\"\n", region))
+			if profile := os.Getenv("AWS_PROFILE"); profile != "" {
+				b.WriteString(fmt.Sprintf("      profile: \"%s\"\n", profile))
+			}
+		} else if p.Name == "copilot" {
+			// Copilot uses gh CLI auth — no config fields needed.
+			b.WriteString("      # auth via GITHUB_TOKEN or 'gh auth token'\n")
+		} else if p.Name == "lmstudio" {
 			// Use env var for LM Studio endpoint.
 			b.WriteString(fmt.Sprintf("      base_url: \"${LMSTUDIO_API_ENDPOINT}/v1\"\n"))
 		} else if p.Name != "openai" && p.Name != "anthropic" {
-			b.WriteString(fmt.Sprintf("      base_url: \"%s\"\n", p.BaseURL))
+			// Write explicit base_url for non-standard providers.
+			if p.BaseURL != "" {
+				b.WriteString(fmt.Sprintf("      base_url: \"%s\"\n", p.BaseURL))
+			}
 		}
 	}
 

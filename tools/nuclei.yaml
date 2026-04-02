@@ -41,6 +41,9 @@ presets:
   exposures:
     flags: "-t exposures/ -t token-spray/"
     description: "Exposed files, tokens, and credentials"
+  pentest:
+    flags: "-severity critical,high,medium -t cves/ -t misconfiguration/ -t exposures/ -t token-spray/ -rate-limit 50"
+    description: "Pentest-oriented: CVEs, misconfigs, exposures, and token spray"
 
 parsing:
   format: "jsonl"

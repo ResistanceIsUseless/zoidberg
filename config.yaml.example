@@ -1,0 +1,241 @@
+# Zoidberg Configuration — Example
+# Copy to config.yaml and customize. Environment variables are expanded: ${VAR_NAME}
+# Run `zoidberg --setup` for interactive configuration.
+
+llm:
+  cost_tracking: true
+
+  # ── Providers ────────────────────────────────────────────────────────
+  # Configure the providers you have API keys for.
+  # Unused providers can be removed or left commented out.
+  # Base URLs are auto-detected for most providers — only set if overriding.
+  providers:
+
+    # OpenAI — direct API access
+    # Models: gpt-4o, gpt-4o-mini, gpt-4-turbo, o4-mini, gpt-5, gpt-5-mini
+    openai:
+      api_key: "${OPENAI_API_KEY}"
+
+    # Anthropic — direct API access (native client, not OpenAI-compatible)
+    # Models: claude-sonnet-4-5, claude-haiku-4-5, claude-opus-4-5
+    anthropic:
+      api_key: "${ANTHROPIC_API_KEY}"
+
+    # Claude Code OAuth — uses existing Claude Code credentials.
+    # No API key needed. Reads from macOS Keychain or ~/.claude/.credentials.json
+    # Models: same as Anthropic
+    claude:
+      base_url: "https://api.anthropic.com/v1"
+
+    # Google Gemini — OpenAI-compatible endpoint
+    # Models: gemini-2.5-pro, gemini-2.5-flash, gemini-2.0-flash
+    gemini:
+      api_key: "${GEMINI_API_KEY}"
+
+    # Groq — ultra-fast inference
+    # Models: llama-3.3-70b-versatile, llama-3.1-8b-instant, mixtral-8x7b-32768
+    groq:
+      api_key: "${GROQ_API_KEY}"
+
+    # Mistral AI
+    # Models: mistral-large-latest, mistral-small-latest, codestral-latest
+    mistral:
+      api_key: "${MISTRAL_API_KEY}"
+
+    # DeepSeek
+    # Models: deepseek-chat, deepseek-reasoner
+    deepseek:
+      api_key: "${DEEPSEEK_API_KEY}"
+
+    # OpenRouter — aggregator with 100+ models from multiple providers
+    # Models: any model on openrouter.ai (e.g. "anthropic/claude-sonnet-4-20250514")
+    openrouter:
+      api_key: "${OPENROUTER_API_KEY}"
+
+    # NVIDIA NIM — free tier available
+    # Models: meta/llama-3.1-405b-instruct, meta/llama-3.1-70b-instruct
+    nvidia:
+      api_key: "${NVIDIA_API_KEY}"
+
+    # GLM / Z.AI
+    # Models: glm-5, glm-4.7, glm-4.5, glm-4.5-air
+    # Also accepts ZAI_API_KEY in .env
+    zai:
+      api_key: "${ZAI_API_KEY}"
+
+    # Azure OpenAI — Model Router
+    # Routes to the best model automatically (GPT-4.1, GPT-5, Claude, DeepSeek, etc.)
+    # Requires an Azure AI Foundry resource. Set base_url to your deployment endpoint.
+    # Routing mode (Balanced/Quality/Cost) is configured in Azure portal.
+    # Claude models require separate deployment in your Azure resource.
+    # https://learn.microsoft.com/en-us/azure/ai-services/openai/how-to/model-router
+    azure_openai:
+      api_key: "${AZURE_OPENAI_API_KEY}"
+      base_url: "https://<your-resource>.cognitiveservices.azure.com/openai/deployments/model-router"
+      api_version: "2025-04-01-preview"   # default if omitted
+
+    # Amazon Bedrock — uses AWS SDK credential chain (SSO, env, instance role)
+    # No API key needed. Configure AWS_PROFILE and region.
+    # Models: us.anthropic.claude-sonnet-4-20250514-v1:0, etc.
+    bedrock:
+      region: "us-east-2"
+      profile: "your-sso-profile"         # omit to use default credential chain
+
+    # GitHub Copilot — uses gh CLI token or GITHUB_TOKEN env var
+    # Included in Copilot subscription, no separate API key.
+    # Models: gpt-4o, gpt-4o-mini, claude-sonnet-4
+    copilot: {}
+
+    # LM Studio — local inference server
+    # Models: whatever you have loaded (use DEFAULT_MODEL)
+    lmstudio:
+      base_url: "http://localhost:1234/v1"
+      supports_tool_use: false             # most local models don't support tool use
+
+    # Ollama — local inference server
+    # Models: whatever you have pulled (use DEFAULT_MODEL)
+    ollama:
+      base_url: "http://localhost:11434/v1"
+      supports_tool_use: false
+
+  # ── Tiers ──────────────────────────────────────────────────────────
+  # Map logical tiers to provider + model pairs.
+  # Zoidberg uses tiers to pick the right model for each task:
+  #   cheap — high-volume, low-cost tasks (output parsing, classification)
+  #   smart — complex reasoning, planning, tool selection
+  #   parse — structured output extraction (JSON, tables)
+  #   chat  — conversational interactions
+  tiers:
+    cheap:
+      provider: groq
+      model: "llama-3.1-8b-instant"
+      max_tokens: 1024
+      temperature: 0.5
+    smart:
+      provider: openai
+      model: "gpt-4o"
+      max_tokens: 4096
+      temperature: 0.7
+    parse:
+      provider: groq
+      model: "llama-3.3-70b-versatile"
+      max_tokens: 512
+      temperature: 0.1
+    chat:
+      provider: openai
+      model: "gpt-4o"
+      max_tokens: 2048
+      temperature: 0.5
+
+  # ── Fallback Chains ────────────────────────────────────────────────
+  # When a provider fails (rate limit, outage, credit exhaustion), the
+  # next provider in the chain is tried. Multiple entries for the same
+  # "from" form an ordered chain. Each can override the model.
+  fallbacks:
+    - { from: openai, to: groq, model: "llama-3.3-70b-versatile" }
+    - { from: openai, to: gemini, model: "gemini-2.5-flash" }
+    - { from: groq, to: gemini, model: "gemini-2.5-flash" }
+    - { from: groq, to: openrouter, model: "meta-llama/llama-3.3-70b-instruct" }
+
+# ── Agent Behavior ─────────────────────────────────────────────────────
+agent:
+  max_iterations: 40              # max tool runs per session
+  stagnation_threshold: 3         # consecutive no-progress iterations before escalation
+  smart_eval_interval: 5          # run smart-tier evaluation every N iterations
+  default_mode: pentest           # pentest | recon | passive
+
+# ── Budget ───────────────────────────────────────────────────────────
+budget:
+  max_cost_per_session: 5.0       # USD, 0 = unlimited
+  warning_threshold: 0.8          # fraction of max — triggers warning
+  critical_threshold: 0.95        # fraction of max — triggers hard stop
+
+# ── Tools ────────────────────────────────────────────────────────────
+tools:
+  dir: "tools"                    # directory containing tool manifests
+  auto_install: true              # auto-install missing tools on first run
+
+# ── Prompts ──────────────────────────────────────────────────────────
+prompts:
+  dir: "prompts"                  # directory containing prompt templates
+
+# ── Chat Channels (optional) ────────────────────────────────────────
+# Enable one or more channels to interact with Zoidberg via chat.
+channels:
+  discord:
+    enabled: false
+    bot_token: "${DISCORD_BOT_TOKEN}"
+    allowed_channels: []          # empty = DMs only
+    allowed_users: []             # empty = all users in allowed channels
+    use_threads: true
+    max_concurrent: 3
+
+  slack:
+    enabled: false
+    bot_token: "${SLACK_BOT_TOKEN}"
+    app_token: "${SLACK_APP_TOKEN}"
+    allowed_channels: []
+    allowed_users: []
+    use_threads: true
+    max_concurrent: 3
+
+  imessage:
+    enabled: false
+    server_url: "http://localhost:1234"   # BlueBubbles server
+    password: "${BLUEBUBBLES_PASSWORD}"
+    poll_interval: 5
+    allowed_handles: []
+    max_concurrent: 3
+
+webui:
+  enabled: false
+
+# ── Rate Limiting ────────────────────────────────────────────────────
+# Prevents parallel tool runs from saturating the network or
+# triggering target-side IDS/IPS.
+rate_limits:
+  tools:
+    max_concurrent_tools: 3
+    global_cooldown_ms: 500
+    heavy_tool_limit: 1
+    per_tool_cooldown_ms:
+      nmap: 5000
+      naabu: 5000
+      masscan: 10000
+      ffuf: 3000
+      nuclei: 5000
+      nikto: 5000
+      sqlmap: 5000
+      hydra: 10000
+      gobuster: 3000
+      subfinder: 2000
+      amass: 3000
+      massdns: 2000
+      dnsx: 1500
+      httpx: 2000
+      waybackurls: 1000
+      katana: 2000
+      webscope: 1500
+      subscope: 1500
+
+# ── Intelligence Layers ──────────────────────────────────────────────
+# Signal detection and discovery pivoting.
+intelligence:
+  enabled: true
+  output_profiles: true
+  discovery_engine: true
+  signal_priority_threshold: 2
+  min_output_bytes: 100
+  # Profiles and prompts have sensible compiled-in defaults.
+  # Override here only if you want to customize signal detection behavior.
+  # See the full config.yaml for profile examples.
+
+# ── Sub-Agents ───────────────────────────────────────────────────────
+subagent:
+  enabled: true
+  per_host_enabled: true
+  max_concurrent_agents: 2
+  per_agent_max_iterations: 10
+  tool_select_strategy: "llm"     # "llm" or "heuristic"
+  fallback_to_sequential: true
+  memory_compact_after_turns: 8

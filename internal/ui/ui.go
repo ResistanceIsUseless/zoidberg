@@ -731,6 +731,362 @@ func sortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
+// ── Compact tree-based session summary ─────────────────────────────────────
+// Replaces the flat FindingItem-based inventory with a rich, compact display
+// built from the hierarchical recon tree. Hosts show ports/services inline,
+// technologies on the same line, and vulnerabilities grouped compactly.
+
+// SessionSummaryWithTree formats the end-of-session summary using the
+// hierarchical recon tree for a dense, information-rich host inventory.
+// Falls back to the legacy summary if no tree data is available.
+func SessionSummaryWithTree(iterations int, status string, cost float64, tokens int, roots []*TreeNode) string {
+	var b strings.Builder
+
+	// ── Header: session stats ──
+	b.WriteString(HeaderStyle.Render("Session Complete") + "\n")
+	b.WriteString(KV("Iterations", fmt.Sprintf("%d", iterations)) + "\n")
+
+	statusStr := status
+	switch status {
+	case "completed", "done":
+		statusStr = SuccessStyle.Render(status)
+	case "failed":
+		statusStr = ErrorStyle.Render(status)
+	default:
+		statusStr = WarnStyle.Render(status)
+	}
+	b.WriteString(LabelStyle.Render("Status:") + " " + statusStr + "\n")
+	b.WriteString(KV("Cost", fmt.Sprintf("$%.4f", cost)) + "\n")
+	b.WriteString(KV("Tokens", fmt.Sprintf("%d", tokens)) + "\n")
+
+	if len(roots) == 0 {
+		return SummaryBoxStyle.Render(b.String())
+	}
+
+	// Count nodes by type for the totals row.
+	typeCounts := make(map[string]int)
+	for _, root := range roots {
+		countNodeTypes(root, typeCounts)
+	}
+
+	// Separate roots into hosts (ip/domain) and other (orphan ports, vulns, etc.).
+	var hostRoots, otherRoots []*TreeNode
+	for _, root := range roots {
+		switch root.NodeType {
+		case "ip", "domain", "subdomain":
+			hostRoots = append(hostRoots, root)
+		default:
+			otherRoots = append(otherRoots, root)
+		}
+	}
+
+	// Sort hosts: IPs first (numerically-ish), then domains alphabetically.
+	sort.Slice(hostRoots, func(i, j int) bool {
+		a, b := hostRoots[i], hostRoots[j]
+		aIsIP := a.NodeType == "ip"
+		bIsIP := b.NodeType == "ip"
+		if aIsIP != bIsIP {
+			return aIsIP // IPs first
+		}
+		return a.Value < b.Value
+	})
+
+	// ── Host inventory ──
+	if len(hostRoots) > 0 {
+		b.WriteString("\n" + HeaderStyle.Render("Host Inventory") + "\n")
+
+		for _, host := range hostRoots {
+			renderCompactHost(&b, host)
+		}
+	}
+
+	// ── Orphan nodes (ports/services/vulns without a parent host) ──
+	if len(otherRoots) > 0 {
+		// Group orphans by type.
+		orphansByType := make(map[string][]*TreeNode)
+		for _, n := range otherRoots {
+			orphansByType[n.NodeType] = append(orphansByType[n.NodeType], n)
+		}
+		typeNames := sortedKeys(orphansByType)
+
+		b.WriteString("\n" + HeaderStyle.Render("Other Findings") + "\n")
+		for _, typeName := range typeNames {
+			nodes := orphansByType[typeName]
+			typeColor := nodeTypeColor(typeName)
+			typeLabel := lipgloss.NewStyle().Foreground(colorInk).Width(14).Render(typeName)
+
+			var vals []string
+			for i, n := range nodes {
+				if i >= maxItemsPerType {
+					vals = append(vals, DurationStyle.Render(fmt.Sprintf("+%d more", len(nodes)-maxItemsPerType)))
+					break
+				}
+				vals = append(vals, lipgloss.NewStyle().Foreground(typeColor).Render(n.Value))
+			}
+			b.WriteString(fmt.Sprintf("  %s%s\n", typeLabel, strings.Join(vals, DividerStyle.Render(", "))))
+		}
+	}
+
+	// ── Totals row ──
+	if len(typeCounts) > 0 {
+		b.WriteString("\n" + HeaderStyle.Render("Totals") + "\n")
+		totalNames := sortedKeys(typeCounts)
+
+		cols := 3
+		for i := 0; i < len(totalNames); i += cols {
+			end := i + cols
+			if end > len(totalNames) {
+				end = len(totalNames)
+			}
+			var parts []string
+			for _, name := range totalNames[i:end] {
+				count := typeCounts[name]
+				parts = append(parts, fmt.Sprintf("%s %s",
+					FindingStyle.Render(fmt.Sprintf("%4d", count)),
+					ValueStyle.Render(fmt.Sprintf("%-14s", name))))
+			}
+			b.WriteString("  " + strings.Join(parts, "  ") + "\n")
+		}
+	}
+
+	return SummaryBoxStyle.Render(b.String())
+}
+
+// renderCompactHost renders a single host root node with a compact layout.
+//
+// Output example:
+//
+//	192.168.1.1                        (nmap)
+//	  22/tcp    ssh      OpenSSH 9.6
+//	  80/tcp    http     nginx/1.25
+//	  443/tcp   https    Apache/2.4
+//	  !! CVE-2024-1234 [CRIT]  XSS on /login [MED]
+//
+// Subdomains under a domain:
+//
+//	example.com                        (subfinder)
+//	  www, api, mail
+//	  └ 93.184.216.34
+//	      80/tcp  http  nginx
+func renderCompactHost(b *strings.Builder, host *TreeNode) {
+	typeColor := nodeTypeColor(host.NodeType)
+	hostLabel := lipgloss.NewStyle().Foreground(typeColor).Bold(true).Render(host.Value)
+	source := ""
+	if host.SourceTool != "" {
+		source = " " + DurationStyle.Render("("+host.SourceTool+")")
+	}
+	b.WriteString(fmt.Sprintf("  %s%s\n", hostLabel, source))
+
+	// Categorize children.
+	var (
+		subdomains []*TreeNode
+		ports      []*TreeNode
+		vulns      []*TreeNode
+		urls       []*TreeNode
+		techs      []*TreeNode
+		ipChildren []*TreeNode // IPs under a domain
+		other      []*TreeNode
+	)
+
+	for _, child := range host.Children {
+		switch child.NodeType {
+		case "subdomain":
+			subdomains = append(subdomains, child)
+		case "port":
+			ports = append(ports, child)
+		case "vulnerability":
+			vulns = append(vulns, child)
+		case "url", "endpoint":
+			urls = append(urls, child)
+		case "technology":
+			techs = append(techs, child)
+		case "ip":
+			ipChildren = append(ipChildren, child)
+		default:
+			other = append(other, child)
+		}
+	}
+
+	// Subdomains: compact comma-separated list.
+	if len(subdomains) > 0 {
+		subColor := nodeTypeColor("subdomain")
+		var subVals []string
+		for i, s := range subdomains {
+			if i >= 8 {
+				subVals = append(subVals, DurationStyle.Render(fmt.Sprintf("+%d more", len(subdomains)-8)))
+				break
+			}
+			subVals = append(subVals, lipgloss.NewStyle().Foreground(subColor).Render(s.Value))
+		}
+		b.WriteString(fmt.Sprintf("    %s %s\n",
+			DividerStyle.Render("subs:"),
+			strings.Join(subVals, DividerStyle.Render(", "))))
+
+		// If subdomains have their own children (IPs, ports), render them nested.
+		for _, sub := range subdomains {
+			if len(sub.Children) > 0 {
+				for _, subChild := range sub.Children {
+					if subChild.NodeType == "ip" {
+						ipChildren = append(ipChildren, subChild)
+					}
+				}
+			}
+		}
+	}
+
+	// IP children (under a domain root).
+	for _, ip := range ipChildren {
+		ipLabel := lipgloss.NewStyle().Foreground(nodeTypeColor("ip")).Render(ip.Value)
+		b.WriteString(fmt.Sprintf("    %s %s\n", DividerStyle.Render("->"), ipLabel))
+		// Recurse: IP's ports/services rendered inline.
+		renderPortTable(b, ip.Children, "      ")
+	}
+
+	// Ports: render as a compact table (port  service  technology).
+	renderPortTable(b, ports, "    ")
+
+	// Standalone technologies (not under a port/service).
+	if len(techs) > 0 {
+		techColor := nodeTypeColor("technology")
+		var techVals []string
+		for i, t := range techs {
+			if i >= maxItemsPerType {
+				techVals = append(techVals, DurationStyle.Render(fmt.Sprintf("+%d more", len(techs)-maxItemsPerType)))
+				break
+			}
+			techVals = append(techVals, lipgloss.NewStyle().Foreground(techColor).Render(t.Value))
+		}
+		b.WriteString(fmt.Sprintf("    %s %s\n",
+			DividerStyle.Render("tech:"),
+			strings.Join(techVals, DividerStyle.Render(", "))))
+	}
+
+	// URLs/endpoints.
+	if len(urls) > 0 {
+		urlColor := nodeTypeColor("url")
+		var urlVals []string
+		for i, u := range urls {
+			if i >= maxItemsPerType {
+				urlVals = append(urlVals, DurationStyle.Render(fmt.Sprintf("+%d more", len(urls)-maxItemsPerType)))
+				break
+			}
+			val := u.Value
+			if len(val) > 50 {
+				val = val[:47] + "..."
+			}
+			urlVals = append(urlVals, lipgloss.NewStyle().Foreground(urlColor).Render(val))
+		}
+		b.WriteString(fmt.Sprintf("    %s %s\n",
+			DividerStyle.Render("urls:"),
+			strings.Join(urlVals, DividerStyle.Render(", "))))
+	}
+
+	// Vulnerabilities: compact with severity badges.
+	if len(vulns) > 0 {
+		var vulnParts []string
+		for i, v := range vulns {
+			if i >= maxItemsPerType {
+				vulnParts = append(vulnParts, DurationStyle.Render(fmt.Sprintf("+%d more", len(vulns)-maxItemsPerType)))
+				break
+			}
+			vulnParts = append(vulnParts, lipgloss.NewStyle().Foreground(colorCoral).Render(v.Value))
+		}
+		b.WriteString(fmt.Sprintf("    %s %s\n",
+			ErrorStyle.Render("!!"),
+			strings.Join(vulnParts, DividerStyle.Render(", "))))
+	}
+
+	// Other children.
+	for _, o := range other {
+		oColor := nodeTypeColor(o.NodeType)
+		b.WriteString(fmt.Sprintf("    %s %s\n",
+			DividerStyle.Render(o.NodeType+":"),
+			lipgloss.NewStyle().Foreground(oColor).Render(o.Value)))
+	}
+}
+
+// renderPortTable renders ports and their service/technology children as
+// aligned columns. Each port gets one line:
+//
+//	22/tcp    ssh      OpenSSH 9.6
+//	80/tcp    http     nginx/1.25
+//	443/tcp   https
+func renderPortTable(b *strings.Builder, ports []*TreeNode, indent string) {
+	if len(ports) == 0 {
+		return
+	}
+
+	// Sort ports numerically-ish (by value string which is "80/tcp", "443/tcp").
+	sort.Slice(ports, func(i, j int) bool {
+		return ports[i].Value < ports[j].Value
+	})
+
+	portColor := nodeTypeColor("port")
+	svcColor := nodeTypeColor("service")
+	techColor := nodeTypeColor("technology")
+
+	for _, port := range ports {
+		portLabel := lipgloss.NewStyle().Foreground(portColor).Width(10).Render(port.Value)
+
+		// Collect services and technologies under this port.
+		var services, technologies []string
+		var childVulns []*TreeNode
+
+		for _, child := range port.Children {
+			switch child.NodeType {
+			case "service":
+				services = append(services, child.Value)
+				// Technologies under services.
+				for _, grandchild := range child.Children {
+					switch grandchild.NodeType {
+					case "technology":
+						technologies = append(technologies, grandchild.Value)
+					case "vulnerability":
+						childVulns = append(childVulns, grandchild)
+					}
+				}
+			case "technology":
+				technologies = append(technologies, child.Value)
+			case "vulnerability":
+				childVulns = append(childVulns, child)
+			}
+		}
+
+		svcStr := ""
+		if len(services) > 0 {
+			svcStr = lipgloss.NewStyle().Foreground(svcColor).Width(9).Render(strings.Join(services, ","))
+		} else {
+			svcStr = lipgloss.NewStyle().Width(9).Foreground(colorInk).Render("-")
+		}
+
+		techStr := ""
+		if len(technologies) > 0 {
+			techStr = lipgloss.NewStyle().Foreground(techColor).Render(strings.Join(technologies, ", "))
+		}
+
+		b.WriteString(fmt.Sprintf("%s%s%s%s\n", indent, portLabel, svcStr, techStr))
+
+		// Vulnerabilities under this port/service.
+		if len(childVulns) > 0 {
+			var vulnParts []string
+			for _, v := range childVulns {
+				vulnParts = append(vulnParts, lipgloss.NewStyle().Foreground(colorCoral).Render(v.Value))
+			}
+			b.WriteString(fmt.Sprintf("%s  %s %s\n", indent,
+				ErrorStyle.Render("!!"),
+				strings.Join(vulnParts, DividerStyle.Render(", "))))
+		}
+	}
+}
+
+// countNodeTypes recursively counts nodes by type.
+func countNodeTypes(node *TreeNode, counts map[string]int) {
+	counts[node.NodeType]++
+	for _, child := range node.Children {
+		countNodeTypes(child, counts)
+	}
+}
+
 // ── Lobster spinner ────────────────────────────────────────────────────────
 // An animated lobster that walks across the terminal during tool execution.
 

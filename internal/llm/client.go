@@ -388,8 +388,22 @@ func (r *Router) getOrCreateClient(providerName string) (LLMClient, error) {
 		// Claude Code OAuth — reads credentials from ~/.claude/.credentials.json
 		// or macOS Keychain. No API key required in config.
 		client = NewClaudeAuthClient(provCfg)
+	case "bedrock":
+		// Amazon Bedrock — uses AWS SDK credential chain (SSO, env vars, instance metadata).
+		bc, err := NewBedrockClient(provCfg)
+		if err != nil {
+			return nil, fmt.Errorf("init bedrock: %w", err)
+		}
+		client = bc
+	case "copilot":
+		// GitHub Copilot — reads token from GITHUB_TOKEN or `gh auth token`.
+		cc, err := NewCopilotClient(provCfg)
+		if err != nil {
+			return nil, fmt.Errorf("init copilot: %w", err)
+		}
+		client = cc
 	default:
-		// openai, ollama, openrouter, groq, deepseek, lm studio — all OpenAI-compatible
+		// openai, ollama, openrouter, groq, deepseek, lm studio, azure_openai — all OpenAI-compatible
 		client = NewOpenAIClient(providerName, provCfg)
 	}
 
@@ -850,6 +864,46 @@ func estimateCost(model string, promptTokens, completionTokens int) float64 {
 		"mistral-small-latest":  {0.10, 0.30},
 		"codestral-latest":      {0.30, 0.90},
 		"mistral-medium-latest": {2.7, 8.1},
+		// Amazon Bedrock — Anthropic models (same pricing as direct Anthropic)
+		"us.anthropic.claude-sonnet-4-20250514-v1:0":   {3.0, 15.0},
+		"us.anthropic.claude-3-5-haiku-20241022-v1:0":  {0.80, 4.0},
+		"us.anthropic.claude-3-5-sonnet-20241022-v2:0": {3.0, 15.0},
+		"us.anthropic.claude-3-opus-20240229-v1:0":     {15.0, 75.0},
+		"anthropic.claude-sonnet-4-20250514-v1:0":      {3.0, 15.0},
+		"anthropic.claude-3-5-haiku-20241022-v1:0":     {0.80, 4.0},
+		"anthropic.claude-3-5-sonnet-20241022-v2:0":    {3.0, 15.0},
+		"anthropic.claude-3-opus-20240229-v1:0":        {15.0, 75.0},
+		// GitHub Copilot — models accessed via Copilot have zero marginal cost
+		// (included in Copilot subscription) but we estimate for tracking.
+		"claude-sonnet-4":   {3.0, 15.0},
+		"claude-3.5-sonnet": {3.0, 15.0},
+		// Azure OpenAI Model Router — returns versioned model names.
+		// Covers all models supported by model-router 2025-11-18.
+		// GPT series
+		"gpt-4.1-2025-04-14":      {2.0, 8.0},
+		"gpt-4.1-mini-2025-04-14": {0.40, 1.60},
+		"gpt-4.1-nano-2025-04-14": {0.10, 0.40},
+		"o4-mini-2025-04-16":      {1.10, 4.40},
+		"gpt-5-nano-2025-08-07":   {0.10, 0.40},
+		"gpt-5-mini-2025-08-07":   {0.15, 0.60},
+		"gpt-5-2025-08-07":        {2.0, 8.0},
+		"gpt-5-chat-2025-08-07":   {2.0, 8.0},
+		"gpt-5.2-2025-12-11":      {2.0, 8.0},
+		"gpt-5.2-chat-2025-12-11": {2.0, 8.0},
+		// DeepSeek (preview)
+		"Deepseek-v3.1": {0.30, 0.90},
+		"Deepseek-v3.2": {0.30, 0.90},
+		// Open-source / Llama (preview)
+		"gpt-oss-120b":             {0.0, 0.0}, // Azure-hosted, pricing TBD
+		"llama4-maverick-instruct": {0.0, 0.0}, // Azure-hosted, pricing TBD
+		// Grok (preview)
+		"grok-4":      {2.0, 10.0},
+		"grok-4-fast": {5.0, 25.0},
+		// Claude via Azure Model Router (requires manual deployment)
+		"claude-haiku-4-5-2025-09-29":  {1.0, 5.0},
+		"claude-sonnet-4-5-2025-09-29": {3.0, 15.0},
+		"claude-opus-4-1-2025-08-05":   {15.0, 75.0},
+		"claude-opus-4-6-2025-08-05":   {5.0, 25.0},
 	}
 
 	r, ok := rates[model]
