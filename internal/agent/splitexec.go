@@ -93,21 +93,9 @@ func (a *Agent) executeShards(
 	shardManifest := *manifest
 	shardManifest.Timeout = shardTimeoutSec
 
-	// Progress counters for periodic summary logging.
+	// Progress counters for shard completion and status bar updates.
 	var completed atomic.Int64
-	var withOutput atomic.Int64
-	var withErrors atomic.Int64
 	total := int64(len(shards))
-
-	// Log progress every N completions instead of per-shard.
-	// For small splits (<20), log every 5; otherwise every 10% (min 10).
-	progressInterval := int64(len(shards) / 10)
-	if progressInterval < 5 {
-		progressInterval = 5
-	}
-	if progressInterval > 50 {
-		progressInterval = 50
-	}
 
 	for i, shard := range shards {
 		wg.Add(1)
@@ -182,39 +170,21 @@ func (a *Agent) executeShards(
 
 			// Update progress counters.
 			done := completed.Add(1)
-			hasOutput := runResult.Error == nil && len(runResult.Stdout) > 0
-			if hasOutput {
-				withOutput.Add(1)
-			}
 
-			failed := withErrors.Load()
+			var failed int
 			if runResult.Error != nil {
-				failed = withErrors.Add(1)
-				// Always log failures — they're actionable.
-				log.Printf("[split] Shard %d/%d %s target=%s failed in %dms: %v",
-					idx+1, len(shards), decision.Tool, s.Target,
-					elapsed.Milliseconds(), runResult.Error)
-			} else if hasOutput {
-				// Log shards that produced output — they found something.
-				log.Printf("[split] Shard %d/%d %s target=%s completed in %dms (%d bytes)",
-					idx+1, len(shards), decision.Tool, s.Target,
-					elapsed.Milliseconds(), len(runResult.Stdout))
+				failed = 1 // non-zero for status bar
 			}
-			// Silent shards (0 bytes, no error) are NOT logged individually.
+			// Individual shard completions are NOT logged — progress is
+			// tracked via the status bar shard counter.
 
 			// Emit shard progress event for status bar.
 			a.emit("shard_progress", EventShardProgress{
 				Tool:     decision.Tool,
 				Complete: int(done),
 				Total:    int(total),
-				Failed:   int(failed),
+				Failed:   failed,
 			})
-
-			// Periodic progress summary (not on last shard — final summary comes from mergeShardResults).
-			if done < total && done%progressInterval == 0 {
-				log.Printf("[split] Progress: %d/%d shards complete (%d with output, %d failed)",
-					done, total, withOutput.Load(), withErrors.Load())
-			}
 		}(i, shard)
 	}
 

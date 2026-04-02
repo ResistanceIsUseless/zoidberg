@@ -175,9 +175,6 @@ func (c *Coordinator) runTool(ctx context.Context, sessionID string, manifest *t
 // When subagent.enabled is false (default), this is equivalent to Agent.Run()
 // with intelligence layers active but no parallelism.
 func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
-	log.Printf("[coordinator] Starting — session=%s, subagents_enabled=%v",
-		sessionID, c.config.SubAgent.Enabled)
-
 	// Register LLM call logging hook — persists every API call to llm_calls table.
 	// This covers all calls from the main agent, sub-agents, and any future code
 	// that uses the shared router.
@@ -289,10 +286,6 @@ func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
 
 	c.taskRegistry.TaskStop(mainTaskID, StopCompleted)
 	c.waitForSubAgents()
-
-	s := c.taskRegistry.Summary()
-	log.Printf("[coordinator] Finished — total=%d pending=%d running=%d complete=%d failed=%d findings=%d",
-		s.Total, s.Pending, s.Running, s.Complete, s.Failed, s.Findings)
 	return nil
 }
 
@@ -421,9 +414,6 @@ func (c *Coordinator) spawnSubAgent(ctx context.Context, sessionID string, gap *
 	c.subAgents[agentID] = sa
 	c.mu.Unlock()
 
-	log.Printf("[coordinator] Spawning sub-agent %s for gap %q (tools: %v)",
-		agentID, gap.GapType, sa.tools)
-
 	c.emitEvent("subagent_spawn", EventSubAgentSpawn{
 		AgentID: agentID,
 		TaskID:  taskID,
@@ -522,9 +512,6 @@ func (c *Coordinator) spawnHostSubAgent(ctx context.Context, sessionID, hostIP s
 	c.subAgents[agentID] = sa
 	c.mu.Unlock()
 
-	log.Printf("[coordinator] Spawning per-host sub-agent %s for %s (tools: %v)",
-		agentID, hostIP, sa.tools)
-
 	c.emitEvent("subagent_spawn", EventSubAgentSpawn{
 		AgentID: agentID,
 		TaskID:  taskID,
@@ -563,9 +550,6 @@ func (c *Coordinator) monitorFindings(ctx context.Context) {
 		select {
 		case finding := <-c.findingsBus:
 			c.emitEvent("subagent_finding", finding)
-
-			log.Printf("[coordinator] Finding from %s: %d %s (tool: %s)",
-				finding.AgentID, finding.Count, finding.EntityType, finding.ToolName)
 
 			// Budget check — cancel all running tasks if exhausted.
 			if c.isBudgetExhausted() {

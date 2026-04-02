@@ -357,9 +357,6 @@ func entityDrivenTools(entityCounts map[string]int, registry *tools.Registry) []
 // Run executes the sub-agent's turn loop until completion or stop condition.
 // Each turn: select tool -> execute -> analyze signals -> record results.
 func (sa *SubAgent) Run() error {
-	log.Printf("[subagent:%s] Starting — gap=%s, tools=%v, maxTurns=%d",
-		sa.id, sa.gapType, sa.tools, sa.maxTurns)
-
 	// Mark task as running.
 	sa.coordinator.taskRegistry.TaskUpdate(sa.taskID, func(t *Task) {
 		t.State = TaskRunning
@@ -415,9 +412,6 @@ func (sa *SubAgent) Run() error {
 			sa.stopReason = StopToolsExhaust
 			break
 		}
-
-		log.Printf("[subagent:%s] Turn %d — selected %s: %s",
-			sa.id, sa.turnCount, decision.Tool, decision.Reason)
 
 		// Execute tool.
 		manifest, err := sa.coordinator.registry.GetTool(decision.Tool)
@@ -552,9 +546,6 @@ func (sa *SubAgent) finalize() {
 		reason = StopCompleted
 	}
 
-	log.Printf("[subagent:%s] Finished — reason=%s, turns=%d, tools_remaining=%d",
-		sa.id, reason, sa.turnCount, len(sa.tools))
-
 	sa.coordinator.taskRegistry.TaskStop(sa.taskID, reason)
 
 	// Emit event.
@@ -610,7 +601,6 @@ func (sa *SubAgent) selectTool(agentCtx *AgentContext) (*ToolDecision, error) {
 					break
 				}
 			}
-			log.Printf("[subagent:%s] Discovery pivot: %s — %s", sa.id, toolName, action.Reason)
 			return &ToolDecision{
 				Tool:   toolName,
 				Args:   action.StringArgs(),
@@ -653,6 +643,14 @@ func (sa *SubAgent) llmSelectTool(prompt string, available []tools.ToolSummary) 
 	}
 
 	if !allowedSet[strings.ToLower(decision.Tool)] {
+		// Fallback: pick the first available tool rather than wasting the turn.
+		if len(available) > 0 {
+			fallback := available[0].Name
+			log.Printf("[subagent:%s] LLM selected unavailable tool %q — falling back to %q", sa.id, decision.Tool, fallback)
+			decision.Tool = fallback
+			decision.Reason = fmt.Sprintf("(fallback from %q) %s", decision.Tool, decision.Reason)
+			return &decision, nil
+		}
 		return nil, fmt.Errorf("LLM selected unavailable tool %q", decision.Tool)
 	}
 
@@ -932,7 +930,7 @@ func (sa *SubAgent) refreshToolsFromFindings() {
 		}
 	}
 	if len(added) > 0 {
-		log.Printf("[subagent:%s] New tools unlocked: %v", sa.id, added)
+		// Tools unlocked — visible through tool selection in subsequent turns.
 	}
 
 	sa.tools = filtered
@@ -997,11 +995,9 @@ func (sa *SubAgent) pruneTools() {
 	var remaining []string
 	for _, name := range sa.tools {
 		if sa.failTracker.IsBlacklisted(name) {
-			log.Printf("[subagent:%s] Pruning blacklisted tool: %s", sa.id, name)
 			continue
 		}
 		if sa.yieldTracker.IsExhausted(name, sa.gapType) {
-			log.Printf("[subagent:%s] Pruning exhausted tool: %s", sa.id, name)
 			continue
 		}
 		remaining = append(remaining, name)

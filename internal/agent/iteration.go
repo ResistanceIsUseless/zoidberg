@@ -60,7 +60,6 @@ func (a *Agent) executeIteration(
 	}
 
 	result.Tool = decision.Tool
-	log.Printf("[agent] Selected: %s — %s", decision.Tool, decision.Reason)
 
 	// ── 2. Guardrail checks ───────────────────────────────────────────
 	guardrails := defaultGuardrails()
@@ -70,7 +69,6 @@ func (a *Agent) executeIteration(
 			Tool:    decision.Tool,
 			Message: fmt.Sprintf("guardrail blocked: %s", guardResult.BlockedBy),
 		})
-		log.Printf("[agent] Guardrail BLOCKED tool %s: %s", decision.Tool, guardResult.BlockedBy)
 		a.failTracker.RecordFailure(decision.Tool, "guardrail_blocked")
 		result.Skipped = true
 		result.SkipReason = fmt.Sprintf("guardrail blocked: %s", guardResult.BlockedBy)
@@ -157,10 +155,6 @@ func (a *Agent) executeIteration(
 	// Tool succeeded — reset failure tracking.
 	a.failTracker.RecordSuccess(decision.Tool)
 
-	log.Printf("[agent] %s completed in %dms (exit=%d, stdout=%d bytes)",
-		decision.Tool, runResult.Duration.Milliseconds(),
-		runResult.ExitCode, len(runResult.Stdout))
-
 	// ── 5. Parse + store ──────────────────────────────────────────────
 	parsed := a.parser.Extract(manifest, runResult)
 	findings := convertFindings(sessionID, decision.Tool, parsed)
@@ -194,8 +188,6 @@ func (a *Agent) executeIteration(
 			log.Printf("[discovery] Discovery engine failed for %s: %v", decision.Tool, discErr)
 		} else if len(actions) > 0 {
 			a.actionQueue.Push(actions...)
-			log.Printf("[discovery] Queued %d follow-up actions (queue size: %d)",
-				len(actions), a.actionQueue.Len())
 
 			a.emit("discovery_actions", EventDiscoveryActions{
 				Count:   len(actions),
@@ -234,12 +226,8 @@ func (a *Agent) executeIteration(
 	// ── 6. Yield tracking ─────────────────────────────────────────────
 	if inserted == 0 {
 		a.yieldTracker.RecordZeroYield(decision.Tool, gap.GapType)
-		log.Printf("[agent] %s produced 0 new findings for gap %q", decision.Tool, gap.GapType)
 	} else {
 		a.yieldTracker.RecordYield(decision.Tool, gap.GapType, inserted)
-		if a.yieldTracker.IsExhausted(decision.Tool, gap.GapType) {
-			log.Printf("[agent] %s exhausted for gap %q (diminishing returns)", decision.Tool, gap.GapType)
-		}
 	}
 
 	// Store tool run + raw output.
@@ -268,9 +256,6 @@ func (a *Agent) executeIteration(
 					reflection.ShouldRetry, reflection.YieldEstimate,
 				); saveErr != nil {
 					log.Printf("[agent] Failed to save reflection: %v", saveErr)
-				} else {
-					log.Printf("[agent] Reflection saved for %s (quality=%.2f, retry=%v)",
-						decision.Tool, reflection.QualityScore, reflection.ShouldRetry)
 				}
 			}
 		}

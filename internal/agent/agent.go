@@ -258,9 +258,6 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 	maxIter := a.config.Agent.MaxIterations
 	evalInterval := a.config.Agent.SmartEvalInterval
 
-	log.Printf("[agent] Starting loop for %s (target=%s, mode=%s, max=%d)",
-		sessionID, session.Target, session.Mode, maxIter)
-
 	// Persist session cost and volatile memory to DB on every exit path.
 	defer a.persistSessionCost(sessionID)
 	defer a.persistMemory(sessionID)
@@ -353,8 +350,6 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 			Iteration: session.Iteration,
 			Gap:       gap.GapType,
 		})
-		log.Printf("[agent] Iteration %d — gap: %s (%s)",
-			session.Iteration, gap.GapType, gap.Reason)
 
 		// ── 3. Check done conditions ───────────────────────────────────
 		if ShouldEvaluateDone(agentCtx, evalInterval) {
@@ -464,12 +459,10 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 					}
 
 					if len(decisions) < 2 {
-						log.Printf("[agent] Not enough tools passed guardrails for concurrent execution")
 						a.store.IncrementIteration(sessionID)
 						continue
 					}
 
-					log.Printf("[agent] Running %d tools concurrently", len(decisions))
 					results := a.runConcurrent(ctx, sessionID, decisions, agentCtx)
 
 					totalInserted := 0
@@ -504,8 +497,6 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 
 					a.store.IncrementIteration(sessionID)
 					a.persistSessionCost(sessionID)
-					log.Printf("[agent] Concurrent iteration complete — %d findings from %d tools",
-						totalInserted, len(results))
 					continue
 				}
 			}
@@ -559,8 +550,6 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 
 		a.store.IncrementIteration(sessionID)
 		a.persistSessionCost(sessionID)
-		log.Printf("[agent] Iteration %d complete — %d new findings stored",
-			session.Iteration, iterResult.Inserted)
 	}
 }
 
@@ -626,9 +615,6 @@ func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *Gap
 		}
 
 		// Objective-only pivot — inject objective into LLM prompt as priority directive.
-		// The LLM picks the best tool for the objective. Still saves context vs
-		// having no guidance at all.
-		log.Printf("[agent] Discovery pivot (objective): %s — %s", action.Objective, action.Reason)
 		prompt := agentCtx.FormatToolSelectWithObjective(gap, available, &action)
 
 		systemPrompt := a.loadPrompt("tool_select.md",
@@ -647,8 +633,21 @@ func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *Gap
 		// Annotate the reason with discovery context.
 		decision.Reason = fmt.Sprintf("[DISCOVERY] %s — %s", action.Objective, decision.Reason)
 
-		// Validate + normalize (same as normal path below).
+		// Validate + normalize — fall back to gap tools if LLM hallucinated.
 		if !allowedSet[strings.ToLower(decision.Tool)] {
+			// Try gap-based fallback (same logic as normal path).
+			if gap != nil {
+				for _, ts := range available {
+					for _, gapTool := range gap.Available {
+						if strings.EqualFold(ts.Name, gapTool) {
+							log.Printf("[agent] Discovery: LLM selected unavailable tool %q — falling back to gap tool %q", decision.Tool, ts.Name)
+							decision.Tool = ts.Name
+							decision.Reason = fmt.Sprintf("(fallback from %q, objective: %s) %s", decision.Tool, action.Objective, decision.Reason)
+							return &decision, nil
+						}
+					}
+				}
+			}
 			return nil, fmt.Errorf("LLM selected tool %q which is not available (discovery objective: %s)", decision.Tool, action.Objective)
 		}
 		for _, ts := range available {
@@ -958,7 +957,6 @@ func (a *Agent) buildStdinFromFindings(sessionID string, manifest *tools.ToolMan
 		return nil
 	}
 
-	log.Printf("[agent] Piping %d findings to %s stdin", len(lines), manifest.Name)
 	return []byte(strings.Join(lines, "\n") + "\n")
 }
 
@@ -974,7 +972,6 @@ func (a *Agent) runTool(ctx context.Context, sessionID string, manifest *tools.T
 	// findings, but the target IS the domain" — common at session start.
 	if manifest.AcceptsStdin && args["target"] != "" {
 		target := args["target"]
-		log.Printf("[agent] No prior findings for %s stdin — using target %q as input", manifest.Name, target)
 		return a.runner.RunWithStdin(ctx, manifest, args, []byte(target+"\n"))
 	}
 
@@ -1028,8 +1025,6 @@ func (a *Agent) persistMemory(sessionID string) {
 			log.Printf("[agent] Failed to marshal action queue: %v", err)
 		}
 	}
-
-	log.Printf("[agent] Session memory persisted for %s", sessionID)
 }
 
 // restoreMemory loads previously persisted agent state from the database.
@@ -1040,37 +1035,34 @@ func (a *Agent) restoreMemory(sessionID string) bool {
 
 	// Failure tracker.
 	if data, err := a.store.LoadMemory(sessionID, memTypeFailures); err != nil {
-		log.Printf("[agent] Warning: failed to load failure tracker memory: %v", err)
+		// Non-fatal: start with fresh failure tracker.
 	} else if data != nil {
 		if err := a.failTracker.RestoreFrom(data); err != nil {
 			log.Printf("[agent] Warning: corrupt failure tracker memory, starting fresh: %v", err)
 		} else {
 			restored = true
-			log.Printf("[agent] Restored failure tracker state")
 		}
 	}
 
 	// Yield tracker.
 	if data, err := a.store.LoadMemory(sessionID, memTypeYield); err != nil {
-		log.Printf("[agent] Warning: failed to load yield tracker memory: %v", err)
+		// Non-fatal: start with fresh yield tracker.
 	} else if data != nil {
 		if err := a.yieldTracker.RestoreFrom(data); err != nil {
 			log.Printf("[agent] Warning: corrupt yield tracker memory, starting fresh: %v", err)
 		} else {
 			restored = true
-			log.Printf("[agent] Restored yield tracker state: %s", a.yieldTracker.ExhaustedSummary())
 		}
 	}
 
 	// Action queue.
 	if data, err := a.store.LoadMemory(sessionID, memTypeActions); err != nil {
-		log.Printf("[agent] Warning: failed to load action queue memory: %v", err)
+		// Non-fatal: start with fresh action queue.
 	} else if data != nil {
 		if err := a.actionQueue.RestoreFrom(data); err != nil {
 			log.Printf("[agent] Warning: corrupt action queue memory, starting fresh: %v", err)
 		} else {
 			restored = true
-			log.Printf("[agent] Restored action queue with %d pending actions", a.actionQueue.Len())
 		}
 	}
 
@@ -1112,7 +1104,6 @@ func (a *Agent) resolveTargetForTool(sessionID string, manifest *tools.ToolManif
 		urls := a.buildEndpointURLs(sessionID, target)
 		if len(urls) > 0 {
 			joined := strings.Join(urls, ",")
-			log.Printf("[agent] Expanding %q to %d HTTP endpoints for %s", target, len(urls), manifest.Name)
 			args["target"] = joined
 			return
 		}
@@ -1128,8 +1119,6 @@ func (a *Agent) resolveTargetForTool(sessionID string, manifest *tools.ToolManif
 		ips, err := a.store.GetFindingValues(sessionID, "ip", 254)
 		if err == nil && len(ips) > 0 {
 			narrowed := strings.Join(ips, ",")
-			log.Printf("[agent] Narrowing CIDR %q to %d discovered live hosts for %s: %s",
-				target, len(ips), manifest.Name, narrowed)
 			args["target"] = narrowed
 			return
 		}
@@ -1156,8 +1145,6 @@ func (a *Agent) resolveTargetForTool(sessionID string, manifest *tools.ToolManif
 		labels := strings.Split(target, ".")
 		if len(labels) >= 3 {
 			parent := strings.Join(labels[1:], ".")
-			log.Printf("[agent] Target %q looks like a subdomain — using parent domain %q for %s",
-				target, parent, manifest.Name)
 			args["target"] = parent
 		}
 	}

@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"fmt"
-	"log"
 	"strings"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
@@ -209,14 +208,7 @@ func setFromSlice(items []string) map[string]bool {
 
 // ── Logging helper ─────────────────────────────────────────────────────────
 
-// logSignals emits signal detection results for observability.
+// logSignals is a no-op — signal events are emitted through the event system.
 func logSignals(toolName string, signals []Signal) {
-	if len(signals) == 0 {
-		log.Printf("[intelligence] %s: no novel signals detected", toolName)
-		return
-	}
-	for _, s := range signals {
-		log.Printf("[intelligence] %s: signal %s (p%d, %s) — %s: %s",
-			toolName, s.SignalType, s.Priority, s.Confidence, s.Value, s.Context)
-	}
+	// Intentionally quiet — signals are visible through signals_detected events.
 }

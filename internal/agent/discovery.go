@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -295,14 +294,7 @@ func validateActions(actions []ActionSuggestion, toolIndex []ToolEntry) []Action
 	return valid
 }
 
-// logDiscoveryActions emits discovery recommendations for observability.
+// logDiscoveryActions is a no-op — discovery events are emitted through the event system.
 func logDiscoveryActions(actions []ActionSuggestion) {
-	if len(actions) == 0 {
-		log.Printf("[discovery] No follow-up actions recommended")
-		return
-	}
-	for _, a := range actions {
-		log.Printf("[discovery] P%d objective: %s — %s (signal: %s)",
-			a.Priority, a.Objective, a.Reason, a.SignalSource)
-	}
+	// Intentionally quiet — discovery events are visible through the event channel.
 }
