@@ -26,6 +26,12 @@ type AgentContext struct {
 	Iteration int
 	MaxIter   int
 	Resuming  bool // true if this is a resumed session (restored from previous run)
+	Quick     bool // true if --quick / triage mode is active
+
+	// FocusFilter narrows entity counting to findings whose values match
+	// these glob patterns (from plan FocusTargets + step TargetFilter).
+	// When non-empty, EntityCounts only reflects matching findings.
+	FocusFilter []string
 
 	EntityCounts   map[string]int           // entity_type → count
 	NotableItems   map[string][]NotableItem // entity_type → top N items
@@ -45,6 +51,9 @@ type AgentContext struct {
 
 	// Reflection history (from reflections table).
 	RecentReflections []ReflectionEntry // last N reflections for LLM context
+
+	// Bad decision feedback (from bad_decisions table).
+	BadDecisions []store.BadDecision // recent rejected tool selections for LLM feedback
 
 	// Recon tree state (hierarchical overlay on findings).
 	ReconTreeSummary string // compact tree view for LLM context (set by sub-agent)
@@ -124,6 +133,13 @@ type ContextBuilder struct {
 	// Configurable limits.
 	NotablePerType int // max notable items per entity type (default 5)
 	StagnationRuns int // runs-back to check for stagnation (default 3)
+
+	// Runtime flags (set once at agent startup, propagated to every context).
+	Quick bool // true if --quick / triage mode is active
+
+	// FocusFilter narrows entity counting when a plan has FocusTargets.
+	// Set by the agent loop from plan.FocusTargets before each Build() call.
+	FocusFilter []string
 }
 
 // NewContextBuilder creates a context builder.
@@ -144,17 +160,27 @@ func (cb *ContextBuilder) Build(session *store.Session) (*AgentContext, error) {
 		Mode:         session.Mode,
 		Objective:    session.Objective,
 		Iteration:    session.Iteration,
+		Quick:        cb.Quick,
 		EntityCounts: make(map[string]int),
 		NotableItems: make(map[string][]NotableItem),
 	}
 
-	// 1. Entity counts.
-	counts, err := cb.store.GetEntityCounts(session.ID)
-	if err != nil {
-		return nil, fmt.Errorf("get entity counts: %w", err)
-	}
-	for _, ec := range counts {
-		ctx.EntityCounts[ec.EntityType] = ec.Count
+	// 1. Entity counts (filtered by plan focus targets if active).
+	if len(cb.FocusFilter) > 0 {
+		filtered, err := cb.store.CountFindingsFiltered(session.ID, cb.FocusFilter)
+		if err != nil {
+			return nil, fmt.Errorf("count findings filtered: %w", err)
+		}
+		ctx.EntityCounts = filtered
+		ctx.FocusFilter = cb.FocusFilter
+	} else {
+		counts, err := cb.store.GetEntityCounts(session.ID)
+		if err != nil {
+			return nil, fmt.Errorf("get entity counts: %w", err)
+		}
+		for _, ec := range counts {
+			ctx.EntityCounts[ec.EntityType] = ec.Count
+		}
 	}
 
 	// 2. Notable items — top N per entity type.
@@ -295,6 +321,14 @@ func (cb *ContextBuilder) Build(session *store.Session) (*AgentContext, error) {
 		ctx.RecentReflections = convertReflections(reflections)
 	}
 
+	// 8d. Recent bad decisions — feed back to cheap LLM so it stops repeating.
+	badDecs, bdErr := cb.store.RecentBadDecisions(session.ID, 3)
+	if bdErr != nil {
+		log.Printf("[context] Bad decisions unavailable: %v", bdErr)
+	} else {
+		ctx.BadDecisions = badDecs
+	}
+
 	// 9. Recon tree summary — hierarchical attack surface view for LLM context.
 	// Non-fatal: if the tree is empty or query fails, we just skip it.
 	treeSummary, treeErr := cb.store.RenderTreeText(session.ID, 60)
@@ -345,6 +379,23 @@ GOAL: Comprehensive attack surface mapping.
 - Use quick/standard presets — cover all targets before deep scanning any one
 - Stop when all entity types in the chain have adequate coverage`
 	}
+}
+
+// quickModeDirective returns the quick/triage mode prompt injection text.
+// This reshapes agent behavior: prioritize likely issues over exhaustive coverage.
+func quickModeDirective() string {
+	return `=== QUICK MODE — TRIAGE APPROACH ===
+You are in QUICK/TRIAGE mode. This changes your strategy:
+- PRIORITIZE likely issues over exhaustive coverage
+- Run broad, fast tools first (quick presets) — NOT deep/intensive scans
+- When you notice something interesting (unusual port, interesting header,
+  error message, version with known CVEs), IMMEDIATELY investigate it
+- Skip methodical enumeration of every host/endpoint — focus on the 2-3
+  most promising attack vectors
+- Prefer tools that cover the most ground quickly (nmap quick, httpx, nuclei quick)
+- Stop early if you find confirmed vulnerabilities — don't keep enumerating
+- This is how an elite pentester works: scan fast, notice the anomaly, drill in
+=====================================`
 }
 
 // portScanStrategy returns staged port scanning guidance when port scanning
@@ -413,6 +464,11 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 
 	// --- Mode strategy ---
 	fmt.Fprintf(&b, "%s\n\n", modeStrategy(ac.Mode))
+
+	// --- Quick mode directive (overrides mode-specific depth guidance) ---
+	if ac.Quick {
+		fmt.Fprintf(&b, "%s\n\n", quickModeDirective())
+	}
 
 	// --- Port scanning strategy (when relevant) ---
 	if portStrategy := portScanStrategy(ac.Mode, ac.EntityCounts); portStrategy != "" {
@@ -549,6 +605,15 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 		b.WriteString("\n")
 	}
 
+	// --- Bad decisions (DO NOT repeat these) ---
+	if len(ac.BadDecisions) > 0 {
+		b.WriteString("IMPORTANT — Previous tool selection errors in this session (DO NOT repeat):\n")
+		for _, bd := range ac.BadDecisions {
+			fmt.Fprintf(&b, "  - Tried %s on %s: REJECTED because %s\n", bd.Tool, bd.Target, bd.Reason)
+		}
+		b.WriteString("\n")
+	}
+
 	// --- Gap hint (soft suggestion, not a constraint) ---
 	if gap != nil {
 		fmt.Fprintf(&b, "Suggested next gap: %s (%s)\n", gap.GapType, gap.Reason)
@@ -634,7 +699,11 @@ func (ac *AgentContext) FormatAnalysis(isDoneEval bool) string {
 	if ac.MaxIter > 0 {
 		fmt.Fprintf(&b, " of %d", ac.MaxIter)
 	}
-	b.WriteString("\n\n")
+	b.WriteString("\n")
+	if ac.Quick {
+		b.WriteString("QUICK MODE: Triage approach — prioritize likely issues, stop early on confirmed findings.\n")
+	}
+	b.WriteString("\n")
 
 	// Findings summary with notable items.
 	b.WriteString("Findings summary:\n")

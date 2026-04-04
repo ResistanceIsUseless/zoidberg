@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -70,6 +71,7 @@ type LLMCall struct {
 	Tier             string    `json:"tier"`
 	Provider         string    `json:"provider"`
 	Model            string    `json:"model"`
+	RequestedModel   string    `json:"requested_model,omitempty"`
 	PromptTokens     int       `json:"prompt_tokens"`
 	CompletionTokens int       `json:"completion_tokens"`
 	Cost             float64   `json:"cost"`
@@ -85,6 +87,17 @@ type LLMCall struct {
 type EntityCount struct {
 	EntityType string `json:"entity_type"`
 	Count      int    `json:"count"`
+}
+
+// BadDecision records a tool selection that was rejected (e.g., type mismatch,
+// tool not found). Fed back into the cheap LLM's prompt to prevent repeats.
+type BadDecision struct {
+	ID        int64     `json:"id"`
+	SessionID string    `json:"session_id"`
+	Tool      string    `json:"tool"`
+	Target    string    `json:"target"`
+	Reason    string    `json:"reason"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // ToolMetricRow holds historical effectiveness data for a single tool
@@ -218,6 +231,7 @@ func (s *Store) migrate() error {
 		tier              TEXT NOT NULL,
 		provider          TEXT NOT NULL,
 		model             TEXT NOT NULL,
+		requested_model   TEXT DEFAULT '',
 		prompt_tokens     INTEGER,
 		completion_tokens INTEGER,
 		cost              REAL,
@@ -227,6 +241,15 @@ func (s *Store) migrate() error {
 		prompt_hash       TEXT DEFAULT '',
 		response_text     TEXT DEFAULT '',
 		created_at        DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS bad_decisions (
+		id          INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id  TEXT NOT NULL REFERENCES sessions(id),
+		tool        TEXT NOT NULL,
+		target      TEXT,
+		reason      TEXT NOT NULL,
+		created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
 
 	CREATE TABLE IF NOT EXISTS session_memory (
@@ -269,6 +292,16 @@ func (s *Store) migrate() error {
 	CREATE INDEX IF NOT EXISTS idx_recon_session ON recon_nodes(session_id, node_type);
 	CREATE INDEX IF NOT EXISTS idx_recon_parent ON recon_nodes(parent_id);
 	CREATE INDEX IF NOT EXISTS idx_recon_expanded ON recon_nodes(session_id, expanded);
+
+	CREATE TABLE IF NOT EXISTS plans (
+		id          INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id  TEXT NOT NULL REFERENCES sessions(id),
+		revision    INTEGER NOT NULL DEFAULT 0,
+		plan_json   TEXT NOT NULL,
+		status      TEXT DEFAULT 'active',
+		created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+	CREATE INDEX IF NOT EXISTS idx_plans_session ON plans(session_id, status);
 	`
 	_, err := s.db.Exec(schema)
 	if err != nil {
@@ -283,6 +316,7 @@ func (s *Store) migrate() error {
 	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN fallback_provider TEXT DEFAULT ''")
 	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN prompt_hash TEXT DEFAULT ''")
 	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN response_text TEXT DEFAULT ''")
+	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN requested_model TEXT DEFAULT ''")
 
 	return nil
 }
@@ -628,6 +662,143 @@ func (s *Store) GetFindingsBySeverity(sessionID, severity string, limit int) ([]
 	return findings, rows.Err()
 }
 
+// CountFindingsFiltered returns entity counts for findings whose value
+// matches any of the provided glob patterns. Uses SQLite's native GLOB
+// operator. When patterns is empty, falls back to counting all findings.
+func (s *Store) CountFindingsFiltered(sessionID string, patterns []string) (map[string]int, error) {
+	if len(patterns) == 0 {
+		// Fall back to unfiltered counts.
+		counts, err := s.GetEntityCounts(sessionID)
+		if err != nil {
+			return nil, err
+		}
+		m := make(map[string]int, len(counts))
+		for _, ec := range counts {
+			m[ec.EntityType] = ec.Count
+		}
+		return m, nil
+	}
+
+	// Build WHERE clause: value GLOB ? OR value GLOB ? ...
+	clauses := make([]string, len(patterns))
+	args := make([]interface{}, 0, len(patterns)+1)
+	args = append(args, sessionID)
+	for i, p := range patterns {
+		clauses[i] = "value GLOB ?"
+		args = append(args, p)
+	}
+	filterClause := strings.Join(clauses, " OR ")
+
+	query := fmt.Sprintf(
+		`SELECT entity_type, COUNT(*) FROM findings
+		 WHERE session_id = ? AND (%s)
+		 GROUP BY entity_type`, filterClause)
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("count findings filtered: %w", err)
+	}
+	defer rows.Close()
+
+	counts := make(map[string]int)
+	for rows.Next() {
+		var entityType string
+		var count int
+		if err := rows.Scan(&entityType, &count); err != nil {
+			return nil, err
+		}
+		counts[entityType] = count
+	}
+	return counts, rows.Err()
+}
+
+// FindingsMatching returns distinct finding values matching any of the
+// glob patterns, deduplicated. Used to build filtered target lists for
+// tools when a plan step has a target filter.
+func (s *Store) FindingsMatching(sessionID string, patterns []string) ([]string, error) {
+	if len(patterns) == 0 {
+		return nil, nil
+	}
+
+	clauses := make([]string, len(patterns))
+	args := make([]interface{}, 0, len(patterns)+1)
+	args = append(args, sessionID)
+	for i, p := range patterns {
+		clauses[i] = "value GLOB ?"
+		args = append(args, p)
+	}
+	filterClause := strings.Join(clauses, " OR ")
+
+	query := fmt.Sprintf(
+		`SELECT DISTINCT value FROM findings
+		 WHERE session_id = ? AND (%s)
+		 ORDER BY value`, filterClause)
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("findings matching: %w", err)
+	}
+	defer rows.Close()
+
+	var values []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		values = append(values, v)
+	}
+	return values, rows.Err()
+}
+
+// TargetAnnotation represents an annotation enrichment on a finding.
+// Produced by subscope custom extractors (Change 5) that store metadata
+// keys like "annotation:api_backend" or "annotation:high_value_target".
+type TargetAnnotation struct {
+	Value      string `json:"value"`      // domain, IP, or URL
+	Annotation string `json:"annotation"` // e.g. "api_backend", "static_content"
+	Priority   string `json:"priority"`   // "high", "low", etc. (from confidence)
+}
+
+// GetTargetAnnotations returns all annotation-enriched findings for a session.
+// Annotations are stored as metadata keys with the "annotation:" prefix.
+func (s *Store) GetTargetAnnotations(sessionID string) ([]TargetAnnotation, error) {
+	rows, err := s.db.Query(
+		`SELECT value, metadata, confidence FROM findings
+		 WHERE session_id = ? AND metadata LIKE '%"annotation:%'
+		 ORDER BY value`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get target annotations: %w", err)
+	}
+	defer rows.Close()
+
+	var annotations []TargetAnnotation
+	for rows.Next() {
+		var value, metadata, confidence string
+		if err := rows.Scan(&value, &metadata, &confidence); err != nil {
+			return nil, err
+		}
+
+		// Parse metadata JSON to extract annotation keys.
+		var meta map[string]interface{}
+		if err := json.Unmarshal([]byte(metadata), &meta); err != nil {
+			continue
+		}
+		for k := range meta {
+			if strings.HasPrefix(k, "annotation:") {
+				annotations = append(annotations, TargetAnnotation{
+					Value:      value,
+					Annotation: strings.TrimPrefix(k, "annotation:"),
+					Priority:   confidence,
+				})
+			}
+		}
+	}
+	return annotations, rows.Err()
+}
+
 // ---------------------------------------------------------------------------
 // Tool Runs
 // ---------------------------------------------------------------------------
@@ -747,9 +918,9 @@ func (s *Store) GetRawOutput(runID int64) (stdout, stderr []byte, err error) {
 // SaveLLMCall records an LLM invocation for cost tracking and debugging.
 func (s *Store) SaveLLMCall(sessionID string, call LLMCall) error {
 	_, err := s.db.Exec(
-		`INSERT INTO llm_calls (session_id, tier, provider, model, prompt_tokens, completion_tokens, cost, purpose, latency_ms, fallback_provider, prompt_hash, response_text)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sessionID, call.Tier, call.Provider, call.Model,
+		`INSERT INTO llm_calls (session_id, tier, provider, model, requested_model, prompt_tokens, completion_tokens, cost, purpose, latency_ms, fallback_provider, prompt_hash, response_text)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sessionID, call.Tier, call.Provider, call.Model, call.RequestedModel,
 		call.PromptTokens, call.CompletionTokens, call.Cost, call.Purpose,
 		call.LatencyMs, call.FallbackProvider, call.PromptHash, call.ResponseText,
 	)
@@ -769,8 +940,11 @@ func (s *Store) GetSessionCost(sessionID string) (cost float64, tokens int, err 
 // GetLLMCalls returns all LLM calls for a session.
 func (s *Store) GetLLMCalls(sessionID string) ([]LLMCall, error) {
 	rows, err := s.db.Query(
-		`SELECT id, session_id, tier, provider, model, prompt_tokens,
-		        completion_tokens, cost, purpose, created_at
+		`SELECT id, session_id, tier, provider, model, COALESCE(requested_model, ''),
+		        prompt_tokens, completion_tokens, cost, purpose,
+		        COALESCE(latency_ms, 0), COALESCE(fallback_provider, ''),
+		        COALESCE(prompt_hash, ''), COALESCE(response_text, ''),
+		        created_at
 		 FROM llm_calls WHERE session_id = ? ORDER BY created_at ASC`,
 		sessionID,
 	)
@@ -783,13 +957,56 @@ func (s *Store) GetLLMCalls(sessionID string) ([]LLMCall, error) {
 	for rows.Next() {
 		var c LLMCall
 		if err := rows.Scan(&c.ID, &c.SessionID, &c.Tier, &c.Provider, &c.Model,
-			&c.PromptTokens, &c.CompletionTokens, &c.Cost, &c.Purpose,
-			&c.CreatedAt); err != nil {
+			&c.RequestedModel, &c.PromptTokens, &c.CompletionTokens, &c.Cost,
+			&c.Purpose, &c.LatencyMs, &c.FallbackProvider, &c.PromptHash,
+			&c.ResponseText, &c.CreatedAt); err != nil {
 			return nil, err
 		}
 		calls = append(calls, c)
 	}
 	return calls, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// Bad Decisions (feedback loop for cheap LLM)
+// ---------------------------------------------------------------------------
+
+// SaveBadDecision records a tool selection that was rejected before execution.
+func (s *Store) SaveBadDecision(sessionID, tool, target, reason string) error {
+	_, err := s.db.Exec(
+		`INSERT INTO bad_decisions (session_id, tool, target, reason)
+		 VALUES (?, ?, ?, ?)`,
+		sessionID, tool, target, reason,
+	)
+	return err
+}
+
+// RecentBadDecisions returns the last N bad decisions for a session,
+// newest first. These are injected into the cheap LLM prompt to prevent
+// the same mistake from repeating.
+func (s *Store) RecentBadDecisions(sessionID string, limit int) ([]BadDecision, error) {
+	rows, err := s.db.Query(
+		`SELECT id, session_id, tool, COALESCE(target, ''), reason, created_at
+		 FROM bad_decisions
+		 WHERE session_id = ?
+		 ORDER BY created_at DESC
+		 LIMIT ?`,
+		sessionID, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var decisions []BadDecision
+	for rows.Next() {
+		var d BadDecision
+		if err := rows.Scan(&d.ID, &d.SessionID, &d.Tool, &d.Target, &d.Reason, &d.CreatedAt); err != nil {
+			return nil, err
+		}
+		decisions = append(decisions, d)
+	}
+	return decisions, rows.Err()
 }
 
 // ---------------------------------------------------------------------------
@@ -927,6 +1144,70 @@ func (s *Store) GetRecentReflections(sessionID string, limit int) ([]ReflectionR
 		reflections = append(reflections, r)
 	}
 	return reflections, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// Plans
+// ---------------------------------------------------------------------------
+
+// SavePlan stores an execution plan, superseding any previous active plan
+// for the same session. Returns the new plan's row ID.
+func (s *Store) SavePlan(sessionID string, revision int, planJSON string) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	// Mark any previous active plans as superseded.
+	_, err = tx.Exec(
+		`UPDATE plans SET status = 'superseded' WHERE session_id = ? AND status = 'active'`,
+		sessionID,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("supersede old plans: %w", err)
+	}
+
+	res, err := tx.Exec(
+		`INSERT INTO plans (session_id, revision, plan_json, status) VALUES (?, ?, ?, 'active')`,
+		sessionID, revision, planJSON,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("insert plan: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit: %w", err)
+	}
+
+	id, _ := res.LastInsertId()
+	return id, nil
+}
+
+// GetActivePlan returns the currently active plan JSON for a session, or empty string if none.
+func (s *Store) GetActivePlan(sessionID string) (string, int, error) {
+	var planJSON string
+	var revision int
+	err := s.db.QueryRow(
+		`SELECT plan_json, revision FROM plans WHERE session_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1`,
+		sessionID,
+	).Scan(&planJSON, &revision)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return "", 0, nil
+		}
+		return "", 0, fmt.Errorf("get active plan: %w", err)
+	}
+	return planJSON, revision, nil
+}
+
+// CompletePlan marks the active plan as completed for a session.
+func (s *Store) CompletePlan(sessionID string) error {
+	_, err := s.db.Exec(
+		`UPDATE plans SET status = 'completed' WHERE session_id = ? AND status = 'active'`,
+		sessionID,
+	)
+	return err
 }
 
 // ---------------------------------------------------------------------------

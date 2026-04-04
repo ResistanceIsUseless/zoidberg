@@ -98,7 +98,8 @@ type Usage struct {
 type LLMCallRecord struct {
 	Tier             string
 	Provider         string
-	Model            string
+	Model            string // actual model that served the request (from API response)
+	RequestedModel   string // model that was requested (from tier config)
 	PromptTokens     int
 	CompletionTokens int
 	Cost             float64
@@ -526,11 +527,12 @@ func (r *Router) Complete(ctx context.Context, tier string, messages []Message) 
 	if err == nil {
 		r.markProviderHealthy(client.Name())
 		r.trackCost(ctx, tier, trackInfo{
-			Usage:        resp.Usage,
-			Model:        resp.Model,
-			LatencyMs:    latency,
-			ResponseText: truncateResponse(resp.Content),
-			PromptHash:   promptHash,
+			Usage:          resp.Usage,
+			Model:          resp.Model,
+			RequestedModel: model,
+			LatencyMs:      latency,
+			ResponseText:   truncateResponse(resp.Content),
+			PromptHash:     promptHash,
 		})
 		return resp, nil
 	}
@@ -579,6 +581,7 @@ func (r *Router) Complete(ctx context.Context, tier string, messages []Message) 
 			r.trackCost(ctx, tier, trackInfo{
 				Usage:            resp.Usage,
 				Model:            resp.Model,
+				RequestedModel:   model,
 				LatencyMs:        latency,
 				FallbackProvider: fb.Provider,
 				ResponseText:     truncateResponse(resp.Content),
@@ -613,11 +616,12 @@ func (r *Router) CompleteRaw(ctx context.Context, tier string, req CompletionReq
 	if err == nil {
 		r.markProviderHealthy(client.Name())
 		r.trackCost(ctx, tier, trackInfo{
-			Usage:        resp.Usage,
-			Model:        resp.Model,
-			LatencyMs:    latency,
-			ResponseText: truncateResponse(resp.Content),
-			PromptHash:   promptHash,
+			Usage:          resp.Usage,
+			Model:          resp.Model,
+			RequestedModel: model,
+			LatencyMs:      latency,
+			ResponseText:   truncateResponse(resp.Content),
+			PromptHash:     promptHash,
 		})
 		return resp, client, nil
 	}
@@ -663,6 +667,7 @@ func (r *Router) CompleteRaw(ctx context.Context, tier string, req CompletionReq
 			r.trackCost(ctx, tier, trackInfo{
 				Usage:            resp.Usage,
 				Model:            resp.Model,
+				RequestedModel:   model,
 				LatencyMs:        latency,
 				FallbackProvider: fb.Provider,
 				ResponseText:     truncateResponse(resp.Content),
@@ -711,7 +716,8 @@ func purposeFromCtx(ctx context.Context) string {
 // trackInfo carries metadata about a completed LLM call for cost tracking.
 type trackInfo struct {
 	Usage            Usage
-	Model            string
+	Model            string // actual model that served the request (from API response)
+	RequestedModel   string // model that was requested (from tier config)
 	LatencyMs        int64
 	FallbackProvider string // non-empty if fallback was used
 	ResponseText     string // truncated response text
@@ -739,6 +745,7 @@ func (r *Router) trackCost(ctx context.Context, tier string, info trackInfo) {
 			Tier:             tier,
 			Provider:         provider,
 			Model:            info.Model,
+			RequestedModel:   info.RequestedModel,
 			PromptTokens:     info.Usage.PromptTokens,
 			CompletionTokens: info.Usage.CompletionTokens,
 			Cost:             info.Usage.EstimatedCost,

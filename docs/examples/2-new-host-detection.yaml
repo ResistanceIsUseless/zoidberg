@@ -1,0 +1,173 @@
+# =============================================================================
+# Recipe 2: New Host / New Service Detection (Scheduled)
+# Detects new subdomains, services, and high-level changes to known endpoints.
+# Designed for cron/scheduled execution with diff-based alerting.
+# =============================================================================
+version: "1.0.0"
+title: "New Host & Service Detection - Scheduled Monitor"
+description: >
+  Scheduled asset monitoring agent. Enumerates subdomains and probes services
+  on a recurring basis, compares against a known baseline, and reports new or
+  changed assets. Designed for continuous attack surface monitoring.
+
+settings:
+  goose_provider: "anthropic"
+  goose_model: "claude-sonnet-4-20250514"
+  temperature: 0.1
+  max_turns: 100
+
+parameters:
+  - key: target_domain
+    input_type: string
+    requirement: required
+    description: "Domain to monitor (e.g., example.com)"
+
+  - key: baseline_dir
+    input_type: string
+    requirement: optional
+    default: "./monitoring-baseline"
+    description: "Directory storing baseline data between runs"
+
+  - key: alert_webhook
+    input_type: string
+    requirement: optional
+    default: ""
+    description: "Slack/Discord/Teams webhook URL for change notifications (leave empty to skip)"
+
+  - key: monitor_ports
+    input_type: string
+    requirement: optional
+    default: "80,443,8080,8443,8000,3000,9090,9443"
+    description: "Comma-separated ports to probe for HTTP services"
+
+instructions: |
+  You are a continuous attack surface monitoring agent. Your job is to detect
+  changes to {{ target_domain }}'s external footprint.
+
+  ## Monitoring Cycle
+
+  ### 1. Enumerate Current State
+  Collect the current snapshot of the attack surface:
+
+  **Subdomain Enumeration:**
+  ```
+  subfinder -d {{ target_domain }} -all -silent | sort -u > {{ baseline_dir }}/current-subdomains.txt
+  ```
+
+  **DNS Resolution:**
+  ```
+  dnsx -l {{ baseline_dir }}/current-subdomains.txt -a -cname -resp -silent \
+    | sort -u > {{ baseline_dir }}/current-dns.txt
+  ```
+
+  **HTTP Probing:**
+  ```
+  httpx -l {{ baseline_dir }}/current-subdomains.txt \
+    -ports {{ monitor_ports }} \
+    -status-code -title -tech-detect -content-length \
+    -follow-redirects -json -silent \
+    -o {{ baseline_dir }}/current-http.json
+  ```
+
+  **Service Fingerprinting (top ports only for speed):**
+  Extract unique IPs from DNS results, then:
+  ```
+  nmap -sV --top-ports 100 -T4 -iL {{ baseline_dir }}/current-ips.txt \
+    -oG {{ baseline_dir }}/current-services.gnmap
+  ```
+
+  ### 2. Compare Against Baseline
+  If baseline files exist from a prior run, diff them:
+
+  **New Subdomains:**
+  ```
+  comm -13 {{ baseline_dir }}/baseline-subdomains.txt \
+    {{ baseline_dir }}/current-subdomains.txt > {{ baseline_dir }}/new-subdomains.txt
+  ```
+
+  **Removed Subdomains:**
+  ```
+  comm -23 {{ baseline_dir }}/baseline-subdomains.txt \
+    {{ baseline_dir }}/current-subdomains.txt > {{ baseline_dir }}/removed-subdomains.txt
+  ```
+
+  **HTTP Changes:**
+  Compare current-http.json against baseline-http.json:
+  - New endpoints (hosts/ports now responding that weren't before)
+  - Removed endpoints (hosts/ports no longer responding)
+  - Status code changes (e.g., 403 -> 200, 200 -> 500)
+  - Title changes (indicates app or content change)
+  - Technology changes (new framework, new server software)
+  - TLS certificate changes
+
+  **Service Changes:**
+  Compare service scans for:
+  - New open ports
+  - Closed ports (service removed)
+  - Version changes (upgrades or downgrades — both matter)
+
+  ### 3. Assess & Triage Changes
+  For each detected change, assess risk:
+  - **CRITICAL**: New admin panels, new databases exposed, new dev/staging environments
+  - **HIGH**: New subdomains with services, significant technology changes, TLS issues
+  - **MEDIUM**: New content on existing endpoints, minor version changes
+  - **LOW**: Cosmetic changes, expected maintenance changes
+  - **INFO**: Subdomain churn with no services
+
+  ### 4. Rotate Baseline
+  After analysis, promote current state to baseline:
+  ```
+  cp {{ baseline_dir }}/current-subdomains.txt {{ baseline_dir }}/baseline-subdomains.txt
+  cp {{ baseline_dir }}/current-dns.txt {{ baseline_dir }}/baseline-dns.txt
+  cp {{ baseline_dir }}/current-http.json {{ baseline_dir }}/baseline-http.json
+  cp {{ baseline_dir }}/current-services.gnmap {{ baseline_dir }}/baseline-services.gnmap
+  ```
+
+  ### 5. Generate Report & Alert
+  Create {{ baseline_dir }}/change-report-$(date +%Y%m%d-%H%M%S).md with:
+  - Summary: # new hosts, # removed hosts, # changed services
+  - Detailed change list with risk assessment
+  - Recommended actions for high/critical changes
+
+  If alert_webhook is set ({{ alert_webhook }}), send a summary notification.
+  Format for Slack-compatible webhook:
+  ```
+  curl -X POST -H 'Content-type: application/json' \
+    --data '{"text":"EASM Alert: <N> changes detected on {{ target_domain }}. <summary>"}' \
+    "{{ alert_webhook }}"
+  ```
+
+  ### 6. First Run Behavior
+  If no baseline files exist, this is the initial run:
+  - Establish the baseline (save current as baseline)
+  - Report the full asset inventory as "Initial Baseline Established"
+  - Do NOT generate diff alerts on first run
+
+prompt: |
+  Run the monitoring cycle for {{ target_domain }}.
+  Baseline directory: {{ baseline_dir }}.
+
+  If baseline files exist, compare and report changes.
+  If this is the first run, establish the baseline and report the initial inventory.
+
+activities:
+  - "message: **Attack Surface Monitor**\n\nTarget: `{{ target_domain }}`\n\nSelect an action below."
+  - "Run monitoring cycle for {{ target_domain }}"
+  - "Show current baseline summary"
+  - "Force re-baseline (reset change tracking)"
+
+extensions:
+  - type: builtin
+    name: developer
+    display_name: Developer
+    timeout: 600
+    bundled: true
+
+# Retry logic: ensure enumeration tools completed successfully
+retry:
+  max_retries: 2
+  timeout_seconds: 60
+  checks:
+    - type: shell
+      command: "test -s {{ baseline_dir }}/current-subdomains.txt"
+  on_failure: "echo 'Subdomain enumeration produced no results. Check network connectivity and tool installation.'"

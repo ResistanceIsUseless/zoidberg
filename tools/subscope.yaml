@@ -87,6 +87,26 @@ parsing:
           metadata_key: "cloud_hosted"
           confidence: "high"
 
+        # Target annotations (Change 5): enrich findings with context
+        # that influences downstream tool selection and preset choices.
+        - name: "api_backend_annotation"
+          json_filter: '.resolved_domains[] | select(.dns_records.CLOUD_SERVICE != null) | select(.dns_records.CLOUD_SERVICE | test("API.Gateway|Lambda|Cloud.Run|App.Engine")) | .domain'
+          entity_type: "domain"
+          metadata_key: "annotation:api_backend"
+          confidence: "high"
+
+        - name: "static_content_annotation"
+          json_filter: '.resolved_domains[] | select(.dns_records.CLOUD_SERVICE != null) | select(.dns_records.CLOUD_SERVICE | test("CloudFront|Cloudflare|Fastly|S3|Static")) | .domain'
+          entity_type: "domain"
+          metadata_key: "annotation:static_content"
+          confidence: "low"
+
+        - name: "high_value_target_annotation"
+          json_filter: '.resolved_domains[] | select(.domain | test("api|admin|internal|staging|dev|qa")) | .domain'
+          entity_type: "domain"
+          metadata_key: "annotation:high_value_target"
+          confidence: "high"
+
   llm_review:
     enabled: true
     trigger: "on_new_entity_types"  # only if subscope found entity types we haven't seen

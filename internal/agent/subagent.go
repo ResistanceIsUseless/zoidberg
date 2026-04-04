@@ -646,7 +646,9 @@ func (sa *SubAgent) llmSelectTool(prompt string, available []tools.ToolSummary) 
 		{Role: "user", Content: prompt},
 	}
 
-	decision, err := llm.CompleteStructured[ToolDecision](llm.WithPurpose(sa.ctx, "subagent_tool_select"), sa.coordinator.router, "cheap", messages)
+	decision, err := llm.CompleteStructured[ToolDecision](llm.WithPurpose(sa.ctx, "subagent_tool_select"), sa.coordinator.router, "cheap", messages,
+		toolNameValidator(available),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("LLM tool select: %w", err)
 	}

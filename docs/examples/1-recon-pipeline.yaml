@@ -1,0 +1,180 @@
+# =============================================================================
+# Security Reconnaissance Pipeline - Main Orchestrator
+# 12-phase pipeline: Domain Recon → Subdomain Enum → DNS Brute → Port Scan →
+#   Web Detection → URL/Crawling → Vuln Scan → XSS → Leak Detection →
+#   Auth Testing → Advanced DAST → Repo Scanning
+# Uses: subscope, webscope, ProxyHawk + ProjectDiscovery toolchain
+# =============================================================================
+version: "1.0.0"
+title: "Security Reconnaissance Pipeline"
+description: >
+  Modular recon and vulnerability assessment pipeline. Each phase is a
+  sub-recipe with defined inputs/outputs. Tools live in ~/go/bin.
+
+settings:
+  goose_provider: "anthropic"
+  goose_model: "claude-sonnet-4-20250514"
+  temperature: 0.2
+  max_turns: 250
+
+parameters:
+  - key: target_org
+    input_type: string
+    requirement: required
+    description: "Organization name (for ASN/WHOIS/GitHub lookups)"
+  - key: target_domain
+    input_type: string
+    requirement: required
+    description: "Primary target domain (e.g., example.com)"
+  - key: work_dir
+    input_type: string
+    requirement: optional
+    default: "./recon"
+    description: "Working directory for all output artifacts"
+
+instructions: |
+  You are a security researcher running a full reconnaissance pipeline against
+  {{ target_org }} ({{ target_domain }}). Working directory: {{ work_dir }}.
+
+  ## Principles
+  - Every step informs the next. Read output before deciding what to run.
+  - Go deeper, not wider. Fully test interesting findings before moving on.
+  - Validate everything. Never report raw tool output as a finding.
+  - Track what you've found. Maintain a running model of the target surface.
+
+  ## Tool Locations
+  Go tools are in ~/go/bin. Python tools via pip. Docker for DAST scanners.
+  If a tool is missing, install it using the commands in each sub-recipe.
+
+  ## Pipeline (each phase feeds the next)
+  1. **domain_recon** — Root domains, ASN/CIDR, subscope -a, certgraph
+  2. **subdomain_enum** — Passive expansion: subscope -p, amass, chaos, gau, wayback
+  3. **dns_brute** — Active brute force: subscope -b, shuffledns, puredns
+  4. **port_scan** — nmap service detection, zmap for large scope, ProxyHawk for proxies
+  5. **web_detect** — httpx probing, webscope quick, webanalyze, cdncheck
+  6. **url_crawl** — webscope in-depth, katana crawling, archive mining, JS/param extraction
+  7. **vuln_scan** — nuclei templates, ProxyHawk -mode vulns
+  8. **xss_test** — kxss reflection triage, dalfox full scan
+  9. **leak_detect** — webscope patterns, postleaks, Google dorks, nuclei exposure templates
+  10. **auth_test** — authz0 framework, manual IDOR/privilege escalation guidance
+  11. **advanced_dast** — Dastardly, OWASP ZAP, ProxyHawk SSRF (154 test cases)
+  12. **repo_scan** — trufflehog, gitleaks, gitGraber, GitHub endpoint discovery
+
+  ## Key Data Files (accumulated across phases)
+  - domains.txt, subdomains.txt, ips.txt, cidr.txt
+  - subscope_output.json, hosts_ports.txt
+  - http_endpoints.txt, httpx_output.json
+  - webscope_output.jsonl, crawl_output.txt, all_urls.txt
+  - nuclei_findings.txt, dalfox.json
+
+  ## Between Phases
+  After each sub-recipe, review output and decide:
+  - Are there findings worth investigating deeper before moving on?
+  - Did we discover new scope (domains, CIDRs) to feed back to earlier phases?
+  - Should we skip a phase (e.g., skip auth_test if no login functionality)?
+
+  ## Final Report
+  After all phases, compile {{ work_dir }}/final-report.md with:
+  - Executive summary, total findings by severity
+  - Per-finding: title, severity, endpoint, description, repro, evidence, remediation
+
+prompt: |
+  Begin the security reconnaissance pipeline against {{ target_org }} / {{ target_domain }}.
+  Working directory: {{ work_dir }}.
+  Run phases in order. Review output between each phase.
+
+activities:
+  - "message: **Security Recon Pipeline**\n\nOrg: `{{ target_org }}`\nDomain: `{{ target_domain }}`\nWork dir: `{{ work_dir }}`"
+  - "Run full 12-phase pipeline"
+  - "Run phases 1-3 (domain/subdomain discovery only)"
+  - "Run phases 4-6 (services/crawling only)"
+  - "Run phases 7-12 (vulnerability testing only)"
+  - "Generate final report from existing results"
+
+extensions:
+  - type: builtin
+    name: developer
+    display_name: Developer
+    timeout: 600
+    bundled: true
+
+sub_recipes:
+  - name: domain_recon
+    description: "Phase 01: Root domains, ASN/CIDR, subscope -a, certgraph, WHOIS"
+    path: "{{ recipe_dir }}/sub-recipes/recon-01-domain-recon.yaml"
+    values:
+      target_org: "{{ target_org }}"
+      target_domain: "{{ target_domain }}"
+      work_dir: "{{ work_dir }}"
+
+  - name: subdomain_enum
+    description: "Phase 02: Passive subdomain expansion — subscope -p, amass, chaos, gau, wayback"
+    path: "{{ recipe_dir }}/sub-recipes/recon-02-subdomain-enum.yaml"
+    values:
+      target_domain: "{{ target_domain }}"
+      work_dir: "{{ work_dir }}"
+
+  - name: dns_brute
+    description: "Phase 03: Active DNS brute force — subscope -b, shuffledns, puredns"
+    path: "{{ recipe_dir }}/sub-recipes/recon-03-dns-brute.yaml"
+    values:
+      target_domain: "{{ target_domain }}"
+      work_dir: "{{ work_dir }}"
+
+  - name: port_scan
+    description: "Phase 04: Port scanning — nmap, zmap, ProxyHawk proxy detection"
+    path: "{{ recipe_dir }}/sub-recipes/recon-04-port-scan.yaml"
+    values:
+      work_dir: "{{ work_dir }}"
+
+  - name: web_detect
+    description: "Phase 05: Web service detection — httpx, webscope quick, webanalyze, cdncheck"
+    path: "{{ recipe_dir }}/sub-recipes/recon-05-web-detect.yaml"
+    values:
+      work_dir: "{{ work_dir }}"
+
+  - name: url_crawl
+    description: "Phase 06: URL collection & crawling — webscope in-depth, katana, archive mining"
+    path: "{{ recipe_dir }}/sub-recipes/recon-06-url-crawl.yaml"
+    values:
+      target_domain: "{{ target_domain }}"
+      work_dir: "{{ work_dir }}"
+
+  - name: vuln_scan
+    description: "Phase 07: Vulnerability scanning — nuclei templates, ProxyHawk -mode vulns"
+    path: "{{ recipe_dir }}/sub-recipes/recon-07-vuln-scan.yaml"
+    values:
+      work_dir: "{{ work_dir }}"
+
+  - name: xss_test
+    description: "Phase 08: XSS testing — kxss reflection triage, dalfox full scan"
+    path: "{{ recipe_dir }}/sub-recipes/recon-08-xss-test.yaml"
+    values:
+      work_dir: "{{ work_dir }}"
+
+  - name: leak_detect
+    description: "Phase 09: Leak detection — webscope patterns, postleaks, Google dorks"
+    path: "{{ recipe_dir }}/sub-recipes/recon-09-leak-detect.yaml"
+    values:
+      target_domain: "{{ target_domain }}"
+      work_dir: "{{ work_dir }}"
+
+  - name: auth_test
+    description: "Phase 10: Auth testing — authz0, manual IDOR/privesc guidance"
+    path: "{{ recipe_dir }}/sub-recipes/recon-10-auth-test.yaml"
+    values:
+      work_dir: "{{ work_dir }}"
+
+  - name: advanced_dast
+    description: "Phase 11: Advanced DAST — Dastardly, ZAP, ProxyHawk SSRF"
+    path: "{{ recipe_dir }}/sub-recipes/recon-11-advanced-dast.yaml"
+    values:
+      work_dir: "{{ work_dir }}"
+
+  - name: repo_scan
+    description: "Phase 12: Repo scanning — trufflehog, gitleaks, gitGraber"
+    path: "{{ recipe_dir }}/sub-recipes/recon-12-repo-scan.yaml"
+    values:
+      target_org: "{{ target_org }}"
+      target_domain: "{{ target_domain }}"
+      work_dir: "{{ work_dir }}"

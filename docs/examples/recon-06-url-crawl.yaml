@@ -1,0 +1,92 @@
+version: "1.0.0"
+title: "Phase 06 - URL Collection & Crawling"
+description: "webscope in-depth, katana crawling, archive mining, JS/param extraction."
+
+settings:
+  goose_provider: "anthropic"
+  goose_model: "claude-sonnet-4-20250514"
+  temperature: 0.1
+
+parameters:
+  - key: target_domain
+    input_type: string
+    requirement: required
+    description: "Primary target domain"
+  - key: work_dir
+    input_type: string
+    requirement: required
+    description: "Working directory"
+
+instructions: |
+  Phase 06: URL Collection & Crawling for {{ target_domain }}.
+  Reads {{ work_dir }}/http_endpoints.txt.
+
+  ## 1. webscope In-Depth Analysis (Primary)
+  JS analysis via jsluice, GraphQL/WebSocket discovery, 50+ pattern detection,
+  smart path variations, false positive filtering.
+  ```bash
+  cat {{ work_dir }}/http_endpoints.txt | webscope -flow in-depth \
+    -o {{ work_dir }}/webscope_output.jsonl
+  ```
+  For subscope JSON input: `webscope -i {{ work_dir }}/subscope_*.json -flow in-depth`
+  For nmap XML input: `webscope -i {{ work_dir }}/portscan.xml -flow in-depth`
+
+  ## 2. Katana Deep Crawling
+  ```bash
+  for endpoint in $(cat {{ work_dir }}/http_endpoints.txt); do
+    katana -u "$endpoint" -d 5 -jc -jsl -aff -kf all \
+      -mrs 5242880 -timeout 15 -retry 3 \
+      -s breadth-first -iqp -cs "$endpoint" \
+      -f url -sf url -rl 200 -p 20 -or -nc -silent
+  done | sort -u > {{ work_dir }}/crawl_output.txt
+  ```
+
+  ## 3. Archive URL Mining
+  ```bash
+  gau --subs "{{ target_domain }}" | sort -u > {{ work_dir }}/urls_gau.txt
+  waybackurls "{{ target_domain }}" | sort -u > {{ work_dir }}/urls_wayback.txt
+  ```
+
+  ## 4. Additional Crawlers
+  ```bash
+  gospider -S {{ work_dir }}/http_endpoints.txt -d 1 --other-source --sitemap --robots -t 10 \
+    -o {{ work_dir }}/gospider_output/ 2>/dev/null || true
+  ```
+
+  ## 5. JS File Discovery
+  ```bash
+  subjs -i {{ work_dir }}/http_endpoints.txt 2>/dev/null | sort -u > {{ work_dir }}/js_files.txt
+  ```
+
+  ## 6. Combine All URLs
+  ```bash
+  cat {{ work_dir }}/crawl_output.txt {{ work_dir }}/urls_gau.txt {{ work_dir }}/urls_wayback.txt \
+    {{ work_dir }}/js_files.txt 2>/dev/null | sort -u > {{ work_dir }}/all_urls.txt
+  ```
+
+  ## 7. Parameter Extraction
+  ```bash
+  cat {{ work_dir }}/all_urls.txt | unfurl --unique keys > {{ work_dir }}/parameters.txt
+  ```
+
+  ## What to Look For in webscope/JS Output
+  - API endpoints and paths (fetch/axios/XHR calls)
+  - Hardcoded tokens, API keys, secrets
+  - Internal hostnames or IPs
+  - WebSocket/GraphQL endpoints
+  - Hidden admin routes, feature flags, debug modes
+
+  ## Output Contract
+  - webscope_output.jsonl, crawl_output.txt, all_urls.txt
+  - js_files.txt, parameters.txt
+
+prompt: |
+  Run Phase 06 URL Collection for {{ target_domain }}.
+  Output to {{ work_dir }}.
+
+extensions:
+  - type: builtin
+    name: developer
+    display_name: Developer
+    timeout: 600
+    bundled: true

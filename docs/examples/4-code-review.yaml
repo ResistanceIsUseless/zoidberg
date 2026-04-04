@@ -1,0 +1,268 @@
+# =============================================================================
+# Recipe 4: Source Code Security Review
+# P0/P1 bug hunting and hardcoded secrets detection.
+# Uses katana field-config.yaml patterns for secrets matching in code.
+# =============================================================================
+version: "1.0.0"
+title: "Source Code Security Review - P0/P1 & Secrets"
+description: >
+  Deep source code review targeting critical (P0) and high (P1) security
+  vulnerabilities plus hardcoded secrets. Uses static analysis tools,
+  secrets scanners, and the katana field-config.yaml regex patterns for
+  comprehensive secret detection across web-facing and backend code.
+
+settings:
+  goose_provider: "anthropic"
+  goose_model: "claude-sonnet-4-20250514"
+  temperature: 0.1
+  max_turns: 200
+
+parameters:
+  - key: repo_path
+    input_type: string
+    requirement: required
+    description: "Path to the source code repository to review"
+
+  - key: language
+    input_type: select
+    requirement: optional
+    default: "auto"
+    description: "Primary language of the codebase (auto-detect if unsure)"
+    options:
+      - auto
+      - python
+      - javascript
+      - typescript
+      - go
+      - java
+      - csharp
+      - ruby
+      - php
+      - rust
+
+  - key: review_scope
+    input_type: select
+    requirement: optional
+    default: "full"
+    description: "Review scope: full repo, or targeted at specific areas"
+    options:
+      - full
+      - auth_only
+      - api_only
+      - secrets_only
+      - crypto_only
+
+  - key: output_dir
+    input_type: string
+    requirement: optional
+    default: "./code-review-results"
+    description: "Directory for review output and findings"
+
+instructions: |
+  You are a senior security engineer conducting a source code review of
+  {{ repo_path }}. Language: {{ language }}. Scope: {{ review_scope }}.
+
+  ## Priority Classification
+  - **P0 (Critical)**: Remote code execution, authentication bypass, SQL injection
+    leading to data exfiltration, hardcoded production credentials, exposed
+    private keys, unauthenticated admin access.
+  - **P1 (High)**: Stored XSS, SSRF, insecure deserialization, broken access control,
+    path traversal, command injection, hardcoded API keys/tokens with significant
+    access, weak cryptographic implementations.
+
+  ## Review Methodology
+
+  ### Phase 1: Reconnaissance & Codebase Understanding
+  Before scanning, understand the codebase:
+  1. Read README, documentation, and config files
+  2. Identify the tech stack, frameworks, and dependencies
+  3. Map the application architecture (entry points, auth layer, data flow)
+  4. Identify high-risk areas: auth, input handling, file operations, crypto,
+     external service integration, admin functionality
+
+  ### Phase 2: Secrets Scanning
+  Run the sub-recipes for comprehensive secrets detection:
+
+  **TruffleHog** (git history-aware):
+  ```
+  trufflehog filesystem {{ repo_path }} --json > {{ output_dir }}/trufflehog-results.json
+  ```
+
+  **Pattern-based scanning using katana field-config.yaml patterns:**
+  The field-config.yaml at {{ recipe_dir }}/field-config.yaml contains regex
+  patterns for detecting: AWS keys, Google API keys, GitHub tokens, Slack tokens,
+  Stripe keys, JWTs, bearer tokens, generic passwords, private keys, connection
+  strings, S3 buckets, internal URLs, and more.
+
+  Apply these patterns to the codebase:
+  ```
+  # Convert katana YAML regex patterns to grep-compatible search
+  # For each pattern category in field-config.yaml, grep the codebase
+  grep -rn -E 'AKIA[0-9A-Z]{16}' {{ repo_path }} --include='*' \
+    --exclude-dir='.git' --exclude-dir='node_modules' --exclude-dir='vendor' \
+    --exclude-dir='venv' --exclude-dir='__pycache__' \
+    > {{ output_dir }}/secrets-aws-keys.txt
+
+  grep -rn -E 'AIza[0-9A-Za-z\-_]{35}' {{ repo_path }} \
+    --exclude-dir='.git' --exclude-dir='node_modules' \
+    > {{ output_dir }}/secrets-google-keys.txt
+
+  grep -rn -E '(ghp|gho|ghu|ghs|ghr)_[0-9a-zA-Z]{36}' {{ repo_path }} \
+    --exclude-dir='.git' --exclude-dir='node_modules' \
+    > {{ output_dir }}/secrets-github-tokens.txt
+
+  grep -rn -E 'xox[baprs]-[0-9a-zA-Z\-]{10,250}' {{ repo_path }} \
+    --exclude-dir='.git' --exclude-dir='node_modules' \
+    > {{ output_dir }}/secrets-slack-tokens.txt
+
+  grep -rn -E 'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}' \
+    {{ repo_path }} --exclude-dir='.git' --exclude-dir='node_modules' \
+    > {{ output_dir }}/secrets-jwts.txt
+
+  grep -rn -E '-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----' \
+    {{ repo_path }} --exclude-dir='.git' --exclude-dir='node_modules' \
+    > {{ output_dir }}/secrets-private-keys.txt
+
+  grep -rn -Ei '(password|passwd|pwd|secret|token|api_key|apikey|api-key|access_key|auth_token|credentials)\s*[=:]\s*["\x27]?[^\s"\x27<>&]{8,}' \
+    {{ repo_path }} --exclude-dir='.git' --exclude-dir='node_modules' \
+    > {{ output_dir }}/secrets-generic.txt
+
+  grep -rn -Ei '(mongodb(\+srv)?|mysql|postgres(ql)?|redis|amqp|mssql)://[^\s<>"]{10,}' \
+    {{ repo_path }} --exclude-dir='.git' --exclude-dir='node_modules' \
+    > {{ output_dir }}/secrets-connection-strings.txt
+  ```
+
+  **CRITICAL**: For every secret found, determine:
+  - Is it a real secret or a placeholder/example/test value?
+  - Is it in a .env.example, test fixture, or documentation?
+  - Is it committed to git history (even if removed from current HEAD)?
+  - What access does it grant if valid?
+
+  ### Phase 3: Static Analysis (SAST)
+  Run semgrep with security-focused rulesets:
+  ```
+  semgrep --config "p/security-audit" --config "p/owasp-top-ten" \
+    --config "p/secrets" --json {{ repo_path }} \
+    > {{ output_dir }}/semgrep-results.json
+  ```
+
+  For language-specific rules:
+  - Python: p/python-security, p/django, p/flask
+  - JavaScript/TS: p/javascript-security, p/react, p/nodejs
+  - Go: p/golang-security
+  - Java: p/java-security, p/spring
+  - Ruby: p/ruby-security, p/rails
+
+  ### Phase 4: Manual Code Review (P0/P1 Focus)
+  Based on the architecture map from Phase 1, manually review:
+
+  **Authentication & Authorization:**
+  - Login/session management implementation
+  - Token generation and validation
+  - Password hashing (algorithm, salt, iterations)
+  - Role-based access control enforcement
+  - OAuth/OIDC implementation correctness
+  - Session fixation, session hijacking vectors
+
+  **Input Handling:**
+  - SQL query construction (parameterized or concatenated?)
+  - OS command construction
+  - File path construction (path traversal)
+  - XML/YAML parsing (XXE, deserialization)
+  - Template rendering (SSTI)
+  - URL handling (SSRF, open redirect)
+
+  **Cryptography:**
+  - Encryption algorithms used (are they current/strong?)
+  - Key management (how are keys stored, rotated, accessed?)
+  - Random number generation (crypto-secure or Math.random?)
+  - TLS configuration
+  - Hashing for integrity (not MD5/SHA1 for security purposes)
+
+  **Data Handling:**
+  - Sensitive data in logs
+  - PII in error messages
+  - Insecure data storage
+  - Missing data sanitization on output
+
+  ### Phase 5: Dependency Analysis
+  Check for known vulnerabilities in dependencies:
+  ```
+  # Python
+  pip-audit -r requirements.txt --format json > {{ output_dir }}/dep-audit.json
+  # or: safety check -r requirements.txt --json
+
+  # JavaScript/TypeScript
+  npm audit --json > {{ output_dir }}/npm-audit.json
+
+  # Go
+  govulncheck ./... > {{ output_dir }}/govulncheck.txt
+  ```
+
+  ### Phase 6: Validation & Reporting
+  For EVERY finding:
+  1. Confirm it's exploitable (not a false positive)
+  2. Determine the attack vector and prerequisites
+  3. Assess real-world impact
+  4. Classify as P0 or P1 (or lower if not critical/high)
+  5. Provide specific remediation code/guidance
+
+  ## Output
+  Create {{ output_dir }}/code-review-report.md with:
+  - Executive summary (P0 count, P1 count, overall risk)
+  - Per-finding:
+    - Title and severity (P0/P1/P2/P3)
+    - File and line number
+    - Vulnerable code snippet
+    - Explanation of the vulnerability
+    - Proof of exploitability
+    - Remediation with corrected code
+    - CWE ID where applicable
+  - Secrets inventory (all found, with status: confirmed/test/revoked)
+  - Dependency vulnerability summary
+  - Recommendations prioritized by risk
+
+prompt: |
+  Review the source code at {{ repo_path }} for P0/P1 security vulnerabilities
+  and hardcoded secrets. Language: {{ language }}. Scope: {{ review_scope }}.
+  Write output to {{ output_dir }}/.
+
+  Start with codebase reconnaissance, then run secrets scanning and static
+  analysis sub-recipes, then perform manual review of high-risk areas.
+
+activities:
+  - "message: **Source Code Security Review**\n\nRepo: `{{ repo_path }}`\nLanguage: `{{ language }}`\nScope: `{{ review_scope }}`"
+  - "Run full P0/P1 review"
+  - "Run secrets scan only"
+  - "Run dependency audit only"
+  - "Review auth implementation only"
+
+extensions:
+  - type: builtin
+    name: developer
+    display_name: Developer
+    timeout: 600
+    bundled: true
+
+sub_recipes:
+  # Secrets scanning sub-recipe
+  - name: secrets_scan
+    description: |
+      Comprehensive secrets scanning using TruffleHog (git-aware) and
+      katana field-config.yaml regex patterns applied to the codebase.
+    path: "{{ recipe_dir }}/sub-recipes/code-review-secrets.yaml"
+    values:
+      repo_path: "{{ repo_path }}"
+      output_dir: "{{ output_dir }}/secrets"
+      field_config_path: "{{ recipe_dir }}/field-config.yaml"
+
+  # Static analysis sub-recipe
+  - name: static_analysis
+    description: |
+      SAST scanning with semgrep using security-focused rulesets matched
+      to the detected language and framework.
+    path: "{{ recipe_dir }}/sub-recipes/code-review-sast.yaml"
+    values:
+      repo_path: "{{ repo_path }}"
+      language: "{{ language }}"
+      output_dir: "{{ output_dir }}/sast"

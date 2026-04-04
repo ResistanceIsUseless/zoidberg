@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/llm"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
@@ -10,12 +11,36 @@ import (
 )
 
 // ReflectionResult contains the agent's self-evaluation after tool execution.
+// Used by the existing non-plan reflection path (ReflectOnResult).
 type ReflectionResult struct {
 	QualityScore  float64  `json:"quality_score"` // 0-1
 	Issues        []string `json:"issues"`
 	Suggestions   []string `json:"suggestions"`
 	ShouldRetry   bool     `json:"should_retry"`
 	YieldEstimate string   `json:"yield_estimate"` // "high", "medium", "low"
+}
+
+// PlanReflectionResult is the output of a plan-aware post-tool quality check.
+// Returned by ReflectOnPlanStep — includes action routing for the plan loop.
+type PlanReflectionResult struct {
+	// QualityScore from 0.0 (useless) to 1.0 (excellent output).
+	QualityScore float64 `json:"quality_score"`
+
+	// MeetsExpectation indicates whether the output aligns with what the
+	// plan step expected. False triggers retry or plan revision.
+	MeetsExpectation bool `json:"meets_expectation"`
+
+	// Issues describes problems detected in the tool output.
+	Issues []string `json:"issues,omitempty"`
+
+	// Action is what the agent should do next.
+	// Values: "continue" (move to next step), "retry" (same tool, different
+	// args), "retry_alternative" (different tool for same step), "revise_plan"
+	Action string `json:"action"`
+
+	// RetryArgs is populated when Action is "retry" — suggested argument
+	// changes.
+	RetryArgs map[string]string `json:"retry_args,omitempty"`
 }
 
 // ReflectOnResult analyzes a tool execution result and provides self-evaluation.
@@ -71,6 +96,117 @@ Respond with ONLY valid JSON.`, decision.Tool, result.Command, result.ExitCode,
 
 	return &reflection, nil
 }
+
+// ReflectOnPlanStep performs a plan-aware post-tool reflection. Unlike
+// ReflectOnResult (which fires only on zero-yield/error), this runs after
+// every plan-guided tool execution and returns an action the plan loop
+// can use to retry, pivot, or continue.
+//
+// Uses the cheap LLM tier by default (~$0.001 per call). The tier is
+// configurable via ReflectionConfig.Tier.
+func (a *Agent) ReflectOnPlanStep(ctx context.Context, decision *ToolDecision, result *tools.RunResult, findingsCount int, findingsByType map[string]int, step *PlanStep) (*PlanReflectionResult, error) {
+	// Build findings-by-type string for the prompt.
+	findingsTypeStr := "none"
+	if len(findingsByType) > 0 {
+		parts := make([]string, 0, len(findingsByType))
+		for k, v := range findingsByType {
+			parts = append(parts, fmt.Sprintf("%s=%d", k, v))
+		}
+		findingsTypeStr = strings.Join(parts, ", ")
+	}
+
+	// Build stderr excerpt (truncated to avoid blowing context).
+	stderr := "none"
+	if len(result.Stderr) > 0 {
+		stderr = string(result.Stderr)
+		if len(stderr) > 1000 {
+			stderr = stderr[:1000] + "...(truncated)"
+		}
+	}
+
+	// Expected output from plan step.
+	expectedOutput := "any"
+	if len(step.ExpectedOutput) > 0 {
+		expectedOutput = strings.Join(step.ExpectedOutput, ", ")
+	}
+
+	// Load the reflection prompt template; fall back to a built-in default.
+	promptTemplate := a.loadPrompt("reflection.md", defaultReflectionPrompt)
+
+	// Simple template expansion (not using text/template to stay consistent
+	// with how other prompts are loaded as plain strings).
+	prompt := promptTemplate
+	prompt = strings.ReplaceAll(prompt, "{{.Tool}}", decision.Tool)
+	prompt = strings.ReplaceAll(prompt, "{{.Phase}}", step.Phase)
+	prompt = strings.ReplaceAll(prompt, "{{.ExpectedOutput}}", expectedOutput)
+	prompt = strings.ReplaceAll(prompt, "{{.ExitCode}}", fmt.Sprintf("%d", result.ExitCode))
+	prompt = strings.ReplaceAll(prompt, "{{.Duration}}", fmt.Sprintf("%dms", result.Duration.Milliseconds()))
+	prompt = strings.ReplaceAll(prompt, "{{.FindingsCount}}", fmt.Sprintf("%d", findingsCount))
+	prompt = strings.ReplaceAll(prompt, "{{.FindingsByType}}", findingsTypeStr)
+	prompt = strings.ReplaceAll(prompt, "{{.Stderr}}", stderr)
+	prompt = strings.ReplaceAll(prompt, "{{.RetryCount}}", fmt.Sprintf("%d", step.retryCount))
+
+	// Determine which tier to use for reflection.
+	tier := "cheap"
+	if a.config.Agent.Reflection.Tier != "" {
+		tier = a.config.Agent.Reflection.Tier
+	}
+
+	messages := []llm.Message{
+		{Role: "system", Content: "You are a security tool execution evaluator. Evaluate whether the tool output meets the plan step expectations. Respond only with valid JSON."},
+		{Role: "user", Content: prompt},
+	}
+
+	reflection, err := llm.CompleteStructured[PlanReflectionResult](
+		llm.WithPurpose(ctx, "plan_reflection"),
+		a.router, tier, messages,
+		planReflectionValidator,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("plan reflection failed: %w", err)
+	}
+
+	return &reflection, nil
+}
+
+// planReflectionValidator ensures the Action field is one of the allowed values.
+func planReflectionValidator(r PlanReflectionResult) error {
+	switch r.Action {
+	case "continue", "retry", "retry_alternative", "revise_plan":
+		return nil
+	default:
+		return fmt.Errorf("invalid reflection action %q (must be continue|retry|retry_alternative|revise_plan)", r.Action)
+	}
+}
+
+// defaultReflectionPrompt is the fallback when prompts/reflection.md is not found.
+const defaultReflectionPrompt = `Evaluate this tool execution result.
+
+Tool: {{.Tool}}
+Plan step phase: {{.Phase}}
+Expected output types: {{.ExpectedOutput}}
+Exit code: {{.ExitCode}}
+Duration: {{.Duration}}
+Findings produced: {{.FindingsCount}} ({{.FindingsByType}})
+Errors/warnings: {{.Stderr}}
+
+Previous attempt count for this step: {{.RetryCount}}
+
+Evaluate:
+1. Did the tool produce the expected entity types?
+2. If findings count is 0 or very low, why? (tool misconfigured, target
+   requires auth, network error, target simply has nothing to find)
+3. Should we retry with different arguments, try an alternative tool, or
+   accept the result and move on?
+
+Respond as JSON:
+{
+  "quality_score": 0.0-1.0,
+  "meets_expectation": true/false,
+  "issues": ["...", ...],
+  "action": "continue|retry|retry_alternative|revise_plan",
+  "retry_args": {"key": "value"} or null
+}`
 
 // formatEntityCounts formats entity counts for the reflection prompt.
 func formatEntityCounts(counts []store.EntityCount) string {

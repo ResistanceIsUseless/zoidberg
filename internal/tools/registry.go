@@ -65,6 +65,17 @@ type Preset struct {
 	Params      map[string]string `yaml:"params,omitempty"` // tool-specific overrides
 }
 
+// HasTag returns true if the manifest's Tags slice contains the given tag
+// (case-insensitive comparison).
+func (m *ToolManifest) HasTag(tag string) bool {
+	for _, t := range m.Tags {
+		if strings.EqualFold(t, tag) {
+			return true
+		}
+	}
+	return false
+}
+
 // ParsingConfig describes how to extract findings from tool output.
 type ParsingConfig struct {
 	Format     string                     `yaml:"format,omitempty"` // "json" | "jsonl" | ""

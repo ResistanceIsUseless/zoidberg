@@ -59,6 +59,60 @@ func (a *Agent) executeIteration(
 		return result
 	}
 
+	return a.executeWithDecision(ctx, sessionID, agentCtx, gap, decision)
+}
+
+// executePlanIteration runs a single plan-guided iteration with a pre-selected
+// tool decision. Skips the LLM tool selection step (step 1) and goes straight
+// to guardrails → run → parse → store. Used by the plan-guided execution path
+// in the main agent loop.
+//
+// When the plan step has a TargetFilter, it resolves matching findings from
+// the store and narrows the decision's target arg accordingly.
+func (a *Agent) executePlanIteration(
+	ctx context.Context,
+	sessionID string,
+	agentCtx *AgentContext,
+	gap *GapAnalysis,
+	decision *ToolDecision,
+	step *PlanStep,
+) *IterationResult {
+	// Apply target filter from the plan step if set.
+	if step != nil && step.TargetFilter != "" {
+		filtered, err := a.store.FindingsMatching(sessionID, []string{step.TargetFilter})
+		if err != nil {
+			log.Printf("[planner] target filter query failed: %v", err)
+		} else if len(filtered) > 0 {
+			// Replace target with comma-separated filtered values.
+			if decision.Args == nil {
+				decision.Args = make(map[string]string)
+			}
+			decision.Args["target"] = strings.Join(filtered, ",")
+			log.Printf("[planner] Step %q: filtered %d targets matching %q",
+				step.Phase, len(filtered), step.TargetFilter)
+		} else {
+			log.Printf("[planner] Step %q: no findings match filter %q — using session target",
+				step.Phase, step.TargetFilter)
+		}
+	}
+	return a.executeWithDecision(ctx, sessionID, agentCtx, gap, decision)
+}
+
+// executeWithDecision runs steps 2-7 of the iteration pipeline with a known
+// tool decision. This is the shared core for both gap-heuristic iterations
+// (where selectTool provides the decision) and plan-guided iterations
+// (where selectToolForStep provides it).
+func (a *Agent) executeWithDecision(
+	ctx context.Context,
+	sessionID string,
+	agentCtx *AgentContext,
+	gap *GapAnalysis,
+	decision *ToolDecision,
+) *IterationResult {
+	result := &IterationResult{
+		FindingsByType: make(map[string]int),
+	}
+
 	result.Tool = decision.Tool
 
 	// ── 2. Guardrail checks ───────────────────────────────────────────
@@ -111,17 +165,37 @@ func (a *Agent) executeIteration(
 	// Smart target resolution (IP/endpoint substitution from findings).
 	a.resolveTargetForTool(sessionID, manifest, decision.Args)
 
-	// Block subdomain enumeration tools from running against IP addresses
-	// or CIDRs — they produce garbage results (e.g., subscope against 192.168.0.1
-	// "discovers" nonsense like "192stripe.168.0.1").
-	if isSubdomainTool(manifest) {
-		target := decision.Args["target"]
-		if looksLikeIP(target) || strings.Contains(target, "/") {
-			reason := fmt.Sprintf("%s requires a domain target, not an IP/CIDR (%s)", decision.Tool, target)
-			a.emit("error", EventError{Tool: decision.Tool, Message: reason})
-			a.failTracker.RecordFailure(decision.Tool, "ip_target_blocked")
+	// ── 3a. Input type validation ─────────────────────────────────────
+	// Generalised check: does the target type match what the tool requires?
+	// This supersedes the old isSubdomainTool/looksLikeIP special case.
+	if target := decision.Args["target"]; target != "" {
+		if valErr := tools.ValidateToolInput(manifest, target); valErr != nil {
+			a.emit("error", EventError{
+				Tool:    decision.Tool,
+				Message: fmt.Sprintf("input validation: %v", valErr),
+			})
+			a.failTracker.RecordFailure(decision.Tool, "input_type_mismatch")
+			// Record bad decision for cheap-LLM feedback loop (Change 0.5).
+			a.recordBadDecision(sessionID, decision, valErr.Error())
 			result.Skipped = true
-			result.SkipReason = reason
+			result.SkipReason = fmt.Sprintf("input validation: %v", valErr)
+			return result
+		}
+	}
+
+	// ── 3b. Scope guardrails (Change 4) ──────────────────────────────
+	// Validate that all targets are within the defined scope and that
+	// destructive tools are allowed before executing.
+	if a.scope != nil {
+		if scopeErr := a.scope.CheckDecision(decision, manifest); scopeErr != nil {
+			a.emit("error", EventError{
+				Tool:    decision.Tool,
+				Message: fmt.Sprintf("scope blocked: %v", scopeErr),
+			})
+			a.failTracker.RecordFailure(decision.Tool, "scope_blocked")
+			a.recordBadDecision(sessionID, decision, scopeErr.Error())
+			result.Skipped = true
+			result.SkipReason = fmt.Sprintf("scope blocked: %v", scopeErr)
 			return result
 		}
 	}

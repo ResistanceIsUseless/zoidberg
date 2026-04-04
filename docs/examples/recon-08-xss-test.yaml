@@ -1,0 +1,78 @@
+version: "1.0.0"
+title: "Phase 08 - XSS Testing"
+description: "kxss reflection triage, dalfox full scan, header injection, gf patterns."
+
+settings:
+  goose_provider: "anthropic"
+  goose_model: "claude-sonnet-4-20250514"
+  temperature: 0.1
+
+parameters:
+  - key: work_dir
+    input_type: string
+    requirement: required
+    description: "Working directory"
+
+instructions: |
+  Phase 08: XSS Testing.
+  Reads {{ work_dir }}/http_endpoints.txt, {{ work_dir }}/all_urls.txt.
+
+  ## 1. Quick Reflection Check (kxss)
+  ```bash
+  cat {{ work_dir }}/all_urls.txt | grep "=" | kxss | tee {{ work_dir }}/kxss_reflections.txt
+  cat {{ work_dir }}/kxss_reflections.txt | grep "Unfiltered" | awk '{print $1}' \
+    > {{ work_dir }}/reflected_urls.txt
+  ```
+
+  ## 2. Dalfox Full Scan
+  Replace YOUR_BLIND_XSS_DOMAIN with actual blind XSS callback if available.
+  ```bash
+  dalfox file {{ work_dir }}/http_endpoints.txt \
+    --no-color --no-spinner \
+    --only-poc='g,v' \
+    --report-format json \
+    --report {{ work_dir }}/dalfox.json
+  ```
+
+  ## 3. Targeted Dalfox (Confirmed Reflections)
+  ```bash
+  if [ -s {{ work_dir }}/reflected_urls.txt ]; then
+    dalfox file {{ work_dir }}/reflected_urls.txt \
+      --no-color --no-spinner \
+      --only-poc='g,v' \
+      --report-format json \
+      --report {{ work_dir }}/dalfox_targeted.json
+  fi
+  ```
+
+  ## 4. Parameter-Focused XSS
+  ```bash
+  cat {{ work_dir }}/all_urls.txt | grep "=" | qsreplace -a \
+    | egrep -iv "\.(jpg|jpeg|gif|css|png|ttf|woff|woff2|ico|pdf|svg|txt|js)$" \
+    | dalfox pipe --silence --no-color --mass-worker 100 -w 200 \
+    2>/dev/null || true
+  ```
+
+  ## 5. GF Pattern Filtering
+  ```bash
+  cat {{ work_dir }}/all_urls.txt | grep "=" | gf xss | qsreplace -a | sort -u \
+    > {{ work_dir }}/xss_candidates.txt
+  if [ -s {{ work_dir }}/xss_candidates.txt ]; then
+    dalfox file {{ work_dir }}/xss_candidates.txt \
+      --report-format json --report {{ work_dir }}/dalfox_gf.json
+  fi
+  ```
+
+  ## Output Contract
+  - kxss_reflections.txt, reflected_urls.txt, dalfox.json
+
+prompt: |
+  Run Phase 08 XSS Testing.
+  Output to {{ work_dir }}.
+
+extensions:
+  - type: builtin
+    name: developer
+    display_name: Developer
+    timeout: 600
+    bundled: true

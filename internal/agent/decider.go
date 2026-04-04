@@ -87,6 +87,19 @@ var ctfChains = map[TargetType][]string{
 	TargetRepo:   {"source_file", "raw", "secret", "credential", "vulnerability", "exposure"},
 }
 
+// quickChains are sparse chains for quick/triage mode. They skip middle
+// layers (service, technology, endpoint enumeration) and jump straight from
+// initial discovery to exploitation-relevant types. The missing middle types
+// are still discovered as side-effects of broad tools (nmap produces ports
+// AND services, httpx produces endpoints AND technologies), but they aren't
+// the priority — signals drive investigation of interesting findings instead.
+var quickChains = map[TargetType][]string{
+	TargetDomain: {"domain", "port", "vulnerability"},
+	TargetIP:     {"port", "vulnerability"},
+	TargetURL:    {"endpoint", "vulnerability"},
+	TargetRepo:   {"secret", "vulnerability"},
+}
+
 // chainsForMode returns the priority chain map appropriate for the given mode.
 func chainsForMode(mode string) map[TargetType][]string {
 	switch mode {
@@ -99,6 +112,20 @@ func chainsForMode(mode string) map[TargetType][]string {
 	default:
 		return priorityChains
 	}
+}
+
+// chainsForContext returns the priority chain for the given context, respecting
+// quick mode. Quick mode uses sparse chains regardless of the underlying mode.
+func chainsForContext(ctx *AgentContext) []string {
+	targetType := DetectTargetType(ctx.Target)
+	if ctx.Quick {
+		chain := quickChains[targetType]
+		if chain != nil {
+			return chain
+		}
+	}
+	chains := chainsForMode(ctx.Mode)
+	return chains[targetType]
 }
 
 // ── Gap analysis ───────────────────────────────────────────────────────────
@@ -115,8 +142,7 @@ type GapAnalysis struct {
 // target type and returns the most important missing entity type.
 func IdentifyGap(ctx *AgentContext, registry *tools.Registry) *GapAnalysis {
 	targetType := DetectTargetType(ctx.Target)
-	chains := chainsForMode(ctx.Mode)
-	chain := chains[targetType]
+	chain := chainsForContext(ctx)
 
 	gap := &GapAnalysis{
 		EntityCounts: ctx.EntityCounts,
@@ -230,9 +256,7 @@ func implicitEntityForTarget(tt TargetType) string {
 // one tool is neither blacklisted nor exhausted. Used when all tools for the
 // primary gap are exhausted.
 func IdentifyGapSkipping(ctx *AgentContext, registry *tools.Registry, ft *failureTracker, yt *yieldTracker) *GapAnalysis {
-	targetType := DetectTargetType(ctx.Target)
-	chains := chainsForMode(ctx.Mode)
-	chain := chains[targetType]
+	chain := chainsForContext(ctx)
 
 	for _, entityType := range chain {
 		available := registry.ToolsForGap(entityType)

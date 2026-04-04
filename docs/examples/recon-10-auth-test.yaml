@@ -1,0 +1,87 @@
+version: "1.0.0"
+title: "Phase 10 - Auth Testing"
+description: "authz0 framework, manual IDOR/privilege escalation guidance."
+
+settings:
+  goose_provider: "anthropic"
+  goose_model: "claude-sonnet-4-20250514"
+  temperature: 0.2
+
+parameters:
+  - key: work_dir
+    input_type: string
+    requirement: required
+    description: "Working directory"
+
+instructions: |
+  Phase 10: Auth Testing.
+  Reads {{ work_dir }}/http_endpoints.txt. Requires manual credential setup.
+
+  ## Prerequisites (Manual)
+  This phase requires human preparation:
+  1. Create test accounts for each application role
+  2. Capture auth tokens (cookies, JWTs, API keys) per role
+  3. Define expected access model (which roles access which endpoints)
+
+  ## 1. Generate Auth Template
+  Create {{ work_dir }}/auth-template.yaml with the authz0 format:
+  ```yaml
+  name: Application Auth Test
+  roles:
+    - name: admin
+    - name: user
+    - name: unauthenticated
+  urls:
+    - url: https://target.com/admin/dashboard
+      method: GET
+      allowRole: [admin]
+      denyRole: [user, unauthenticated]
+      alias: "admin-dashboard"
+  asserts:
+    - type: success-status
+      value: "200,201,202,204"
+  credentials:
+    - rolename: admin
+      headers:
+        - 'Authorization: Bearer ADMIN_TOKEN'
+    - rolename: user
+      headers:
+        - 'Authorization: Bearer USER_TOKEN'
+    - rolename: unauthenticated
+      headers: []
+  ```
+  Populate URLs from {{ work_dir }}/http_endpoints.txt and
+  {{ work_dir }}/api_endpoints.txt (if exists from phase 09).
+
+  ## 2. Run authz0
+  ```bash
+  if [ -f {{ work_dir }}/auth-template.yaml ]; then
+    authz0 scan --template {{ work_dir }}/auth-template.yaml
+  fi
+  ```
+
+  ## 3. Manual Checks (Guidance)
+  These require human judgment — provide the agent with guidance:
+  - Vertical privilege escalation (user → admin endpoints)
+  - Horizontal privilege escalation (user A → user B data)
+  - IDOR (increment/change IDs in API requests)
+  - Method switching (GET ↔ POST/PUT bypass)
+  - JWT manipulation (change claims, test expired tokens)
+  - Password reset flow (token predictability, rate limiting)
+  - Registration bypass (invite-only → open registration)
+  - Session management (cookie flags, fixation)
+
+  ## Output
+  Auth findings are primarily manual. Document in {{ work_dir }}/auth_findings.md.
+
+prompt: |
+  Run Phase 10 Auth Testing.
+  Output to {{ work_dir }}.
+  Note: requires manual credential setup — generate the template and guide.
+
+extensions:
+  - type: builtin
+    name: developer
+    display_name: Developer
+    timeout: 600
+    bundled: true

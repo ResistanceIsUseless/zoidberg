@@ -18,6 +18,7 @@ import (
 type Config struct {
 	LLM          LLMConfig          `yaml:"llm"`
 	Agent        AgentConfig        `yaml:"agent"`
+	Scope        *ScopeConfig       `yaml:"scope,omitempty"`
 	WebUI        WebUIConfig        `yaml:"webui"`
 	Tools        ToolsConfig        `yaml:"tools"`
 	Prompts      PromptsConfig      `yaml:"prompts"`
@@ -134,10 +135,69 @@ type FallbackConfig struct {
 
 // AgentConfig controls the agent loop behavior.
 type AgentConfig struct {
-	MaxIterations       int    `yaml:"max_iterations"`
-	StagnationThreshold int    `yaml:"stagnation_threshold"`
-	SmartEvalInterval   int    `yaml:"smart_eval_interval"`
-	DefaultMode         string `yaml:"default_mode"`
+	MaxIterations       int              `yaml:"max_iterations"`
+	StagnationThreshold int              `yaml:"stagnation_threshold"`
+	SmartEvalInterval   int              `yaml:"smart_eval_interval"`
+	DefaultMode         string           `yaml:"default_mode"`
+	Quick               bool             `yaml:"-"` // set via --quick CLI flag, not config file
+	Planning            PlanningConfig   `yaml:"planning"`
+	Reflection          ReflectionConfig `yaml:"reflection"`
+}
+
+// PlanningConfig controls the execution plan feature (Change 1).
+type PlanningConfig struct {
+	// Enabled turns on smart LLM plan generation before the tool loop.
+	Enabled bool `yaml:"enabled"`
+	// MaxRevisions caps how many times the plan can be revised mid-session.
+	MaxRevisions int `yaml:"max_revisions"`
+	// ReviseInterval triggers a plan revision every N iterations (in addition
+	// to stagnation-triggered revisions).
+	ReviseInterval int `yaml:"revise_interval"`
+	// Strict requires a plan — agent won't fall back to gap-based selection
+	// if plan generation fails.
+	Strict bool `yaml:"strict"`
+}
+
+// ReflectionConfig controls post-tool reflection (Change 3).
+type ReflectionConfig struct {
+	// Enabled turns on plan-aware reflection after each plan step.
+	// When false, only the legacy zero-yield/error reflection runs.
+	Enabled bool `yaml:"enabled"`
+	// Tier is the LLM tier to use for reflection ("cheap" or "smart").
+	// Default: "cheap" — fast and low cost.
+	Tier string `yaml:"tier"`
+	// MaxRetriesPerStep caps how many times a plan step can be retried
+	// before the agent accepts the result and moves on.
+	MaxRetriesPerStep int `yaml:"max_retries_per_step"`
+}
+
+// ScopeConfig defines what the agent is allowed to target (Change 4).
+// When nil / not present in config, all targets are allowed.
+type ScopeConfig struct {
+	// InScope are glob patterns for allowed targets.
+	// Examples: "*.example.com", "192.168.1.0/24", "https://example.com/*"
+	InScope []string `yaml:"in_scope"`
+
+	// OutOfScope are glob patterns for explicitly denied targets.
+	// Takes precedence over InScope.
+	OutOfScope []string `yaml:"out_of_scope"`
+
+	// BlockDestructive prevents tools tagged as "destructive" from running.
+	BlockDestructive bool `yaml:"block_destructive"`
+}
+
+// ApplyQuickOverrides adjusts configuration values for quick mode — a triage
+// approach that favors signal-driven investigation over exhaustive enumeration.
+// Quick mode is orthogonal to scan mode: --quick --mode pentest and
+// --quick --mode recon both make sense.
+func (c *Config) ApplyQuickOverrides() {
+	c.Agent.MaxIterations = 15
+	c.Agent.StagnationThreshold = 2
+	c.Agent.SmartEvalInterval = 3
+	c.Budget.MaxCostPerSession = 2.0
+	c.Intelligence.SignalPriorityThreshold = 3 // widen from 2 → 3 (fires on medium signals)
+	c.SubAgent.PerHostEnabled = false          // no per-host deep dives
+	c.SubAgent.PerAgentMaxIterations = 5       // shorter investigation budget
 }
 
 // WebUIConfig controls the embedded web dashboard.
@@ -469,6 +529,20 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Agent.DefaultMode == "" {
 		c.Agent.DefaultMode = "recon"
+	}
+	// Planning defaults — enabled by default with sensible limits.
+	if c.Agent.Planning.MaxRevisions == 0 {
+		c.Agent.Planning.MaxRevisions = 5
+	}
+	if c.Agent.Planning.ReviseInterval == 0 {
+		c.Agent.Planning.ReviseInterval = 5
+	}
+	// Reflection defaults (Change 3) — enabled by default.
+	if c.Agent.Reflection.Tier == "" {
+		c.Agent.Reflection.Tier = "cheap"
+	}
+	if c.Agent.Reflection.MaxRetriesPerStep == 0 {
+		c.Agent.Reflection.MaxRetriesPerStep = 2
 	}
 	if c.WebUI.Listen == "" {
 		c.WebUI.Listen = ":8080"

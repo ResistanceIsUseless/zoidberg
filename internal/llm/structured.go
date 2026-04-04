@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"reflect"
 	"strconv"
 	"strings"
@@ -16,7 +17,11 @@ import (
 // supports it, otherwise falls back to JSON-in-prompt with schema
 // injection and retry. All calls route through the Router for cost tracking
 // and fallback chain support.
-func CompleteStructured[T any](ctx context.Context, router *Router, tier string, messages []Message) (T, error) {
+//
+// Optional validators run after successful JSON parse. On validation failure
+// the error is fed back to the LLM and the request is retried (up to the
+// existing retry budget).
+func CompleteStructured[T any](ctx context.Context, router *Router, tier string, messages []Message, validators ...func(T) error) (T, error) {
 	var zero T
 
 	client, _, err := router.ClientForTier(tier)
@@ -27,15 +32,15 @@ func CompleteStructured[T any](ctx context.Context, router *Router, tier string,
 	tc := router.tiers[tier]
 
 	if client.SupportsToolUse() {
-		return completeViaFunctionCall[T](ctx, router, tc, tier, messages)
+		return completeViaFunctionCall[T](ctx, router, tc, tier, messages, validators...)
 	}
-	return completeViaJSONFallback[T](ctx, router, tc, tier, messages)
+	return completeViaJSONFallback[T](ctx, router, tc, tier, messages, validators...)
 }
 
 // completeViaFunctionCall uses the provider's tool/function calling
 // to get structured output. Routes through Router.CompleteRaw() for
 // fallback chain support.
-func completeViaFunctionCall[T any](ctx context.Context, router *Router, tc config.TierConfig, tier string, messages []Message) (T, error) {
+func completeViaFunctionCall[T any](ctx context.Context, router *Router, tc config.TierConfig, tier string, messages []Message, validators ...func(T) error) (T, error) {
 	var zero T
 
 	// Generate a schema from the type T using reflection.
@@ -79,7 +84,7 @@ func completeViaFunctionCall[T any](ctx context.Context, router *Router, tc conf
 	if err != nil {
 		// If function calling fails entirely (e.g., all providers down),
 		// fall back to JSON-in-prompt approach which doesn't send tool definitions.
-		return completeViaJSONFallback[T](ctx, router, tc, tier, messages)
+		return completeViaJSONFallback[T](ctx, router, tc, tier, messages, validators...)
 	}
 
 	// Look for the tool call in the response.
@@ -89,7 +94,13 @@ func completeViaFunctionCall[T any](ctx context.Context, router *Router, tc conf
 		if parseErr != nil {
 			// Content isn't valid JSON either (e.g., prose). Fall back to
 			// the JSON-in-prompt approach for a clean retry.
-			return completeViaJSONFallback[T](ctx, router, tc, tier, messages)
+			return completeViaJSONFallback[T](ctx, router, tc, tier, messages, validators...)
+		}
+		// Run validators on parsed content result.
+		if valErr := runValidators(result, validators); valErr != nil {
+			log.Printf("[llm] structured validation failed (function-call content path): %v", valErr)
+			return completeViaJSONFallback[T](ctx, router, tc, tier,
+				appendValidationFeedback(messages, resp.Content, valErr), validators...)
 		}
 		return result, nil
 	}
@@ -115,6 +126,11 @@ func completeViaFunctionCall[T any](ctx context.Context, router *Router, tc conf
 		if t != nil && t.Kind() == reflect.Slice && len(argsJSON) > 0 && argsJSON[0] == '{' {
 			wrapped := "[" + argsJSON + "]"
 			if err2 := json.Unmarshal([]byte(wrapped), &result); err2 == nil {
+				if valErr := runValidators(result, validators); valErr != nil {
+					log.Printf("[llm] structured validation failed (function-call wrapped): %v", valErr)
+					return completeViaJSONFallback[T](ctx, router, tc, tier,
+						appendValidationFeedback(messages, argsJSON, valErr), validators...)
+				}
 				return result, nil
 			}
 		}
@@ -123,13 +139,20 @@ func completeViaFunctionCall[T any](ctx context.Context, router *Router, tc conf
 			return zero, fmt.Errorf("unmarshal tool call args: %w", err)
 		}
 	}
+
+	// Run validators on the successfully parsed result.
+	if valErr := runValidators(result, validators); valErr != nil {
+		log.Printf("[llm] structured validation failed (function-call): %v", valErr)
+		return completeViaJSONFallback[T](ctx, router, tc, tier,
+			appendValidationFeedback(messages, argsJSON, valErr), validators...)
+	}
 	return result, nil
 }
 
 // completeViaJSONFallback injects a JSON schema into the system prompt
 // and parses the response. Retries up to 3 times on parse failure.
 // Routes through Router.CompleteRaw() for fallback chain support.
-func completeViaJSONFallback[T any](ctx context.Context, router *Router, tc config.TierConfig, tier string, messages []Message) (T, error) {
+func completeViaJSONFallback[T any](ctx context.Context, router *Router, tc config.TierConfig, tier string, messages []Message, validators ...func(T) error) (T, error) {
 	var zero T
 
 	schema := schemaFor[T]()
@@ -180,6 +203,16 @@ func completeViaJSONFallback[T any](ctx context.Context, router *Router, tc conf
 
 		result, err := parseJSONContent[T](resp.Content)
 		if err == nil {
+			// Run validators on the successfully parsed result.
+			if valErr := runValidators(result, validators); valErr != nil {
+				log.Printf("[llm] structured validation failed (json-fallback attempt %d): %v", attempt+1, valErr)
+				lastErr = valErr
+				augmented = append(augmented,
+					Message{Role: "assistant", Content: resp.Content},
+					Message{Role: "user", Content: fmt.Sprintf("Your previous response was invalid: %s. Try again.", valErr)},
+				)
+				continue
+			}
 			return result, nil
 		}
 		lastErr = err
@@ -192,6 +225,28 @@ func completeViaJSONFallback[T any](ctx context.Context, router *Router, tc conf
 	}
 
 	return zero, fmt.Errorf("json fallback failed after 3 attempts: %w", lastErr)
+}
+
+// runValidators runs all provided validators against a result.
+// Returns the first error encountered, or nil if all pass.
+func runValidators[T any](result T, validators []func(T) error) error {
+	for _, validate := range validators {
+		if err := validate(result); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// appendValidationFeedback creates a copy of messages with the LLM's response
+// and a correction hint appended. Used to retry after validation failure.
+func appendValidationFeedback(messages []Message, response string, valErr error) []Message {
+	out := make([]Message, len(messages), len(messages)+2)
+	copy(out, messages)
+	return append(out,
+		Message{Role: "assistant", Content: response},
+		Message{Role: "user", Content: fmt.Sprintf("Your previous response was invalid: %s. Try again.", valErr)},
+	)
 }
 
 // parseJSONContent extracts JSON from a response that may contain markdown fences.

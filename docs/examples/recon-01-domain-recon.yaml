@@ -1,0 +1,108 @@
+version: "1.0.0"
+title: "Phase 01 - Domain Recon"
+description: "Root domains, ASN/CIDR, subscope -a, certgraph, WHOIS intelligence."
+
+settings:
+  goose_provider: "anthropic"
+  goose_model: "claude-sonnet-4-20250514"
+  temperature: 0.1
+
+parameters:
+  - key: target_org
+    input_type: string
+    requirement: required
+    description: "Organization name"
+  - key: target_domain
+    input_type: string
+    requirement: required
+    description: "Primary target domain"
+  - key: work_dir
+    input_type: string
+    requirement: required
+    description: "Working directory"
+
+instructions: |
+  Phase 01: Domain Recon for {{ target_org }} / {{ target_domain }}.
+  Output to {{ work_dir }}.
+
+  ## 1. Seed Domain Collection
+  ```bash
+  mkdir -p {{ work_dir }}
+  echo "{{ target_domain }}" > {{ work_dir }}/domains.txt
+
+  # Pull from Chaos bug bounty list if org is listed
+  curl -s https://raw.githubusercontent.com/projectdiscovery/public-bugbounty-programs/main/chaos-bugbounty-list.json \
+    | jq -r '.programs[] | select(.name == "{{ target_org }}") | .domains[]' \
+    | anew {{ work_dir }}/domains.txt
+  ```
+
+  ## 2. WHOIS Intelligence
+  ```bash
+  for domain in $(cat {{ work_dir }}/domains.txt); do
+    whoxyrm -d "$domain" | anew {{ work_dir }}/domains.txt
+  done
+  ```
+
+  ## 3. Full Recon with subscope (Primary)
+  subscope -a runs: passive enum, CT logs, dynamic wordlists (alterx),
+  active probing, geo DNS (via ProxyHawk), RDAP/ARIN, cloud mapping, wildcard filtering.
+  ```bash
+  for domain in $(cat {{ work_dir }}/domains.txt); do
+    subscope -d "$domain" -a -o json > "{{ work_dir }}/subscope_${domain}.json"
+  done
+
+  # Extract subdomains and IPs
+  for f in {{ work_dir }}/subscope_*.json; do
+    jq -r '.subdomains[]' "$f" 2>/dev/null | anew {{ work_dir }}/subdomains.txt
+    jq -r '.ips[]' "$f" 2>/dev/null | anew {{ work_dir }}/ips.txt
+  done
+  ```
+
+  ## 4. Certificate Graph Traversal
+  ```bash
+  for domain in $(cat {{ work_dir }}/domains.txt); do
+    certgraph -d "$domain" | anew {{ work_dir }}/domains.txt
+  done
+  ```
+
+  ## 5. Recursive Subdomain Discovery
+  ```bash
+  for sub in $( \
+    ( cat {{ work_dir }}/subdomains.txt | rev | cut -d '.' -f 3,2,1 | rev | sort | uniq -c | sort -nr | grep -v '1 ' | head -n 10 \
+    && cat {{ work_dir }}/subdomains.txt | rev | cut -d '.' -f 4,3,2,1 | rev | sort | uniq -c | sort -nr | grep -v '1 ' | head -n 10 \
+    ) | sed -e 's/^[[:space:]]*//' | cut -d ' ' -f 2); do
+      subfinder -d "$sub" -silent -max-time 2 | anew -q {{ work_dir }}/subdomains.txt
+  done
+  ```
+
+  ## 6. DNS Resolution
+  ```bash
+  dnsx -silent -r resolvers.txt -l {{ work_dir }}/subdomains.txt -j -o {{ work_dir }}/dns-info.json \
+    | jq -r ".a[]" 2>/dev/null | anew {{ work_dir }}/ips.txt
+  ```
+
+  ## 7. ASN/CIDR Mapping
+  ```bash
+  for domain in $(cat {{ work_dir }}/domains.txt); do
+    asnmap -d "$domain" | anew {{ work_dir }}/cidr.txt
+  done
+
+  for cidr in $(cat {{ work_dir }}/cidr.txt); do
+    prips "$cidr" | hakrevdns -d | grep "{{ target_domain }}" | anew {{ work_dir }}/subdomains.txt
+  done
+  ```
+
+  ## Output Contract
+  - domains.txt, subdomains.txt, ips.txt, cidr.txt
+  - subscope_*.json, dns-info.json
+
+prompt: |
+  Run Phase 01 Domain Recon for {{ target_org }} / {{ target_domain }}.
+  Output to {{ work_dir }}.
+
+extensions:
+  - type: builtin
+    name: developer
+    display_name: Developer
+    timeout: 600
+    bundled: true

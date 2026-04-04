@@ -1,0 +1,78 @@
+version: "1.0.0"
+title: "Phase 05 - Web Service Detection"
+description: "httpx probing, webscope quick, webanalyze fingerprinting, cdncheck."
+
+settings:
+  goose_provider: "anthropic"
+  goose_model: "claude-sonnet-4-20250514"
+  temperature: 0.1
+
+parameters:
+  - key: work_dir
+    input_type: string
+    requirement: required
+    description: "Working directory"
+
+instructions: |
+  Phase 05: Web Service Detection.
+  Reads {{ work_dir }}/hosts_ports.txt.
+
+  ## 1. HTTP Probing
+  ```bash
+  httpx -l {{ work_dir }}/hosts_ports.txt -td -server -title -sc -vhost -cl -json \
+    >> {{ work_dir }}/httpx_output.json
+  ```
+
+  ## 2. Extract Clean URL List
+  ```bash
+  cat {{ work_dir }}/httpx_output.json | jq -r .url | anew {{ work_dir }}/http_endpoints.txt
+  ```
+
+  ## 3. Technology Fingerprinting
+  ```bash
+  cat {{ work_dir }}/http_endpoints.txt | webanalyze -crawl 1 -json \
+    -output {{ work_dir }}/webanalyze_output.json
+  ```
+
+  ## 4. CDN/WAF Detection
+  ```bash
+  cat {{ work_dir }}/http_endpoints.txt | cdncheck -json -o {{ work_dir }}/cdn_check.json
+  cat {{ work_dir }}/cdn_check.json | jq -r 'select(.cdn == false) | .input' \
+    > {{ work_dir }}/direct_endpoints.txt 2>/dev/null || true
+  ```
+
+  ## 5. Human-Readable Summary
+  ```bash
+  cat {{ work_dir }}/httpx_output.json \
+    | jq -r '"URL: \(.url)\nServer: \(.webserver)\nStatus: \(.status_code)\nLength: \(.content_length)\nTech: \(.tech)\n"' \
+    >> {{ work_dir }}/http_summary.txt
+  ```
+
+  ## 6. Quick Content Analysis with webscope
+  ```bash
+  cat {{ work_dir }}/http_endpoints.txt | webscope -flow quick \
+    -o {{ work_dir }}/webscope_quick.jsonl
+  ```
+
+  ## What to Look For
+  - Different server headers across subdomains (different infra)
+  - Non-standard ports with web services (dev/admin panels)
+  - Tech stacks: WordPress, Jira, Jenkins, Grafana, etc.
+  - 401/403 pages (auth-protected, worth testing)
+  - Low content-length 200s (default/placeholder pages)
+  - CDN vs direct — focus manual testing on non-CDN endpoints
+
+  ## Output Contract
+  - http_endpoints.txt, httpx_output.json, http_summary.txt
+  - webanalyze_output.json, cdn_check.json, webscope_quick.jsonl
+
+prompt: |
+  Run Phase 05 Web Service Detection.
+  Output to {{ work_dir }}.
+
+extensions:
+  - type: builtin
+    name: developer
+    display_name: Developer
+    timeout: 600
+    bundled: true

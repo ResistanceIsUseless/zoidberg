@@ -2,8 +2,177 @@ package agent
 
 import (
 	"fmt"
+	"net"
+	"path/filepath"
 	"strings"
+
+	"github.com/ResistanceIsUseless/zoidberg/internal/config"
+	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
 )
+
+// ── Scope guardrails (Change 4) ───────────────────────────────────────────
+
+// Scope defines what the agent is allowed to target.
+type Scope struct {
+	// InScope are glob patterns for allowed targets.
+	// Examples: "*.example.com", "192.168.1.0/24", "https://example.com/*"
+	InScope []string `yaml:"in_scope"`
+
+	// OutOfScope are glob patterns for explicitly denied targets.
+	// Takes precedence over InScope.
+	OutOfScope []string `yaml:"out_of_scope"`
+
+	// BlockDestructive prevents tools tagged as "destructive" in their
+	// manifest from running. Tools like sqlmap, hydra get blocked.
+	BlockDestructive bool `yaml:"block_destructive"`
+}
+
+// NewScopeFromConfig converts the config ScopeConfig to a runtime Scope.
+// Returns nil if the config scope is nil or empty (no restrictions).
+func NewScopeFromConfig(cfg *config.ScopeConfig) *Scope {
+	if cfg == nil {
+		return nil
+	}
+	if len(cfg.InScope) == 0 && len(cfg.OutOfScope) == 0 && !cfg.BlockDestructive {
+		return nil
+	}
+	return &Scope{
+		InScope:          cfg.InScope,
+		OutOfScope:       cfg.OutOfScope,
+		BlockDestructive: cfg.BlockDestructive,
+	}
+}
+
+// CheckTarget returns an error if the target is out of scope.
+func (s *Scope) CheckTarget(target string) error {
+	if s == nil {
+		return nil // No scope defined — allow everything.
+	}
+
+	// 1. Check out_of_scope first (deny takes precedence).
+	for _, pattern := range s.OutOfScope {
+		if scopeGlobMatch(pattern, target) {
+			return fmt.Errorf("target %q matches out_of_scope pattern %q", target, pattern)
+		}
+	}
+
+	// 2. If in_scope is defined, target must match at least one pattern.
+	if len(s.InScope) > 0 {
+		for _, pattern := range s.InScope {
+			if scopeGlobMatch(pattern, target) {
+				return nil // Allowed.
+			}
+		}
+		return fmt.Errorf("target %q does not match any in_scope pattern", target)
+	}
+
+	return nil // No scope defined — allow everything.
+}
+
+// CheckDecision validates a full tool decision before execution.
+// Returns an error if the decision would target something out of scope
+// or if a destructive tool is blocked.
+func (s *Scope) CheckDecision(decision *ToolDecision, manifest *tools.ToolManifest) error {
+	if s == nil {
+		return nil
+	}
+
+	// Check all args that look like targets.
+	for _, arg := range decision.Args {
+		if looksLikeTarget(arg) {
+			if err := s.CheckTarget(arg); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Check destructive tool block.
+	if s.BlockDestructive && manifest != nil && manifest.HasTag("destructive") {
+		return fmt.Errorf("tool %q is tagged destructive and block_destructive is enabled", decision.Tool)
+	}
+
+	return nil
+}
+
+// scopeGlobMatch performs a case-insensitive glob match. It handles both
+// filepath-style globs (*.example.com) and CIDR notation (192.168.1.0/24).
+func scopeGlobMatch(pattern, target string) bool {
+	patternLower := strings.ToLower(pattern)
+	targetLower := strings.ToLower(target)
+
+	// Try CIDR match if the pattern looks like one.
+	if strings.Contains(pattern, "/") {
+		_, cidr, err := net.ParseCIDR(pattern)
+		if err == nil {
+			// Strip scheme/port from target for IP matching.
+			host := extractHost(target)
+			ip := net.ParseIP(host)
+			if ip != nil {
+				return cidr.Contains(ip)
+			}
+		}
+	}
+
+	// Fall back to filepath glob matching.
+	matched, err := filepath.Match(patternLower, targetLower)
+	if err != nil {
+		return false
+	}
+	return matched
+}
+
+// looksLikeTarget returns true if the string appears to be a host, IP,
+// URL, or domain — i.e., something that identifies a scan target.
+func looksLikeTarget(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+
+	// URL schemes.
+	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") ||
+		strings.HasPrefix(s, "ftp://") {
+		return true
+	}
+
+	// IP address (v4 or v6).
+	if net.ParseIP(s) != nil {
+		return true
+	}
+
+	// CIDR notation.
+	if _, _, err := net.ParseCIDR(s); err == nil {
+		return true
+	}
+
+	// Hostname with at least one dot (domain.tld, sub.domain.tld).
+	if strings.Contains(s, ".") && !strings.ContainsAny(s, " \t\n{}[]()") {
+		return true
+	}
+
+	return false
+}
+
+// extractHost strips scheme, port, and path from a target string to
+// extract just the hostname or IP for CIDR matching.
+func extractHost(target string) string {
+	s := target
+	// Strip scheme.
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		s = s[idx+3:]
+	}
+	// Strip path.
+	if idx := strings.IndexByte(s, '/'); idx >= 0 {
+		s = s[:idx]
+	}
+	// Strip port.
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		return host
+	}
+	return s
+}
+
+// ── Existing guardrails ───────────────────────────────────────────────────
 
 // GuardrailAction defines what happens when a guardrail triggers.
 type GuardrailAction string

@@ -1,0 +1,86 @@
+version: "1.0.0"
+title: "Phase 12 - Repo Scanning"
+description: "trufflehog, gitleaks, gitGraber, GitHub endpoint discovery."
+
+settings:
+  goose_provider: "anthropic"
+  goose_model: "claude-sonnet-4-20250514"
+  temperature: 0.1
+
+parameters:
+  - key: target_org
+    input_type: string
+    requirement: required
+    description: "Organization name (GitHub org)"
+  - key: target_domain
+    input_type: string
+    requirement: required
+    description: "Primary target domain"
+  - key: work_dir
+    input_type: string
+    requirement: required
+    description: "Working directory"
+
+instructions: |
+  Phase 12: Repo Scanning for {{ target_org }} / {{ target_domain }}.
+
+  ## 1. TruffleHog (Org-Wide)
+  ```bash
+  trufflehog github --org="{{ target_org }}" --json \
+    > {{ work_dir }}/trufflehog_results.json 2>/dev/null || true
+  ```
+
+  ## 2. Gitleaks
+  If specific repos are known:
+  ```bash
+  # Scan cloned repos
+  # gitleaks detect --source /path/to/repo --report-format json \
+  #   --report-path {{ work_dir }}/gitleaks.json
+  echo "# STUB: gitleaks requires a cloned repo path" > {{ work_dir }}/gitleaks_note.txt
+  ```
+
+  ## 3. gitGraber (Real-Time Monitoring)
+  ```bash
+  if [ -d gitGraber ]; then
+    cd gitGraber && python3 gitGraber.py -k "{{ target_org }}" -q "{{ target_domain }}" \
+      2>/dev/null || true
+    cd ..
+  fi
+  ```
+
+  ## 4. GitHub Endpoint Discovery
+  ```bash
+  if command -v github-endpoints.py &>/dev/null && [ -n "$GITHUB_TOKEN" ]; then
+    python3 github-endpoints.py -t "$GITHUB_TOKEN" -d "{{ target_domain }}" -s -r \
+      | grep "http" | grep "{{ target_domain }}" \
+      | qsreplace -a | httpx -silent \
+      > {{ work_dir }}/github_endpoints.txt 2>/dev/null || true
+  fi
+  ```
+
+  ## 5. Nuclei Token Exposure
+  ```bash
+  if [ -s {{ work_dir }}/http_endpoints.txt ]; then
+    nuclei -l {{ work_dir }}/http_endpoints.txt -t exposures/tokens/ -c 500 -silent -nc \
+      > {{ work_dir }}/nuclei_token_findings.txt 2>/dev/null || true
+  fi
+  ```
+
+  ## Notes
+  - GitHub API rate limits apply. Use authenticated requests.
+  - Focus on recently committed secrets — old rotated creds are noise.
+  - Cross-reference secrets with discovered endpoints to verify access.
+
+  ## Output Contract
+  - trufflehog_results.json, github_endpoints.txt, nuclei_token_findings.txt
+
+prompt: |
+  Run Phase 12 Repo Scanning for {{ target_org }} / {{ target_domain }}.
+  Output to {{ work_dir }}.
+
+extensions:
+  - type: builtin
+    name: developer
+    display_name: Developer
+    timeout: 600
+    bundled: true

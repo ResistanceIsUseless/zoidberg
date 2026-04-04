@@ -73,6 +73,120 @@ func GenerateReport(db *store.Store, sessionID string, opts ReportOptions) (stri
 	return rg.Generate(context.Background(), sessionID, opts)
 }
 
+// GenerateReportWithRouter creates a report with LLM-powered sections using the given router.
+func GenerateReportWithRouter(ctx context.Context, db *store.Store, router *llm.Router, sessionID string, opts ReportOptions) (string, error) {
+	rg := NewReportGenerator(db, router, "prompts")
+	return rg.Generate(ctx, sessionID, opts)
+}
+
+// GenerateQuickSummary produces a concise AI-generated summary of current
+// session findings. Designed for the cancel-prompt flow (Ctrl+C) where a
+// full report is overkill but the user wants to know what was found so far.
+// Returns the summary text (markdown-ish, suitable for terminal display).
+func GenerateQuickSummary(ctx context.Context, db *store.Store, router *llm.Router, sessionID string) (string, error) {
+	rg := NewReportGenerator(db, router, "prompts")
+	return rg.quickSummary(ctx, sessionID)
+}
+
+// quickSummary assembles session data and asks the LLM for a concise summary.
+func (rg *ReportGenerator) quickSummary(ctx context.Context, sessionID string) (string, error) {
+	data, err := rg.assembleData(ctx, sessionID)
+	if err != nil {
+		return "", fmt.Errorf("assemble data: %w", err)
+	}
+
+	if data.TotalFindings == 0 {
+		return "No findings were gathered before the session was stopped.", nil
+	}
+
+	// Build a context string for the LLM.
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Target: %s\n", data.Session.Target)
+	fmt.Fprintf(&sb, "Mode: %s\n", data.Session.Mode)
+	fmt.Fprintf(&sb, "Objective: %s\n", data.Session.Objective)
+	fmt.Fprintf(&sb, "Iterations completed: %d\n", data.Session.Iteration)
+	fmt.Fprintf(&sb, "Status: stopped early by user (Ctrl+C)\n")
+	fmt.Fprintf(&sb, "Total findings: %d\n", data.TotalFindings)
+
+	// Entity type breakdown.
+	sb.WriteString("\nFindings by type:\n")
+	entityTypes := make([]string, 0, len(data.FindingsByType))
+	for et := range data.FindingsByType {
+		entityTypes = append(entityTypes, et)
+	}
+	sort.Strings(entityTypes)
+	for _, et := range entityTypes {
+		findings := data.FindingsByType[et]
+		fmt.Fprintf(&sb, "  %s: %d\n", et, len(findings))
+	}
+
+	// Severity breakdown if we have vulns.
+	if len(data.SeverityCounts) > 0 {
+		sb.WriteString("\nVulnerability severity breakdown:\n")
+		for _, sev := range []string{"critical", "high", "medium", "low", "info"} {
+			if c, ok := data.SeverityCounts[sev]; ok && c > 0 {
+				fmt.Fprintf(&sb, "  %s: %d\n", sev, c)
+			}
+		}
+	}
+
+	// Include notable findings (up to 20).
+	sb.WriteString("\nNotable findings:\n")
+	count := 0
+	for _, et := range entityTypes {
+		findings := data.FindingsByType[et]
+		for _, f := range findings {
+			if count >= 20 {
+				break
+			}
+			sev := ""
+			if f.Severity != "" {
+				sev = fmt.Sprintf(" [%s]", f.Severity)
+			}
+			fmt.Fprintf(&sb, "- [%s] %s%s (source: %s)\n", et, f.Value, sev, f.SourceTool)
+			count++
+		}
+		if count >= 20 {
+			break
+		}
+	}
+	if data.TotalFindings > 20 {
+		fmt.Fprintf(&sb, "... and %d more findings\n", data.TotalFindings-20)
+	}
+
+	// Tools that ran.
+	sb.WriteString("\nTools executed:\n")
+	for _, run := range data.ToolRuns {
+		exitStr := "OK"
+		if run.ExitCode != 0 {
+			exitStr = fmt.Sprintf("exit %d", run.ExitCode)
+		}
+		fmt.Fprintf(&sb, "- %s (%s, %dms, %d findings)\n",
+			run.Tool, exitStr, run.DurationMs, run.FindingsCount)
+	}
+
+	systemPrompt := `You are a senior security analyst. The user stopped a security reconnaissance session early (Ctrl+C). 
+Provide a concise summary (5-15 sentences) of what was discovered so far. Include:
+1. What attack surface was mapped (hosts, subdomains, services found)
+2. Any notable vulnerabilities or security issues discovered
+3. What areas were not yet explored (based on the tools that ran vs. typical coverage)
+4. A brief assessment of the most interesting findings that warrant follow-up
+
+Be direct and factual. Focus on actionable intelligence. Do not use markdown headers — this will be displayed in a terminal.`
+
+	messages := []llm.Message{
+		{Role: "system", Content: systemPrompt},
+		{Role: "user", Content: sb.String()},
+	}
+
+	resp, err := rg.router.Complete(ctx, "smart", messages)
+	if err != nil {
+		return "", fmt.Errorf("LLM summary: %w", err)
+	}
+
+	return strings.TrimSpace(resp.Content), nil
+}
+
 // Generate creates a full report with optional LLM-powered sections.
 func (rg *ReportGenerator) Generate(ctx context.Context, sessionID string, opts ReportOptions) (string, error) {
 	data, err := rg.assembleData(ctx, sessionID)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"time"
 
@@ -193,6 +194,11 @@ func (c *OpenAIClient) Complete(ctx context.Context, req CompletionRequest) (*Co
 
 		choice := oaiResp.Choices[0]
 		cost := estimateCost(req.Model, oaiResp.Usage.PromptTokens, oaiResp.Usage.CompletionTokens)
+
+		// Log when the API returns a different model than requested (model routing).
+		if oaiResp.Model != "" && oaiResp.Model != req.Model {
+			log.Printf("[model-router] requested=%q actual=%q", req.Model, oaiResp.Model)
+		}
 
 		return &CompletionResponse{
 			Content:      choice.Message.Content,

@@ -1,0 +1,81 @@
+version: "1.0.0"
+title: "Phase 04 - Port Scanning"
+description: "nmap service detection, zmap large scope, ProxyHawk proxy validation."
+
+settings:
+  goose_provider: "anthropic"
+  goose_model: "claude-sonnet-4-20250514"
+  temperature: 0.1
+
+parameters:
+  - key: work_dir
+    input_type: string
+    requirement: required
+    description: "Working directory"
+
+instructions: |
+  Phase 04: Port Scanning.
+  Reads {{ work_dir }}/subdomains.txt, {{ work_dir }}/ips.txt, {{ work_dir }}/cidr.txt.
+
+  ## 1. Nmap Standard Scan
+  Common web + infrastructure ports with service detection:
+  ```bash
+  nmap -PS -T5 -Pn --min-rate=10000 -R --open \
+    -p 22,80,139,389,443,445,623,631,636,999,1080,1880,1098,1099,2379,2443,3128,3389-3398,3443,3632,4001,4443,4848,5001,5002,5443,5800,5836,5900-5910,5985,5986,6002,6379,6782-6784,6739,6443,7001,7002,7071,7443,8000-8010,8080,8081,8118,8443,8444,8500,8888,9001,9060,9090,9093,9099,9100,9443,9901,9999,10000,10250,10255,10256,11211,38801,53281 \
+    -iL {{ work_dir }}/subdomains.txt -oX {{ work_dir }}/portscan.xml
+  ```
+
+  ## 2. Parse Nmap Output
+  ```bash
+  nmap-parse-output {{ work_dir }}/portscan.xml hostname-port > {{ work_dir }}/hosts_ports.txt
+  ```
+
+  ## 3. HTTP Service Scan
+  ```bash
+  nmap -sTV -P0 -T4 -Pn \
+    -p "*http*","*proxy*","*api*" --script http-enum \
+    -iL {{ work_dir }}/subdomains.txt -oX {{ work_dir }}/http_services.xml
+  ```
+
+  ## 4. Zmap CIDR Scan (if cidr.txt exists and is large)
+  ```bash
+  if [ -s {{ work_dir }}/cidr.txt ]; then
+    cat {{ work_dir }}/cidr.txt | cidr2ip > {{ work_dir }}/expanded_ips.txt
+    sudo zmap \
+      -p 80,443,8080,8443,3000,3128,8000,9090,9443 \
+      --allowlist-file {{ work_dir }}/cidr.txt \
+      -o {{ work_dir }}/zmap_cidr_output.json -O json
+  fi
+  ```
+
+  ## 5. ProxyHawk (Proxy-Specific Ports)
+  ```bash
+  grep -E ':(1080|3128|8080|8118|53281)$' {{ work_dir }}/hosts_ports.txt \
+    > {{ work_dir }}/proxy_candidates.txt 2>/dev/null || true
+  if [ -s {{ work_dir }}/proxy_candidates.txt ]; then
+    proxyhawk -l {{ work_dir }}/proxy_candidates.txt -mode basic \
+      -o {{ work_dir }}/proxyhawk_results.json
+  fi
+  ```
+
+  ## 6. IPv6 Scan (if applicable)
+  ```bash
+  nmap -sTV -P0 -T5 -Pn -6 --resolve-all --open \
+    -p "*http*","*proxy*","*api*" --script http-enum \
+    -iL {{ work_dir }}/subdomains.txt -oX {{ work_dir }}/ipv6_http_services.xml 2>/dev/null || true
+  ```
+
+  ## Output Contract
+  - portscan.xml, hosts_ports.txt, proxy_candidates.txt
+  - proxyhawk_results.json (if proxies found)
+
+prompt: |
+  Run Phase 04 Port Scanning.
+  Output to {{ work_dir }}.
+
+extensions:
+  - type: builtin
+    name: developer
+    display_name: Developer
+    timeout: 600
+    bundled: true

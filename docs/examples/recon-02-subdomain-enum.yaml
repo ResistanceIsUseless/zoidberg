@@ -1,0 +1,76 @@
+version: "1.0.0"
+title: "Phase 02 - Subdomain Enumeration (Passive)"
+description: "Passive expansion: subscope -p, amass, chaos, gau, wayback, certgraph, O365."
+
+settings:
+  goose_provider: "anthropic"
+  goose_model: "claude-sonnet-4-20250514"
+  temperature: 0.1
+
+parameters:
+  - key: target_domain
+    input_type: string
+    requirement: required
+    description: "Primary target domain"
+  - key: work_dir
+    input_type: string
+    requirement: required
+    description: "Working directory"
+
+instructions: |
+  Phase 02: Passive Subdomain Enumeration for {{ target_domain }}.
+  Reads {{ work_dir }}/domains.txt, appends to {{ work_dir }}/subdomains.txt.
+  No active scanning against the target — all from third-party sources.
+
+  ## 1. subscope Passive Mode
+  ```bash
+  for domain in $(cat {{ work_dir }}/domains.txt); do
+    subscope -d "$domain" -p -o dnsx >> {{ work_dir }}/subdomains_raw.txt
+  done
+  cat {{ work_dir }}/subdomains_raw.txt | anew {{ work_dir }}/subdomains.txt
+  ```
+
+  ## 2. Additional Passive Sources
+  ```bash
+  for domain in $(cat {{ work_dir }}/domains.txt); do
+    amass enum -passive -d "$domain" | anew {{ work_dir }}/subdomains.txt
+    assetfinder --subs-only "$domain" | anew {{ work_dir }}/subdomains.txt
+    chaos -d "$domain" -silent | anew {{ work_dir }}/subdomains.txt
+    knockknock -d "$domain" 2>/dev/null | anew {{ work_dir }}/subdomains.txt
+  done
+  ```
+
+  ## 3. Certificate Graph
+  ```bash
+  for domain in $(cat {{ work_dir }}/domains.txt); do
+    certgraph -d "$domain" -json 2>/dev/null | jq -r '.domains[]' | anew {{ work_dir }}/subdomains.txt
+  done
+  ```
+
+  ## 4. Archive / Historical
+  ```bash
+  for domain in $(cat {{ work_dir }}/domains.txt); do
+    gau --subs "$domain" | unfurl domains | anew {{ work_dir }}/subdomains.txt
+    waybackurls "$domain" | unfurl domains | anew {{ work_dir }}/subdomains.txt
+  done
+  ```
+
+  ## 5. Validate with dnsx
+  ```bash
+  dnsx -silent -r resolvers.txt -l {{ work_dir }}/subdomains.txt | sort -u > {{ work_dir }}/subdomains.tmp
+  mv {{ work_dir }}/subdomains.tmp {{ work_dir }}/subdomains.txt
+  ```
+
+  ## Output Contract
+  - subdomains.txt (expanded, validated)
+
+prompt: |
+  Run Phase 02 Passive Subdomain Enum for {{ target_domain }}.
+  Output to {{ work_dir }}.
+
+extensions:
+  - type: builtin
+    name: developer
+    display_name: Developer
+    timeout: 600
+    bundled: true

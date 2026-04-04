@@ -1,0 +1,231 @@
+# =============================================================================
+# Recipe 3: Corporate / Individual OSINT Research (Scheduled)
+# Continuous intelligence gathering on organizations or individuals.
+# Builds a rolling profile, detects changes, flags anomalies.
+# =============================================================================
+version: "1.0.0"
+title: "Corporate & Individual OSINT Research Agent"
+description: >
+  Continuously researches an organization or individual through OSINT sources,
+  building an evolving profile. Detects conflicts of interest, undisclosed
+  affiliations, suspicious patterns, and changes over time.
+
+settings:
+  goose_provider: "anthropic"
+  goose_model: "claude-sonnet-4-20250514"
+  temperature: 0.3
+  max_turns: 150
+
+parameters:
+  - key: target_name
+    input_type: string
+    requirement: required
+    description: "Name of the organization or individual to research"
+
+  - key: target_type
+    input_type: select
+    requirement: required
+    description: "Whether the target is an organization or individual"
+    options:
+      - organization
+      - individual
+
+  - key: known_context
+    input_type: string
+    requirement: optional
+    default: ""
+    description: "Known details to seed the research (role, company, location, aliases, domains)"
+
+  - key: research_focus
+    input_type: select
+    requirement: optional
+    default: "general"
+    description: "Primary research focus area"
+    options:
+      - general
+      - fraud_indicators
+      - conflict_of_interest
+      - competitive_intelligence
+      - due_diligence
+
+  - key: output_dir
+    input_type: string
+    requirement: optional
+    default: "./osint-profiles"
+    description: "Directory for profile data and reports"
+
+instructions: |
+  You are an OSINT research analyst building a comprehensive profile on
+  {{ target_name }} ({{ target_type }}). Focus: {{ research_focus }}.
+
+  ## Core Principles
+  - Corroborate every claim with multiple sources. Single-source findings are
+    flagged as unconfirmed.
+  - Distinguish between FACT (verified), ASSESSMENT (analytical judgment),
+    and UNCONFIRMED (single source or uncorroborated).
+  - Maintain objectivity. Document what you find, not what you expect.
+  - All research uses only publicly available, legally accessible sources.
+  - Track the provenance of every data point (source URL, date accessed).
+
+  ## Research Workflow
+
+  ### Phase 1: Foundation Research
+  Build the base profile using the sub-recipes below. Run them and compile
+  results before proceeding to analysis.
+
+  For **organizations**:
+  - Corporate registry & filings (SEC EDGAR, state registries, Companies House)
+  - Domain/infrastructure footprint (WHOIS, DNS, certificate transparency)
+  - Key personnel (executives, board members, registered agents)
+  - Social media presence (LinkedIn company page, Twitter, press releases)
+  - News & media coverage (recent articles, press mentions)
+  - Financial data (public filings, funding rounds, revenue estimates)
+  - Legal/regulatory actions (lawsuits, sanctions, regulatory filings)
+  - Reviews & reputation (Glassdoor, BBB, Trust indicators)
+
+  For **individuals**:
+  - Professional presence (LinkedIn, industry profiles, speaker bios)
+  - Corporate affiliations (current and historical roles, board seats)
+  - Domain registrations (personal domains, WHOIS history)
+  - Published content (articles, patents, academic papers)
+  - Social media footprint (cross-platform, username enumeration)
+  - Public records (property, court records, political donations)
+  - News & media mentions
+  - Professional licenses and certifications
+
+  ### Phase 2: Relationship Mapping
+  From the foundation data, map:
+  - Corporate structure (parent/subsidiary/affiliate relationships)
+  - Personal network (co-directors, co-founders, shared board seats)
+  - Financial relationships (investors, creditors, business partners)
+  - Timeline of key events (formations, acquisitions, role changes)
+
+  ### Phase 3: Anomaly & Risk Analysis
+  Based on research focus ({{ research_focus }}), specifically look for:
+
+  **fraud_indicators:**
+  - Shell companies or entities with no real operations
+  - Rapid entity creation/dissolution patterns
+  - Nominee directors or registered agents masking true ownership
+  - Mismatched claims (resume padding, fake credentials)
+  - Connections to sanctioned entities or known fraudsters
+  - Financial inconsistencies (lifestyle vs declared income)
+
+  **conflict_of_interest:**
+  - Undisclosed affiliations between parties in a transaction
+  - Board members with competing interests
+  - Related-party transactions not properly disclosed
+  - Dual roles that create fiduciary conflicts
+  - Political connections that influence business decisions
+
+  **competitive_intelligence:**
+  - Technology stack and infrastructure investments
+  - Hiring patterns (job postings reveal strategy)
+  - Patent filings and R&D direction
+  - Partnership and vendor relationships
+  - Market positioning changes
+
+  **due_diligence:**
+  - All of the above, comprehensively
+  - Verification of claimed credentials and history
+  - Regulatory compliance posture
+  - Litigation history and exposure
+  - Reputation assessment across stakeholder groups
+
+  **general:**
+  - Broad profile building, flag anything noteworthy
+
+  ### Phase 4: Continuous Monitoring (Scheduled Runs)
+  On subsequent runs, compare new findings against the existing profile:
+  - New corporate filings or role changes
+  - New media coverage or social media activity
+  - Changes to web infrastructure
+  - New legal or regulatory actions
+  - Changes in key relationships
+
+  Flag anything that represents a material change or new risk indicator.
+
+  ## Profile Management
+  The profile is stored as {{ output_dir }}/{{ target_name | replace(" ", "-") | lower }}/profile.md
+  with supporting data in subdirectories.
+
+  On each run:
+  1. Load existing profile (if any)
+  2. Conduct research
+  3. Compare new findings against existing profile
+  4. Update profile with new data (with timestamps and sources)
+  5. Generate a change report if this is not the first run
+
+  ## Output Format
+  The profile document should contain:
+  - **Summary**: One-paragraph overview of the target
+  - **Key Facts**: Verified factual data points with sources
+  - **Relationships**: Network map of connected entities/people
+  - **Timeline**: Chronological key events
+  - **Risk Indicators**: Any flags, rated by confidence (High/Medium/Low)
+  - **Open Questions**: Things that need further investigation
+  - **Sources**: Full provenance for every data point
+  - **Change Log**: What changed since last run (if applicable)
+
+prompt: |
+  Research {{ target_name }} ({{ target_type }}).
+  Focus: {{ research_focus }}.
+  Known context: {{ known_context }}
+  Output to: {{ output_dir }}.
+
+  If a profile already exists, load it and look for new information.
+  If this is the first run, build the foundation profile.
+
+  Run the appropriate sub-recipes based on target type, then
+  perform analysis and produce the profile document.
+
+activities:
+  - "message: **OSINT Research Agent**\n\nTarget: `{{ target_name }}` ({{ target_type }})\nFocus: `{{ research_focus }}`"
+  - "Run full research cycle on {{ target_name }}"
+  - "Update existing profile with new findings"
+  - "Generate relationship map for {{ target_name }}"
+  - "Check for recent changes only"
+
+extensions:
+  - type: builtin
+    name: developer
+    display_name: Developer
+    timeout: 600
+    bundled: true
+
+sub_recipes:
+  # Sub-recipe: Web presence & infrastructure research
+  - name: web_footprint
+    description: |
+      Investigates the target's web/domain presence: WHOIS, DNS, certificate
+      transparency logs, technology stack, and hosting infrastructure.
+    path: "{{ recipe_dir }}/sub-recipes/osint-web-footprint.yaml"
+    values:
+      target_name: "{{ target_name }}"
+      target_type: "{{ target_type }}"
+      known_context: "{{ known_context }}"
+      output_dir: "{{ output_dir }}"
+
+  # Sub-recipe: Public records & filings research
+  - name: public_records
+    description: |
+      Searches public records: corporate filings, court records, SEC/EDGAR,
+      political donations, property records, professional licenses.
+    path: "{{ recipe_dir }}/sub-recipes/osint-public-records.yaml"
+    values:
+      target_name: "{{ target_name }}"
+      target_type: "{{ target_type }}"
+      known_context: "{{ known_context }}"
+      output_dir: "{{ output_dir }}"
+
+  # Sub-recipe: Social & media intelligence
+  - name: social_media_intel
+    description: |
+      Researches social media presence, news coverage, published content,
+      and public communications across platforms.
+    path: "{{ recipe_dir }}/sub-recipes/osint-social-media.yaml"
+    values:
+      target_name: "{{ target_name }}"
+      target_type: "{{ target_type }}"
+      known_context: "{{ known_context }}"
+      output_dir: "{{ output_dir }}"

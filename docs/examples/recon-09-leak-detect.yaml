@@ -1,0 +1,88 @@
+version: "1.0.0"
+title: "Phase 09 - Leak Detection"
+description: "webscope patterns, postleaks, Google dorks, nuclei exposure templates."
+
+settings:
+  goose_provider: "anthropic"
+  goose_model: "claude-sonnet-4-20250514"
+  temperature: 0.1
+
+parameters:
+  - key: target_domain
+    input_type: string
+    requirement: required
+    description: "Primary target domain"
+  - key: work_dir
+    input_type: string
+    requirement: required
+    description: "Working directory"
+
+instructions: |
+  Phase 09: Leak Detection for {{ target_domain }}.
+  Reads {{ work_dir }}/webscope_output.jsonl, all_urls.txt, subdomains.txt.
+
+  ## 1. webscope Pattern Extraction
+  ```bash
+  cat {{ work_dir }}/webscope_output.jsonl 2>/dev/null \
+    | jq 'select(.type == "secret" or .type == "pattern")' \
+    > {{ work_dir }}/webscope_secrets.json
+  cat {{ work_dir }}/webscope_secrets.json | jq -r '.pattern_name' \
+    | sort | uniq -c | sort -nr
+  ```
+
+  ## 2. Postman Workspace Leaks
+  ```bash
+  mkdir -p {{ work_dir }}/postleaks
+  for subdomain in $(cat {{ work_dir }}/subdomains.txt | head -50); do
+    postleaks -k "$subdomain" --extend-workspaces --output {{ work_dir }}/postleaks 2>/dev/null || true
+  done
+  ```
+
+  ## 3. Token/Secret Exposure (Nuclei)
+  ```bash
+  cat {{ work_dir }}/all_urls.txt | qsreplace -a 2>/dev/null \
+    | nuclei -t exposures/tokens/ -c 500 -nc -silent \
+    > {{ work_dir }}/sensitive_data.txt 2>/dev/null || true
+  ```
+
+  ## 4. GF Pattern Filtering
+  ```bash
+  cat {{ work_dir }}/all_urls.txt | grep "=" | gf debug_logic > {{ work_dir }}/gf_debug.txt 2>/dev/null || true
+  cat {{ work_dir }}/all_urls.txt | grep "=" | gf idor > {{ work_dir }}/gf_idor.txt 2>/dev/null || true
+  cat {{ work_dir }}/all_urls.txt | grep "=" | gf lfi > {{ work_dir }}/gf_lfi.txt 2>/dev/null || true
+  cat {{ work_dir }}/all_urls.txt | grep "=" | gf ssrf > {{ work_dir }}/gf_ssrf.txt 2>/dev/null || true
+  cat {{ work_dir }}/all_urls.txt | grep "=" | gf sqli > {{ work_dir }}/gf_sqli.txt 2>/dev/null || true
+  cat {{ work_dir }}/all_urls.txt | grep "=" | gf redirect > {{ work_dir }}/gf_redirect.txt 2>/dev/null || true
+  cat {{ work_dir }}/all_urls.txt | grep "=" | gf ssti > {{ work_dir }}/gf_ssti.txt 2>/dev/null || true
+  cat {{ work_dir }}/all_urls.txt | grep "=" | gf rce > {{ work_dir }}/gf_rce.txt 2>/dev/null || true
+  ```
+
+  ## 5. Admin/API Endpoint Discovery
+  ```bash
+  cat {{ work_dir }}/all_urls.txt | egrep -i "/admin/|/administrator/" \
+    | httpx -title -sc -lc -nc -silent \
+    | sed 's/[][]//g' | awk '$NF > 10000' \
+    | egrep ' 200| 301| 302' | cut -d ' ' -f1 \
+    > {{ work_dir }}/admin_endpoints.txt 2>/dev/null || true
+
+  cat {{ work_dir }}/all_urls.txt | grep '/api' \
+    | httpx -title -sc -lc -nc -ct -silent \
+    | sed 's/[][]//g' | egrep ' 200| 301| 302' \
+    | sort -u -t' ' -k2,5 | grep -v 'javascript' | cut -d ' ' -f1 \
+    > {{ work_dir }}/api_endpoints.txt 2>/dev/null || true
+  ```
+
+  ## Output Contract
+  - webscope_secrets.json, sensitive_data.txt
+  - gf_*.txt pattern files, admin_endpoints.txt, api_endpoints.txt
+
+prompt: |
+  Run Phase 09 Leak Detection for {{ target_domain }}.
+  Output to {{ work_dir }}.
+
+extensions:
+  - type: builtin
+    name: developer
+    display_name: Developer
+    timeout: 600
+    bundled: true

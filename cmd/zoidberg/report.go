@@ -1,25 +1,31 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 
+	"github.com/ResistanceIsUseless/zoidberg/internal/config"
+	"github.com/ResistanceIsUseless/zoidberg/internal/llm"
 	"github.com/ResistanceIsUseless/zoidberg/internal/reporting"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
 )
 
 // runReportGenerator creates a report for a session.
+// It attempts to initialize the LLM router for AI-powered sections
+// (executive summary, attack paths, recommendations). If the router
+// cannot be initialized, it falls back to a report without AI sections.
 func runReportGenerator(sessionID, outputDir string) error {
+	// Open the database.
+	db, err := store.New("zoidberg.db")
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+
 	// Handle the "latest" shortcut.
 	if sessionID == "latest" {
-		db, err := store.New("zoidberg.db")
-		if err != nil {
-			return fmt.Errorf("open database: %w", err)
-		}
-		defer db.Close()
-
-		// Get sessions sorted by created_at DESC and take the first one
-		sessions, err := db.ListSessions("", 1) // Get 1 latest session, any status
+		sessions, err := db.ListSessions("", 1)
 		if err != nil {
 			return fmt.Errorf("list sessions: %w", err)
 		}
@@ -31,14 +37,6 @@ func runReportGenerator(sessionID, outputDir string) error {
 
 	log.Printf("Generating report for session %s", sessionID)
 
-	// Open the database.
-	db, err := store.New("zoidberg.db")
-	if err != nil {
-		return fmt.Errorf("open database: %w", err)
-	}
-	defer db.Close()
-
-	// Generate the report.
 	opts := reporting.ReportOptions{
 		OutputDir:    outputDir,
 		Format:       "markdown",
@@ -46,7 +44,27 @@ func runReportGenerator(sessionID, outputDir string) error {
 		IncludeRaw:   false,
 	}
 
-	reportPath, err := reporting.GenerateReport(db, sessionID, opts)
+	// Try to initialize the LLM router for AI-powered report sections.
+	// If config or router setup fails, fall back gracefully to a report
+	// without AI sections (executive summary, attack paths, etc. are skipped).
+	var reportPath string
+
+	cfg, cfgErr := config.Load("config.yaml")
+	if cfgErr == nil {
+		router, routerErr := llm.NewRouter(cfg)
+		if routerErr == nil {
+			log.Printf("LLM router initialized — generating AI-powered report")
+			reportPath, err = reporting.GenerateReportWithRouter(
+				context.Background(), db, router, sessionID, opts)
+		} else {
+			log.Printf("LLM router unavailable (%v) — generating report without AI sections", routerErr)
+			reportPath, err = reporting.GenerateReport(db, sessionID, opts)
+		}
+	} else {
+		log.Printf("Config not loaded (%v) — generating report without AI sections", cfgErr)
+		reportPath, err = reporting.GenerateReport(db, sessionID, opts)
+	}
+
 	if err != nil {
 		return fmt.Errorf("generate report: %w", err)
 	}

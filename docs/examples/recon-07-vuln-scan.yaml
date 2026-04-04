@@ -1,0 +1,87 @@
+version: "1.0.0"
+title: "Phase 07 - Vulnerability Scanning"
+description: "Nuclei templates (default + custom), ProxyHawk -mode vulns."
+
+settings:
+  goose_provider: "anthropic"
+  goose_model: "claude-sonnet-4-20250514"
+  temperature: 0.1
+
+parameters:
+  - key: work_dir
+    input_type: string
+    requirement: required
+    description: "Working directory"
+
+instructions: |
+  Phase 07: Vulnerability Scanning.
+  Reads {{ work_dir }}/http_endpoints.txt, {{ work_dir }}/proxy_candidates.txt.
+
+  ## 1. Update Templates
+  ```bash
+  nuclei -update-templates
+  ```
+
+  ## 2. Standard Nuclei Scan
+  ```bash
+  for url in $(cat {{ work_dir }}/http_endpoints.txt); do
+    nuclei -silent -u "$url" -nh -nc -stats \
+      -page-timeout 3 -timeout 5 \
+      -s critical,high,medium \
+      -o {{ work_dir }}/nuclei_findings.txt
+  done
+  ```
+
+  ## 3. Targeted Template Categories
+  Based on tech detected in phase 05:
+  ```bash
+  # Tech-specific
+  nuclei -l {{ work_dir }}/http_endpoints.txt -tags wordpress,jira,jenkins \
+    -o {{ work_dir }}/tech_findings.txt 2>/dev/null || true
+  # CVE-focused
+  nuclei -l {{ work_dir }}/http_endpoints.txt -tags cve -s critical,high \
+    -o {{ work_dir }}/cve_findings.txt 2>/dev/null || true
+  # Misconfigs
+  nuclei -l {{ work_dir }}/http_endpoints.txt -tags misconfig \
+    -o {{ work_dir }}/misconfig_findings.txt 2>/dev/null || true
+  # Exposed panels
+  nuclei -l {{ work_dir }}/http_endpoints.txt -tags panel \
+    -o {{ work_dir }}/panel_findings.txt 2>/dev/null || true
+  # Token exposure
+  nuclei -l {{ work_dir }}/http_endpoints.txt -t exposures/tokens/ \
+    -o {{ work_dir }}/token_findings.txt 2>/dev/null || true
+  ```
+
+  ## 4. JS Endpoint Scanning
+  ```bash
+  cat {{ work_dir }}/webscope_output.jsonl 2>/dev/null | jq -r '.url' | sort -u \
+    | httpx -silent | nuclei -s critical,high,medium \
+    -o {{ work_dir }}/js_endpoint_findings.txt 2>/dev/null || true
+  ```
+
+  ## 5. ProxyHawk Vuln Scan
+  ```bash
+  if [ -s {{ work_dir }}/proxy_candidates.txt ]; then
+    proxyhawk -l {{ work_dir }}/proxy_candidates.txt -mode vulns \
+      -o {{ work_dir }}/proxyhawk_vulns.json
+  fi
+  ```
+
+  ## Validation
+  Reproduce findings manually with curl. Check for WAF/CDN interference.
+  Assess real impact before reporting.
+
+  ## Output Contract
+  - nuclei_findings.txt, cve_findings.txt, misconfig_findings.txt
+  - panel_findings.txt, token_findings.txt, proxyhawk_vulns.json
+
+prompt: |
+  Run Phase 07 Vulnerability Scanning.
+  Output to {{ work_dir }}.
+
+extensions:
+  - type: builtin
+    name: developer
+    display_name: Developer
+    timeout: 600
+    bundled: true

@@ -505,7 +505,7 @@ func SessionSummaryInventory(iterations int, status string, cost float64, tokens
 		b.WriteString(strings.Join(parts, "  ") + "\n")
 	}
 
-	return SummaryBoxStyle.Render(b.String())
+	return SummaryBoxStyle.MaxWidth(termWidth()).Render(b.String())
 }
 
 // buildHostInventory groups findings into per-host buckets.
@@ -1024,7 +1024,7 @@ func SessionSummaryWithTree(iterations int, status string, cost float64, tokens 
 		}
 	}
 
-	return SummaryBoxStyle.Render(b.String())
+	return SummaryBoxStyle.MaxWidth(tw).Render(b.String())
 }
 
 // renderMergedHost renders a merged host group with all related info grouped tightly.
@@ -1040,13 +1040,21 @@ func SessionSummaryWithTree(iterations int, status string, cost float64, tokens 
 func renderMergedHost(b *strings.Builder, mh *mergedHost, maxWidth int) {
 	host := mh.Primary
 	typeColor := nodeTypeColor(host.NodeType)
-	hostLabel := lipgloss.NewStyle().Foreground(typeColor).Bold(true).Render(host.Value)
+	// Truncate very long hostnames (Azure/cloud infra can produce 60+ char names).
+	hostVal := host.Value
+	maxHostLen := maxWidth - 10 // leave room for arrow, source
+	if maxHostLen < 40 {
+		maxHostLen = 40
+	}
+	hostLabel := lipgloss.NewStyle().Foreground(typeColor).Bold(true).Render(truncToWidth(hostVal, maxHostLen))
 	source := ""
 	if host.SourceTool != "" {
 		source = "  " + DurationStyle.Render("("+host.SourceTool+")")
 	}
 
 	// Show aliases (merged IPs/hostnames) inline after the primary.
+	// Cap to 3 aliases to prevent line explosion with cloud infrastructure
+	// (Azure/AWS CNAME chains can produce 10+ intermediate hostnames).
 	aliasStr := ""
 	if len(mh.Aliases) > 0 {
 		// Filter out "unresolved" tag for display.
@@ -1056,11 +1064,25 @@ func renderMergedHost(b *strings.Builder, mh *mergedHost, maxWidth int) {
 			if a == "unresolved" {
 				isUnresolved = true
 			} else {
-				displayAliases = append(displayAliases, lipgloss.NewStyle().Foreground(colorInk).Render(a))
+				displayAliases = append(displayAliases, a)
 			}
 		}
 		if len(displayAliases) > 0 {
-			aliasStr = " " + DividerStyle.Render("→") + " " + strings.Join(displayAliases, DividerStyle.Render(", "))
+			maxAliases := 3
+			overflow := 0
+			if len(displayAliases) > maxAliases {
+				overflow = len(displayAliases) - maxAliases
+				displayAliases = displayAliases[:maxAliases]
+			}
+			var styledAliases []string
+			for _, a := range displayAliases {
+				styledAliases = append(styledAliases,
+					lipgloss.NewStyle().Foreground(colorInk).Render(truncToWidth(a, 40)))
+			}
+			aliasStr = " " + DividerStyle.Render("→") + " " + strings.Join(styledAliases, DividerStyle.Render(", "))
+			if overflow > 0 {
+				aliasStr += DurationStyle.Render(fmt.Sprintf(" +%d", overflow))
+			}
 		}
 		if isUnresolved {
 			aliasStr += " " + WarnStyle.Render("[no dns]")
@@ -1925,11 +1947,14 @@ func Recommended(provider, model string, score float64) string {
 // ── Startup helper ─────────────────────────────────────────────────────────
 
 // StartupInfo prints the full styled startup block.
-func StartupInfo(version, target, targetType, mode, objective, sessionID, dbPath, toolsDir string, toolCount, maxIter, evalInterval, stagnation int) string {
+func StartupInfo(version, target, targetType, mode, objective, sessionID, dbPath, toolsDir string, toolCount, maxIter, evalInterval, stagnation int, quick bool) string {
 	var b strings.Builder
 
 	b.WriteString(Banner(version))
 	b.WriteString("\n")
+	if quick {
+		b.WriteString(WarnStyle.Render("  QUICK MODE — TRIAGE APPROACH") + "\n")
+	}
 	b.WriteString(KV("Target", target+" ("+targetType+")") + "\n")
 	b.WriteString(KV("Mode", mode) + "\n")
 	b.WriteString(KV("Objective", objective) + "\n")
@@ -1944,12 +1969,15 @@ func StartupInfo(version, target, targetType, mode, objective, sessionID, dbPath
 }
 
 // ResumeInfo prints the styled resume block.
-func ResumeInfo(version, sessionID, target, targetType, mode, objective, dbPath, toolsDir string, iteration int, priorCost float64, priorTokens, toolCount int) string {
+func ResumeInfo(version, sessionID, target, targetType, mode, objective, dbPath, toolsDir string, iteration int, priorCost float64, priorTokens, toolCount int, quick bool) string {
 	var b strings.Builder
 
 	b.WriteString(Banner(version))
 	b.WriteString("\n")
 	b.WriteString(WarnStyle.Render("  RESUMING SESSION") + "\n")
+	if quick {
+		b.WriteString(WarnStyle.Render("  QUICK MODE — TRIAGE APPROACH") + "\n")
+	}
 	b.WriteString(KV("Session", sessionID) + "\n")
 	b.WriteString(KV("Target", target+" ("+targetType+")") + "\n")
 	b.WriteString(KV("Mode", mode) + "\n")
@@ -1991,6 +2019,41 @@ func AgentModeInfo(version string) string {
 // StartingLoop formats the "Starting agent loop..." line with divider.
 func StartingLoop(width int) string {
 	return HeaderStyle.Render("Starting agent loop...") + "\n" + Divider(width)
+}
+
+// CancelPrompt returns the styled cancel confirmation prompt.
+func CancelPrompt() string {
+	return "\n" + WarnStyle.Render("Interrupt received.") +
+		" Summarize findings before exiting? " +
+		DividerStyle.Render("[y/n/c]") +
+		DurationStyle.Render(" (y=summarize, n=exit, c=continue)")
+}
+
+// SummaryHeader returns the styled header for the AI findings summary.
+func SummaryHeader() string {
+	return "\n" + HeaderStyle.Render("Findings Summary") + "\n" + Divider(60)
+}
+
+// SummaryBody formats the AI-generated summary text for terminal display.
+func SummaryBody(summary string) string {
+	return "\n" + ReasonStyle.Render(summary) + "\n"
+}
+
+// ReportGenerated formats the report path notification.
+func ReportGenerated(path string) string {
+	return fmt.Sprintf("\n%s %s",
+		SuccessStyle.Render("Report:"),
+		ValueStyle.Render(path))
+}
+
+// GeneratingReport formats the "generating report" spinner label.
+func GeneratingReport() string {
+	return HeaderStyle.Render("Generating AI-powered report...")
+}
+
+// GeneratingSummary formats the "generating summary" message.
+func GeneratingSummary() string {
+	return "\n" + HeaderStyle.Render("Generating findings summary...")
 }
 
 // ── Model info ─────────────────────────────────────────────────────────────

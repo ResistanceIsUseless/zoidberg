@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -19,6 +20,7 @@ import (
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 	"github.com/ResistanceIsUseless/zoidberg/internal/llm"
 	"github.com/ResistanceIsUseless/zoidberg/internal/ratelimit"
+	"github.com/ResistanceIsUseless/zoidberg/internal/reporting"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
 	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
 	"github.com/ResistanceIsUseless/zoidberg/internal/ui"
@@ -99,6 +101,7 @@ func main() {
 		resumeID   string
 		showVer    bool
 		dryRun     bool
+		quick      bool
 		agentMode  bool
 		channels   channelFlags
 	)
@@ -115,6 +118,7 @@ func main() {
 	flag.StringVar(&resumeID, "resume", "", "Resume a previous session (session ID, or 'latest')")
 	flag.BoolVar(&showVer, "version", false, "Show version and exit")
 	flag.BoolVar(&dryRun, "dry-run", false, "Show config and exit without running")
+	flag.BoolVar(&quick, "quick", false, "Quick mode: signal-driven triage instead of exhaustive enumeration")
 	flag.BoolVar(&agentMode, "agent", false, "Start in agent mode: listen on configured channels for scan commands")
 	flag.Var(&channels, "channel", "Enable a messaging channel (discord, slack); may be repeated")
 
@@ -123,6 +127,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Usage:\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"<natural language prompt>\"       Describe what you want (auto-extracts target/mode)\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg --target <target> [options]       Start a new scan with explicit flags\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg --quick --target <target>         Quick triage: fast sweep + drill into interesting findings\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg --resume <session-id|latest>      Resume a session\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg --agent [--channel discord|slack|imessage]  Listen for chat commands (agent mode)\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg setup [config.yaml]               Run the setup wizard\n")
@@ -133,6 +138,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  zoidberg \"See how far you can get on the Natas CTF at https://overthewire.org/wargames/natas/\"\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"do a network penetration test of 192.168.0.0/24\"\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"review the source code at https://github.com/org/repo for p0/p1 bugs\"\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg --quick --target example.com\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg --quick --target 192.168.0.1 --mode pentest\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg --target example.com --mode recon\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg --target 192.168.0.0/24 --mode pentest --webui :8080\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg --resume latest\n")
@@ -189,6 +196,13 @@ func main() {
 		cfg.WebUI.Listen = webuiAddr
 	}
 
+	// Apply quick mode overrides — must come after all other config overrides
+	// since it sets specific values that shouldn't be further changed.
+	if quick {
+		cfg.Agent.Quick = true
+		cfg.ApplyQuickOverrides()
+	}
+
 	// Initialize LLM router.
 	router, err := llm.NewRouter(cfg)
 	if err != nil {
@@ -215,6 +229,21 @@ func main() {
 
 		fmt.Print(ui.PromptExtracted(target, mode))
 		fmt.Println()
+
+		// Natural language quick mode detection — if the user says "quick scan",
+		// "quick check", "fast recon", or "triage", auto-enable quick mode.
+		if !quick {
+			lowerPrompt := strings.ToLower(prompt)
+			quickPatterns := []string{"quick scan", "quick check", "fast recon", "fast scan", "triage"}
+			for _, p := range quickPatterns {
+				if strings.Contains(lowerPrompt, p) {
+					quick = true
+					cfg.Agent.Quick = true
+					cfg.ApplyQuickOverrides()
+					break
+				}
+			}
+		}
 	}
 
 	// Initialize store.
@@ -251,14 +280,89 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// cancelDecision carries the user's choice from the interactive cancel
+	// prompt back to the main goroutine. Sent exactly once when the agent
+	// is cancelled via SIGINT. Values: "y", "n", "force", or "" (SIGTERM).
+	cancelDecision := make(chan string, 1)
+
+	// statusBar is declared here (before the signal handler goroutine) so
+	// the handler can stop/restart it for the interactive cancel prompt.
+	// It is initialized later, after the agent is created.
+	var statusBar *ui.StatusBar
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		sig := <-sigCh
-		fmt.Printf("\nReceived %s — stopping gracefully...\n", sig)
-		cancel()
-	}()
 
+	// Signal handler goroutine: first SIGINT triggers interactive prompt,
+	// second SIGINT during prompt forces immediate exit.
+	go func() {
+		sig := <-sigCh // First signal.
+
+		// SIGTERM always does immediate graceful shutdown.
+		if sig == syscall.SIGTERM {
+			fmt.Printf("\nReceived %s — stopping gracefully...\n", sig)
+			cancelDecision <- ""
+			cancel()
+			return
+		}
+
+		// SIGINT — interactive prompt (only if status bar is active = CLI mode).
+		if statusBar == nil {
+			// WebUI mode or pre-statusBar: no interactive prompt, just cancel.
+			fmt.Printf("\nReceived %s — stopping gracefully...\n", sig)
+			cancelDecision <- "n"
+			cancel()
+			return
+		}
+
+		// Stop the status bar so we can read stdin cleanly.
+		statusBar.Stop()
+		log.SetOutput(os.Stderr)
+
+		fmt.Print(ui.CancelPrompt())
+		fmt.Print(" ")
+
+		// Set up a second-SIGINT handler that forces exit during prompt.
+		go func() {
+			<-sigCh // Second signal while prompt is showing.
+			fmt.Println("\nForce exit.")
+			cancelDecision <- "force"
+			cancel()
+		}()
+
+		// Read one line from stdin.
+		reader := bufio.NewReader(os.Stdin)
+		input, _ := reader.ReadString('\n')
+		input = strings.TrimSpace(strings.ToLower(input))
+
+		switch input {
+		case "y", "yes":
+			fmt.Println()
+			cancelDecision <- "y"
+			cancel()
+		case "c", "continue":
+			// Resume — restart the status bar and keep listening.
+			fmt.Println(ui.HeaderStyle.Render("\nResuming..."))
+			statusBar.Start()
+			log.SetOutput(statusBar.LogWriter())
+
+			// Re-enter the signal handler loop for the next Ctrl+C.
+			// On the next interrupt, just do a simple cancel (no nested prompt).
+			go func() {
+				<-sigCh
+				statusBar.Stop()
+				log.SetOutput(os.Stderr)
+				fmt.Println("\nStopping...")
+				cancelDecision <- "n"
+				cancel()
+			}()
+		default:
+			// "n" or anything else: exit without summary.
+			fmt.Println()
+			cancelDecision <- "n"
+			cancel()
+		}
+	}()
 	// ── Agent mode: listen on configured channels ──────────────────────
 	if agentMode || len(channels) > 0 {
 		runAgentMode(ctx, cfg, db, registry, runner, parser, router, channels)
@@ -314,7 +418,7 @@ func main() {
 			string(agent.DetectTargetType(target)),
 			cfg.Agent.DefaultMode, objective, dbPath, cfg.Tools.Dir,
 			session.Iteration, session.TotalCost, session.TotalTokens,
-			registry.ToolCount()))
+			registry.ToolCount(), cfg.Agent.Quick))
 		fmt.Print(tierModelInfo(router))
 		fmt.Println()
 	} else {
@@ -335,9 +439,13 @@ func main() {
 		if prompt == "" {
 			fmt.Print(ui.StartupInfo(version, target, string(targetType), cfg.Agent.DefaultMode,
 				objective, sessionID, dbPath, cfg.Tools.Dir, registry.ToolCount(),
-				cfg.Agent.MaxIterations, cfg.Agent.SmartEvalInterval, cfg.Agent.StagnationThreshold))
+				cfg.Agent.MaxIterations, cfg.Agent.SmartEvalInterval, cfg.Agent.StagnationThreshold,
+				cfg.Agent.Quick))
 		} else {
 			// Prompt already printed the banner; just print remaining fields.
+			if cfg.Agent.Quick {
+				fmt.Print(ui.WarnStyle.Render("  QUICK MODE — TRIAGE APPROACH") + "\n")
+			}
 			fmt.Print(ui.KV("Target", fmt.Sprintf("%s (%s)", target, targetType)) + "\n")
 			fmt.Print(ui.KV("Mode", cfg.Agent.DefaultMode) + "\n")
 			fmt.Print(ui.KV("Objective", objective) + "\n")
@@ -366,7 +474,6 @@ func main() {
 
 	// Start web UI server or CLI event logger.
 	// Both consume the Events channel, so only one can be active.
-	var statusBar *ui.StatusBar
 	if cfg.WebUI.Enabled {
 		uiSrv := webui.NewServer(db, registry, ag, cfg)
 		uiSrv.SetSession(sessionID)
@@ -388,22 +495,34 @@ func main() {
 	} else {
 		fmt.Println(ui.StartingLoop(60))
 	}
-	if err := ag.Run(ctx, sessionID); err != nil {
-		if statusBar != nil {
-			statusBar.Stop()
-			log.SetOutput(os.Stderr) // restore log output after bar stops
-		}
-		if errors.Is(err, context.Canceled) {
-			fmt.Println("\nAgent stopped by user.")
-		} else {
-			log.Fatalf("Agent failed: %v", err)
-		}
-	} else if statusBar != nil {
-		statusBar.Stop()
-		log.SetOutput(os.Stderr) // restore log output after bar stops
+
+	agentErr := ag.Run(ctx, sessionID)
+	wasCancelled := errors.Is(agentErr, context.Canceled)
+
+	// If the agent was cancelled, wait for the signal handler to send
+	// the user's decision. This ensures the interactive prompt completes
+	// before we proceed with post-run output.
+	var decision string
+	if wasCancelled {
+		decision = <-cancelDecision
 	}
 
-	// Print summary.
+	// Ensure status bar is stopped before any post-run output.
+	// (The signal handler may have already stopped it, but Stop() is idempotent.)
+	if statusBar != nil {
+		statusBar.Stop()
+		log.SetOutput(os.Stderr)
+	}
+
+	if agentErr != nil && !wasCancelled {
+		log.Fatalf("Agent failed: %v", agentErr)
+	}
+
+	if wasCancelled {
+		fmt.Println("\nAgent stopped by user.")
+	}
+
+	// Print session summary (recon tree or flat findings).
 	session, err := db.GetSession(sessionID)
 	if err == nil {
 		fmt.Println("\n" + ui.Divider(60))
@@ -428,6 +547,55 @@ func main() {
 			}
 			fmt.Println(ui.SessionSummaryInventory(session.Iteration, session.Status,
 				session.TotalCost, session.TotalTokens, items))
+		}
+	}
+
+	// ── Post-run AI features ───────────────────────────────────────────
+	// On cancel with "y": generate a quick AI summary of findings.
+	// On normal completion: generate a full AI-powered report.
+
+	if wasCancelled && decision == "y" {
+		fmt.Println(ui.GeneratingSummary())
+
+		summaryCtx, summaryCancel := context.WithCancel(context.Background())
+		defer summaryCancel()
+
+		spinner := ui.NewSpinner(os.Stderr)
+		spinner.Start("Analyzing findings...")
+
+		summary, err := reporting.GenerateQuickSummary(summaryCtx, db, router, sessionID)
+		spinner.Stop()
+
+		if err != nil {
+			fmt.Println(ui.Error("", fmt.Sprintf("Summary generation failed: %v", err)))
+		} else {
+			fmt.Println(ui.SummaryHeader())
+			fmt.Println(ui.SummaryBody(summary))
+		}
+	} else if !wasCancelled {
+		// Normal completion — auto-generate full AI report.
+		fmt.Println(ui.GeneratingReport())
+
+		reportCtx, reportCancel := context.WithCancel(context.Background())
+		defer reportCancel()
+
+		spinner := ui.NewSpinner(os.Stderr)
+		spinner.Start("Building report...")
+
+		opts := reporting.ReportOptions{
+			OutputDir:    ".",
+			Format:       "markdown",
+			IncludeStats: true,
+			IncludeRaw:   false,
+		}
+
+		reportPath, err := reporting.GenerateReportWithRouter(reportCtx, db, router, sessionID, opts)
+		spinner.Stop()
+
+		if err != nil {
+			fmt.Println(ui.Error("", fmt.Sprintf("Report generation failed: %v", err)))
+		} else {
+			fmt.Println(ui.ReportGenerated(reportPath))
 		}
 	}
 }

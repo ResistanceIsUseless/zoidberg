@@ -184,10 +184,15 @@ func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
 			Tier:             rec.Tier,
 			Provider:         rec.Provider,
 			Model:            rec.Model,
+			RequestedModel:   rec.RequestedModel,
 			PromptTokens:     rec.PromptTokens,
 			CompletionTokens: rec.CompletionTokens,
 			Cost:             rec.Cost,
 			Purpose:          rec.Purpose,
+			LatencyMs:        rec.LatencyMs,
+			FallbackProvider: rec.FallbackProvider,
+			PromptHash:       rec.PromptHash,
+			ResponseText:     rec.ResponseText,
 		}); err != nil {
 			log.Printf("[coordinator] Failed to log LLM call: %v", err)
 		}
@@ -313,6 +318,7 @@ func (c *Coordinator) buildMainAgentContext(
 	iteration int,
 ) (*AgentContext, *GapAnalysis, error) {
 	ctxBuilder := NewContextBuilder(c.store, c.registry)
+	ctxBuilder.Quick = c.config.Agent.Quick
 	agentCtx, err := ctxBuilder.Build(session)
 	if err != nil {
 		return nil, nil, fmt.Errorf("build context: %w", err)
