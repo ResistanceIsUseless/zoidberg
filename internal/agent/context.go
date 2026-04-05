@@ -884,3 +884,88 @@ func convertReflections(rows []store.ReflectionRow) []ReflectionEntry {
 	}
 	return entries
 }
+
+// ── Enrichment-driven tool selection (Change 6.5) ──────────────────────────
+
+// FormatToolSelectEnrichment builds the user prompt for enrichment-driven
+// tool selection. The prompt is dramatically more constrained than the generic
+// tool_select — it names one entity and one technique, preventing the cheap
+// model from going broad or skipping steps.
+func FormatToolSelectEnrichment(
+	gap *EnrichmentGap,
+	enrichments []store.Enrichment,
+	availableTools []tools.ToolSummary,
+) string {
+	var b strings.Builder
+
+	// --- Entity to enrich ---
+	b.WriteString("=== ENTITY TO ENRICH ===\n")
+	fmt.Fprintf(&b, "Entity: %s\n", gap.Entity.Value)
+	fmt.Fprintf(&b, "Type: %s\n", gap.Entity.EntityType)
+	if gap.Entity.ParentID != nil {
+		fmt.Fprintf(&b, "Parent ID: %d\n", *gap.Entity.ParentID)
+	}
+
+	// Metadata.
+	meta := gap.Entity.MetadataMap()
+	if len(meta) > 0 {
+		b.WriteString("Metadata:\n")
+		for k, v := range meta {
+			fmt.Fprintf(&b, "  %s: %v\n", k, v)
+		}
+	}
+	b.WriteString("\n")
+
+	// --- Technique to apply ---
+	b.WriteString("=== TECHNIQUE TO APPLY ===\n")
+	fmt.Fprintf(&b, "Technique: %s\n", gap.Technique)
+	fmt.Fprintf(&b, "Description: %s\n", gap.TechniqueDesc)
+	b.WriteString("\n")
+
+	// --- Completed enrichments ---
+	if len(enrichments) > 0 {
+		b.WriteString("Enrichments already completed on this entity:\n")
+		for _, en := range enrichments {
+			status := string(en.Status)
+			fmt.Fprintf(&b, "  - %s via %s → %d findings (%s)\n",
+				en.Technique, en.Tool, en.FindingsCount, status)
+		}
+		b.WriteString("\n")
+	} else {
+		b.WriteString("No enrichments performed on this entity yet.\n\n")
+	}
+
+	// --- Available tools for this technique ---
+	b.WriteString("Tools that can perform this technique:\n")
+	// Show only the tools from the gap's tool list that have manifests.
+	gapToolSet := make(map[string]bool, len(gap.Tools))
+	for _, t := range gap.Tools {
+		gapToolSet[strings.ToLower(t)] = true
+	}
+	for _, ts := range availableTools {
+		if !gapToolSet[strings.ToLower(ts.Name)] {
+			continue
+		}
+		fmt.Fprintf(&b, "  %s — %s\n", ts.Name, ts.Description)
+		var details []string
+		if len(ts.AcceptsArgs) > 0 {
+			details = append(details, fmt.Sprintf("args: %s", strings.Join(ts.AcceptsArgs, ", ")))
+		}
+		if len(ts.Presets) > 0 {
+			details = append(details, fmt.Sprintf("presets: %s", strings.Join(ts.Presets, ", ")))
+		}
+		if len(details) > 0 {
+			fmt.Fprintf(&b, "    [%s]\n", strings.Join(details, " | "))
+		}
+	}
+	b.WriteString("\n")
+
+	// --- Instructions ---
+	fmt.Fprintf(&b, "Select the best tool and construct arguments for THIS SPECIFIC ENTITY.\n")
+	fmt.Fprintf(&b, "The target argument must be %q — not a broader scope.\n", gap.Entity.Value)
+	b.WriteString("Respond ONLY as JSON:\n")
+	b.WriteString(`{"tool": "<name>", "args": {"target": "<value>", "preset": "<preset_name>"}, "reason": "<one sentence>"}`)
+	b.WriteString("\n")
+
+	return b.String()
+}

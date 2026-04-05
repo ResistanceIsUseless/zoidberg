@@ -19,6 +19,7 @@ type Config struct {
 	LLM          LLMConfig          `yaml:"llm"`
 	Agent        AgentConfig        `yaml:"agent"`
 	Scope        *ScopeConfig       `yaml:"scope,omitempty"`
+	Enrichment   EnrichmentConfig   `yaml:"enrichment"`
 	WebUI        WebUIConfig        `yaml:"webui"`
 	Tools        ToolsConfig        `yaml:"tools"`
 	Prompts      PromptsConfig      `yaml:"prompts"`
@@ -171,6 +172,71 @@ type ReflectionConfig struct {
 	MaxRetriesPerStep int `yaml:"max_retries_per_step"`
 }
 
+// EnrichmentConfig controls the entity enrichment map (Change 6).
+// The enrichment map defines which techniques apply to each entity type.
+// The agent uses it to find "under-enriched" entities — entities where
+// applicable techniques haven't been run yet.
+type EnrichmentConfig struct {
+	// Enabled turns on entity-graph-driven enrichment gap analysis.
+	Enabled bool `yaml:"enabled"`
+	// Map defines the enrichment techniques per entity type.
+	// Key: entity type (domain, subdomain, ip, cidr, url, endpoint, parameter, service, secret).
+	// Value: ordered list of techniques (order = priority, first = do first).
+	Map map[string][]EnrichmentTechnique `yaml:"enrichment_map"`
+}
+
+// EnrichmentTechnique defines a single enrichment technique applicable to
+// an entity type.
+type EnrichmentTechnique struct {
+	// Technique is the canonical name (e.g. "port_scan", "web_probe", "crawl").
+	Technique string `yaml:"technique"`
+	// Tools lists the tool names that can perform this technique, in preference order.
+	Tools []string `yaml:"tools"`
+	// Description is a human-readable explanation for LLM prompts.
+	Description string `yaml:"description"`
+	// AIReview controls whether the output of this technique should be
+	// reviewed by an LLM. Values: "" or "false" = no review, "cheap" = cheap tier,
+	// "smart" = smart tier. Default: "" (no review). Set in Change 7.
+	AIReview string `yaml:"ai_review,omitempty"`
+	// RequiresEnrichment lists techniques that must complete on this entity
+	// before this technique should run. E.g., vuln_scan requires crawl.
+	RequiresEnrichment []string `yaml:"requires_enrichment,omitempty"`
+}
+
+// TechniqueNames returns just the technique name strings for a given entity type.
+func (ec *EnrichmentConfig) TechniqueNames(entityType string) []string {
+	techs := ec.Map[entityType]
+	names := make([]string, len(techs))
+	for i, t := range techs {
+		names[i] = t.Technique
+	}
+	return names
+}
+
+// TechniqueMap returns a map of entity_type → []technique_name for use with
+// the store's FindEnrichmentGaps query.
+func (ec *EnrichmentConfig) TechniqueMap() map[string][]string {
+	m := make(map[string][]string, len(ec.Map))
+	for entityType, techs := range ec.Map {
+		names := make([]string, len(techs))
+		for i, t := range techs {
+			names[i] = t.Technique
+		}
+		m[entityType] = names
+	}
+	return m
+}
+
+// GetTechnique looks up a specific technique for an entity type.
+func (ec *EnrichmentConfig) GetTechnique(entityType, technique string) *EnrichmentTechnique {
+	for i := range ec.Map[entityType] {
+		if ec.Map[entityType][i].Technique == technique {
+			return &ec.Map[entityType][i]
+		}
+	}
+	return nil
+}
+
 // ScopeConfig defines what the agent is allowed to target (Change 4).
 // When nil / not present in config, all targets are allowed.
 type ScopeConfig struct {
@@ -232,10 +298,46 @@ type IntelligenceConfig struct {
 
 	// Output type profiles — guidance for the LLM on what to look for.
 	// Keyed by output category (e.g., "web_crawl", "port_scan").
+	// LEGACY: retained for backward compatibility. New code uses AnalysisProfiles.
 	Profiles map[string]OutputTypeProfile `yaml:"profiles"`
+
+	// AnalysisProfiles — analysis-objective profiles (Change 7.3).
+	// Keyed by analytical objective: infrastructure, attack_surface,
+	// security_posture, vulnerability, secrets, source_analysis.
+	// These only fire when the enrichment technique's ai_review is "smart" or "cheap".
+	AnalysisProfiles map[string]AnalysisProfile `yaml:"analysis_profiles"`
+
+	// TokenBudget controls AI review token spend per session (Change 7.6).
+	TokenBudget TokenBudgetConfig `yaml:"token_budget"`
 
 	// LLM prompts — all tunable, no prompt text hardcoded in Go.
 	Prompts IntelligencePrompts `yaml:"prompts"`
+}
+
+// AnalysisProfile defines an analysis-objective intelligence profile (Change 7.3).
+// These replace the tool-output-type profiles with profiles organized by
+// what kind of insight the LLM should produce.
+type AnalysisProfile struct {
+	// Guidance is the system-level instruction for the LLM reviewer.
+	Guidance string `yaml:"guidance"`
+	// Examples are concrete examples of valuable findings.
+	Examples []string `yaml:"examples"`
+	// Priorities define what findings are most critical.
+	Priorities []string `yaml:"priorities"`
+}
+
+// TokenBudgetConfig controls AI review token spend per session (Change 7.6).
+type TokenBudgetConfig struct {
+	// MaxSmartTokens is the maximum smart-tier tokens per session for AI review.
+	// When exhausted, falls back to structural parsing only. Default: 50000.
+	MaxSmartTokens int `yaml:"max_smart_tokens"`
+	// MaxCheapTokens is the maximum cheap-tier tokens per session for AI review.
+	// Default: 20000.
+	MaxCheapTokens int `yaml:"max_cheap_tokens"`
+	// OnBudgetExhausted controls behavior when budget is exceeded.
+	// "parse_only" (default): stop AI review, continue structural parsing.
+	// "stop": stop the entire session.
+	OnBudgetExhausted string `yaml:"on_budget_exhausted"`
 }
 
 // OutputTypeProfile defines what to look for in a specific category of tool output.
@@ -684,6 +786,22 @@ func (c *Config) applyDefaults() {
 		c.Intelligence.Prompts.DiscoveryEngine = defaultDiscoveryEngine
 	}
 
+	// Token budget defaults (Change 7.6).
+	if c.Intelligence.TokenBudget.MaxSmartTokens == 0 {
+		c.Intelligence.TokenBudget.MaxSmartTokens = 50000
+	}
+	if c.Intelligence.TokenBudget.MaxCheapTokens == 0 {
+		c.Intelligence.TokenBudget.MaxCheapTokens = 20000
+	}
+	if c.Intelligence.TokenBudget.OnBudgetExhausted == "" {
+		c.Intelligence.TokenBudget.OnBudgetExhausted = "parse_only"
+	}
+
+	// Analysis profiles defaults (Change 7.3).
+	if len(c.Intelligence.AnalysisProfiles) == 0 {
+		c.Intelligence.AnalysisProfiles = defaultAnalysisProfiles()
+	}
+
 	// Sub-agent defaults (Phase 3+ — disabled by default).
 	// Max 2 concurrent agents to prevent network saturation during /24 scans.
 	if c.SubAgent.MaxConcurrentAgents == 0 {
@@ -697,6 +815,251 @@ func (c *Config) applyDefaults() {
 	}
 	if c.SubAgent.MemoryCompactAfterTurns == 0 {
 		c.SubAgent.MemoryCompactAfterTurns = 8
+	}
+
+	// Enrichment map defaults (Change 6).
+	// Only populated if the user hasn't provided their own enrichment_map.
+	if c.Enrichment.Map == nil {
+		c.Enrichment.Map = defaultEnrichmentMap()
+	}
+}
+
+// defaultAnalysisProfiles returns the built-in analysis-objective profiles
+// for AI review of enrichment output (Change 7.3). These are organized by
+// what kind of insight the LLM should produce, not by tool output type.
+func defaultAnalysisProfiles() map[string]AnalysisProfile {
+	return map[string]AnalysisProfile{
+		"infrastructure": {
+			Guidance: `You are reviewing enrichment data for infrastructure intelligence.
+Your job: identify what technology is running, how services connect,
+and where the interesting boundaries between systems are.
+
+Focus on PATTERNS ACROSS ENTITIES, not individual data points.
+The structural parsers already extracted the individual values —
+you're looking for what they can't see: correlations, anomalies,
+and architectural insights.`,
+			Examples: []string{
+				"Server header on api.* subdomains is nginx, but admin.* returns Apache — different backend infrastructure, possibly different security controls",
+				"Three subdomains CNAME to the same CloudFront distribution but one has a different origin — worth probing the odd one out",
+				"Port 8080 on 192.168.1.50 returns a Jenkins header but 443 returns a corporate proxy — Jenkins is behind the proxy, test direct 8080 access",
+				"Redirect chain: /app → /auth/saml → external-idp.com → /app/callback — SAML flow, check for relay state manipulation",
+				"dev.example.com and staging.example.com resolve to the same IP as prod but return different Server headers — shared hosting with different configs",
+				"All subdomains return X-Request-Id headers except payments.* — different infrastructure stack for payment processing",
+			},
+			Priorities: []string{
+				"Dangling CNAME / subdomain takeover candidate — CRITICAL",
+				"Database port exposed without auth evidence — CRITICAL",
+				"Management interface (Jenkins, Grafana, phpMyAdmin) accessible — HIGH",
+				"Internal/dev/staging environment reachable from outside — HIGH",
+				"Different backend behind reverse proxy (path-based routing) — HIGH: may have different auth controls",
+				"Known vulnerable service version in banner — HIGH",
+			},
+		},
+		"attack_surface": {
+			Guidance: `You are a penetration tester reviewing web content discovery results.
+This is your most important analysis task. The structural parsers
+extracted URLs, endpoints, and parameters. YOUR job is to see what
+a human tester would see:
+
+1. CORRELATION: Connect findings across different sources.
+   A JS file referencing /api/internal/users + a 403 on /api/internal
+   = there's a gated API behind that 403, and the JS tells you the paths.
+
+2. ANOMALIES: Spot the thing that's different.
+   If 50 endpoints return 200 but 3 return 500, those 3 are processing
+   input differently — potential injection points.
+
+3. ATTACK CHAINS: Think in sequences, not individual findings.
+   Open redirect + missing CSP = potential XSS via redirect chain.
+   Exposed Swagger + API key in JS = full API access.
+
+4. DEPTH INDICATORS: Identify where to dig deeper.
+   A /graphql endpoint with introspection enabled is worth 10x more
+   analysis than a static marketing page.
+
+Do NOT list every URL. Focus on the 3-5 most significant patterns
+or findings that should change what the agent does next.`,
+			Examples: []string{
+				"/api/v2/users returns 200, /api/v1/users returns 403 — version downgrade bypasses the new access control. Test v1 endpoints with v2 auth tokens",
+				"JavaScript bundle references internal-api.corp.example.com:8443 — not in our subdomain list, add as new entity and probe",
+				"Three JS files all import from /static/config.js which contains REACT_APP_API_KEY — extract and test against discovered API endpoints",
+				"Crawl found /admin/login returning 200 but /admin/dashboard returning 302→/admin/login — auth exists but the login page is reachable, test for default creds and brute force",
+				"GraphQL endpoint at /graphql with introspection enabled — full schema available, enumerate all mutations for auth bypass",
+				"File upload at /api/documents accepts POST with multipart — test for unrestricted upload, path traversal in filename, SSRF via URL parameter",
+				"Wayback shows /api/debug was accessible 6 months ago, currently 404 — try /api/v1/debug, /debug, /api/debug/ with trailing slash",
+				"Response to /search?q=test reflects the parameter in 3 places: title tag, body, and a hidden input — multiple XSS vectors, test each context",
+			},
+			Priorities: []string{
+				"Source control exposure (.git/HEAD accessible) — CRITICAL: enables full source dump",
+				"Environment/config file accessible (.env, web.config) — CRITICAL: likely contains secrets",
+				"GraphQL with introspection + no auth — CRITICAL: full API surface exposed",
+				"Internal hostname/IP discovered in client-side code — HIGH: new attack surface",
+				"API version downgrade possible — HIGH: older versions may lack security controls",
+				"File upload endpoint — HIGH: test for RCE, path traversal",
+				"Admin panel login page accessible — HIGH: test default creds, brute force",
+				"Reflected parameter in multiple response contexts — HIGH: likely XSS",
+			},
+		},
+		"security_posture": {
+			Guidance: `Analyze HTTP response data for defensive configuration gaps.
+These aren't exploitable on their own, but they indicate where
+security controls are weak and testing is more likely to succeed.
+Focus on findings that CHANGE TESTING STRATEGY, not checkbox items.`,
+			Examples: []string{
+				"CORS Access-Control-Allow-Origin: * on /api/* endpoints — cross-origin requests accepted, test for auth token theft via malicious page",
+				"No rate limiting on /auth/login — brute force is viable",
+				"Session cookie missing SameSite attribute — CSRF may be possible",
+				"CSP header absent on pages with user input — XSS payloads won't be blocked",
+				"HSTS missing on login subdomain — SSL stripping possible on the auth flow",
+				"Verbose error pages with stack traces — framework version and code paths exposed",
+				"Different TLS configurations across subdomains — oldest config is the weakest link",
+			},
+			Priorities: []string{
+				"Debug/verbose error mode enabled — HIGH",
+				"CORS wildcard on authenticated API — HIGH",
+				"No rate limiting on auth endpoint — HIGH",
+				"Missing CSP on input-accepting pages — MEDIUM (enables XSS)",
+				"Missing HSTS on auth pages — MEDIUM",
+			},
+		},
+		"vulnerability": {
+			Guidance: `Assess vulnerability scan results for real-world impact.
+Scanner output contains false positives and duplicate findings.
+Your job: determine what's actually exploitable, what chains
+together, and what the realistic impact is.
+
+For each significant finding, consider:
+- Is this confirmed or theoretical?
+- What's the blast radius? (one endpoint vs. systemic)
+- Does it chain with other findings to increase impact?
+- What would you need to prove exploitability?`,
+			Examples: []string{
+				"Nuclei found CVE-2024-XXXX on /api — confirmed by response pattern. Same service version on 3 other endpoints means systemic, not isolated",
+				"Dalfox reports reflected XSS on /search?q= but the response has CSP with script-src 'self' — XSS is real but CSP blocks execution, need CSP bypass or alternative context",
+				"SQL injection on /products?id= confirmed by time-based detection — combine with the DB port (3306) being open to assess whether direct DB access is also possible",
+				"SSRF via /proxy?url= parameter — test against cloud metadata (169.254.169.254), internal services found during port scan",
+				"Auth bypass on /api/v1/* (from version downgrade finding) — test whether v1 auth tokens work on v2 endpoints too",
+			},
+			Priorities: []string{
+				"Confirmed RCE — CRITICAL",
+				"Auth bypass confirmed — CRITICAL",
+				"SSRF with demonstrated internal access — CRITICAL",
+				"SQL injection confirmed — HIGH",
+				"Stored XSS — HIGH",
+				"Vulnerability chain (two mediums = one high) — assess combined impact",
+			},
+		},
+		"secrets": {
+			Guidance: `Assess discovered secrets for real impact. Most exposed keys are
+either rotated, scoped to dev environments, or placeholder values.
+Your job: determine which ones are likely live and dangerous.
+
+For each secret, consider:
+- Is this a real key or a placeholder/example? (look at entropy,
+  format, surrounding context)
+- Does it correlate with any discovered service? (AWS key +
+  CloudFront CNAME = test S3 access)
+- Is it in current code or only in historical/archived sources?
+- What's the maximum access scope if the key is live?`,
+			Examples: []string{
+				"AWS access key in main.js matches AKIA format with high entropy — likely real. Correlate with the CloudFront CNAME on cdn.example.com to test S3 bucket access",
+				"JWT_SECRET in .env.bak from wayback archive — may be rotated, but test against current JWT tokens on /api endpoints",
+				"Google Maps API key in page source — low impact, likely restricted to specific referrers. Don't waste time validating",
+				"Internal API base URL in config.js: https://internal-api.corp:8443 — not a secret per se, but a new target entity. Add to entity graph and probe",
+				"Three different API keys found across two JS files — test each against the /api/v1 endpoints discovered during crawl",
+			},
+			Priorities: []string{
+				"Cloud provider credentials (AWS/GCP/Azure) — CRITICAL: test immediately",
+				"Database connection strings — CRITICAL",
+				"JWT signing secrets — CRITICAL: enables token forgery",
+				"Admin/service account tokens — HIGH",
+				"Third-party SaaS API keys — MEDIUM (depends on service)",
+				"Internal hostnames/IPs (not a secret, but a new attack vector) — HIGH",
+			},
+		},
+		"source_analysis": {
+			Guidance: `Assess source code findings for exploitability in the deployed app.
+Static analysis tools produce many findings — focus on what's
+reachable and exploitable given what we know about the running services.`,
+			Examples: []string{
+				"Hardcoded DB password in config.py — cross-reference with the exposed MySQL on port 3306 found in port scan",
+				"SQL injection in /api/search handler (semgrep) — we found /api/search in the crawl, test it live",
+				"Vulnerable dependency: lodash < 4.17.21 in package.json — check if the prototype pollution is reachable from any discovered endpoint",
+				"Debug flag set to true in settings.py — explains the verbose error pages we saw during web probing",
+			},
+			Priorities: []string{
+				"Hardcoded production secrets in current code — CRITICAL",
+				"CVE with public exploit in dependency — HIGH (if reachable)",
+				"RCE-class code pattern — HIGH (if endpoint is accessible)",
+			},
+		},
+	}
+}
+
+// defaultEnrichmentMap returns the built-in enrichment techniques per entity
+// type. Derived from the 12-phase security pipeline. Order within each type
+// defines priority: earlier techniques run first.
+func defaultEnrichmentMap() map[string][]EnrichmentTechnique {
+	return map[string][]EnrichmentTechnique{
+		"domain": {
+			{Technique: "whois", Tools: []string{"whoxyrm"}, Description: "WHOIS intelligence, registrar, org data", AIReview: "smart"},
+			{Technique: "cert_graph", Tools: []string{"certgraph"}, Description: "Certificate transparency graph traversal"},
+			{Technique: "passive_enum", Tools: []string{"subscope", "subfinder", "amass", "assetfinder", "chaos"}, Description: "Passive subdomain enumeration from third-party sources"},
+			{Technique: "dns_brute", Tools: []string{"subscope", "shuffledns", "puredns"}, Description: "DNS brute force with wordlists and permutations"},
+			{Technique: "asn_map", Tools: []string{"asnmap"}, Description: "ASN/CIDR mapping for the domain"},
+			{Technique: "archive_enum", Tools: []string{"gau", "waybackurls"}, Description: "Historical subdomain discovery from web archives"},
+			{Technique: "repo_scan", Tools: []string{"trufflehog", "gitleaks", "gitgraber"}, Description: "Scan GitHub/GitLab org for secrets", AIReview: "smart"},
+			{Technique: "google_dork", Tools: []string{"manual"}, Description: "Google dork for exposed resources"},
+		},
+		"subdomain": {
+			{Technique: "dns_resolve", Tools: []string{"dnsx"}, Description: "DNS resolution — A, AAAA, CNAME, TXT records"},
+			{Technique: "port_scan", Tools: []string{"nmap", "naabu"}, Description: "Port scan with service detection"},
+			{Technique: "web_probe", Tools: []string{"httpx"}, Description: "HTTP probing — status, title, tech, headers", AIReview: "smart"},
+			{Technique: "screenshot", Tools: []string{"gowitness", "webscreenshot"}, Description: "Visual screenshot for manual triage"},
+			{Technique: "cdn_check", Tools: []string{"cdncheck"}, Description: "CDN/WAF detection — filter for direct targets"},
+			{Technique: "tech_fingerprint", Tools: []string{"webanalyze"}, Description: "Technology stack identification", AIReview: "cheap"},
+			{Technique: "postleaks", Tools: []string{"postleaks"}, Description: "Postman workspace leak check", AIReview: "smart"},
+			{Technique: "wayback", Tools: []string{"waybackurls", "gau"}, Description: "Historical URL discovery"},
+			{Technique: "google_dork", Tools: []string{"manual"}, Description: "Google dork for this specific subdomain"},
+		},
+		"ip": {
+			{Technique: "port_scan", Tools: []string{"nmap", "naabu", "zmap"}, Description: "Port scan with service detection"},
+			{Technique: "reverse_dns", Tools: []string{"hakrevdns"}, Description: "Reverse DNS to find other domains on this IP"},
+			{Technique: "ipv6_scan", Tools: []string{"nmap"}, Description: "IPv6 scan if applicable"},
+		},
+		"cidr": {
+			{Technique: "host_discovery", Tools: []string{"nmap", "zmap"}, Description: "Discover live hosts in the CIDR range"},
+			{Technique: "reverse_dns", Tools: []string{"hakrevdns", "prips"}, Description: "Reverse DNS sweep of the range"},
+		},
+		"url": {
+			{Technique: "crawl", Tools: []string{"webscope", "katana", "gospider"}, Description: "Deep crawling for endpoints, forms, JS files", AIReview: "smart"},
+			{Technique: "js_analysis", Tools: []string{"webscope", "subjs"}, Description: "JavaScript static analysis for secrets and endpoints", AIReview: "smart"},
+			{Technique: "vuln_scan", Tools: []string{"nuclei"}, Description: "Vulnerability scanning with template matching", RequiresEnrichment: []string{"crawl"}, AIReview: "cheap"},
+			{Technique: "xss_test", Tools: []string{"kxss", "dalfox"}, Description: "XSS reflection and injection testing", RequiresEnrichment: []string{"crawl"}, AIReview: "smart"},
+			{Technique: "leak_check", Tools: []string{"nuclei", "gf"}, Description: "Token/secret exposure checks", AIReview: "smart"},
+			{Technique: "param_mining", Tools: []string{"arjun", "paramspider"}, Description: "Hidden parameter discovery"},
+		},
+		"endpoint": {
+			{Technique: "vuln_scan", Tools: []string{"nuclei"}, Description: "Vulnerability scanning", AIReview: "cheap"},
+			{Technique: "fuzz", Tools: []string{"ffuf", "gobuster"}, Description: "Directory/file fuzzing", AIReview: "smart"},
+			{Technique: "xss_test", Tools: []string{"dalfox"}, Description: "XSS testing on endpoints with parameters", AIReview: "smart"},
+			{Technique: "sqli_test", Tools: []string{"sqlmap", "gf"}, Description: "SQL injection testing (requires auth context)", AIReview: "smart"},
+			{Technique: "ssrf_test", Tools: []string{"proxyhawk"}, Description: "SSRF detection via proxy validation", AIReview: "smart"},
+		},
+		"parameter": {
+			{Technique: "reflection_check", Tools: []string{"kxss"}, Description: "Check if parameter value is reflected in response"},
+			{Technique: "type_fuzz", Tools: []string{"dalfox", "qsreplace"}, Description: "Fuzz with type-specific payloads", AIReview: "smart"},
+		},
+		"service": {
+			{Technique: "version_check", Tools: []string{"nuclei", "nmap"}, Description: "Check service version against CVE databases", AIReview: "cheap"},
+			{Technique: "default_creds", Tools: []string{"nuclei"}, Description: "Test for default credentials", AIReview: "cheap"},
+			{Technique: "dast", Tools: []string{"dastardly", "zap"}, Description: "Full DAST scan for web services", AIReview: "smart"},
+			{Technique: "auth_test", Tools: []string{"authz0"}, Description: "Authorization testing (requires credential setup)", AIReview: "smart"},
+		},
+		"secret": {
+			{Technique: "validate", Tools: []string{"manual", "trufflehog"}, Description: "Verify the secret is live/usable", AIReview: "smart"},
+			{Technique: "impact_assess", Tools: []string{"manual"}, Description: "Determine access scope of the credential", AIReview: "smart"},
+		},
 	}
 }
 

@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/ResistanceIsUseless/zoidberg/internal/config"
+	"github.com/ResistanceIsUseless/zoidberg/internal/store"
 	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
 )
 
@@ -340,4 +342,215 @@ type RawReviewFinding struct {
 	Value      string `json:"value"`
 	Confidence string `json:"confidence"`
 	Note       string `json:"note"`
+}
+
+// ── Entity graph enrichment gap analysis (Change 6) ────────────────────────
+
+// EnrichmentGap represents an entity that needs a specific technique applied.
+// Used by the enrichment-driven agent loop to select the next action.
+type EnrichmentGap struct {
+	// Entity is the entity that needs enrichment.
+	Entity store.Entity
+	// Technique is the enrichment technique that hasn't been run yet.
+	Technique string
+	// TechniqueDesc is a human-readable description from the enrichment config.
+	TechniqueDesc string
+	// Tools lists which tools can perform this technique, filtered to those
+	// available in the registry.
+	Tools []string
+	// Priority is a computed sort key (lower = more urgent).
+	Priority int
+	// Reason is a human-readable explanation of why this gap exists.
+	Reason string
+}
+
+// FindEnrichmentGaps queries the entity graph for under-enriched entities.
+// It combines the config's enrichment map with the store's gap query and
+// filters against actually available tools in the registry.
+//
+// Returns gaps sorted by priority: high-value annotations first, breadth
+// first (domain > subdomain > ip > ...), technique order within each type.
+func FindEnrichmentGaps(
+	st *store.Store,
+	cfg *config.EnrichmentConfig,
+	registry *tools.Registry,
+	sessionID string,
+	limit int,
+) ([]EnrichmentGap, error) {
+	if !cfg.Enabled || len(cfg.Map) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+
+	// Build the technique map for the store query.
+	techMap := cfg.TechniqueMap()
+
+	// Query the store for raw gaps.
+	rawGaps, err := st.FindEnrichmentGaps(sessionID, techMap, limit*3)
+	if err != nil {
+		return nil, fmt.Errorf("enrichment gap query: %w", err)
+	}
+
+	var gaps []EnrichmentGap
+	priority := 0
+	for _, raw := range rawGaps {
+		// Look up the technique config to get tools and description.
+		tech := cfg.GetTechnique(raw.EntityType, raw.Technique)
+		if tech == nil {
+			continue // shouldn't happen — means config and store are out of sync
+		}
+
+		// Filter tools to those actually available in the registry.
+		var available []string
+		for _, toolName := range tech.Tools {
+			if toolName == "manual" {
+				continue // "manual" means agent constructs the action, no tool needed
+			}
+			if _, err := registry.GetTool(toolName); err == nil {
+				available = append(available, toolName)
+			}
+		}
+		if len(available) == 0 {
+			continue // no installed tools for this technique
+		}
+
+		// Check RequiresEnrichment — skip if prerequisites not met.
+		if len(tech.RequiresEnrichment) > 0 {
+			done, techErr := st.GetCompletedTechniques(raw.EntityID)
+			if techErr == nil {
+				prereqMet := true
+				for _, req := range tech.RequiresEnrichment {
+					if !done[req] {
+						prereqMet = false
+						break
+					}
+				}
+				if !prereqMet {
+					continue // prerequisites not yet completed
+				}
+			}
+		}
+
+		// Build the Entity struct from the raw gap row.
+		entity := store.Entity{
+			ID:         raw.EntityID,
+			SessionID:  sessionID,
+			EntityType: raw.EntityType,
+			Value:      raw.Value,
+			ParentID:   raw.ParentID,
+			Metadata:   raw.Metadata,
+		}
+
+		reason := fmt.Sprintf("%s (%s) has not had %s (%s) performed yet",
+			raw.Value, raw.EntityType, raw.Technique, tech.Description)
+
+		gaps = append(gaps, EnrichmentGap{
+			Entity:        entity,
+			Technique:     raw.Technique,
+			TechniqueDesc: tech.Description,
+			Tools:         available,
+			Priority:      priority,
+			Reason:        reason,
+		})
+		priority++
+
+		if len(gaps) >= limit {
+			break
+		}
+	}
+
+	return gaps, nil
+}
+
+// BatchedGap groups multiple entities that need the same technique+tool
+// combination so they can be processed in a single tool invocation.
+type BatchedGap struct {
+	Technique     string
+	TechniqueDesc string
+	Tool          string
+	Entities      []store.Entity
+	Gaps          []EnrichmentGap
+}
+
+// BatchEnrichmentGaps groups individual gaps by (technique, preferred_tool)
+// for tools that support batch mode. Non-batch tools produce one BatchedGap
+// per entity. Batch tools group entities up to MaxBatchSize.
+func BatchEnrichmentGaps(gaps []EnrichmentGap, registry *tools.Registry) []BatchedGap {
+	// Group by (technique, first_tool).
+	type batchKey struct {
+		technique string
+		tool      string
+	}
+	groups := make(map[batchKey]*BatchedGap)
+	var order []batchKey // preserve priority ordering
+	var singles []BatchedGap
+
+	for _, g := range gaps {
+		if len(g.Tools) == 0 {
+			continue
+		}
+		tool := g.Tools[0] // prefer first (highest priority) tool
+
+		// Check if this tool supports batch mode via manifest.
+		manifest, mErr := registry.GetTool(tool)
+		if mErr != nil || manifest == nil {
+			continue
+		}
+
+		if !manifest.BatchMode {
+			// Non-batch tool: one BatchedGap per entity.
+			singles = append(singles, BatchedGap{
+				Technique:     g.Technique,
+				TechniqueDesc: g.TechniqueDesc,
+				Tool:          tool,
+				Entities:      []store.Entity{g.Entity},
+				Gaps:          []EnrichmentGap{g},
+			})
+			continue
+		}
+
+		// Batch tool: group entities by (technique, tool).
+		key := batchKey{technique: g.Technique, tool: tool}
+		batch, ok := groups[key]
+		if !ok {
+			batch = &BatchedGap{
+				Technique:     g.Technique,
+				TechniqueDesc: g.TechniqueDesc,
+				Tool:          tool,
+			}
+			groups[key] = batch
+			order = append(order, key)
+		}
+
+		// Respect max batch size.
+		maxSize := manifest.MaxBatchSize
+		if maxSize <= 0 {
+			maxSize = 50 // default
+		}
+		if len(batch.Entities) >= maxSize {
+			// Start a new batch for overflow.
+			overflowBatch := &BatchedGap{
+				Technique:     g.Technique,
+				TechniqueDesc: g.TechniqueDesc,
+				Tool:          tool,
+			}
+			overflowBatch.Entities = append(overflowBatch.Entities, g.Entity)
+			overflowBatch.Gaps = append(overflowBatch.Gaps, g)
+			singles = append(singles, *overflowBatch) // treat overflow as singles
+			continue
+		}
+
+		batch.Entities = append(batch.Entities, g.Entity)
+		batch.Gaps = append(batch.Gaps, g)
+	}
+
+	// Collect batched groups in priority order, then singles.
+	result := make([]BatchedGap, 0, len(order)+len(singles))
+	for _, key := range order {
+		result = append(result, *groups[key])
+	}
+	result = append(result, singles...)
+	return result
 }

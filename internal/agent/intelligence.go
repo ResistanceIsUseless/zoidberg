@@ -170,6 +170,302 @@ func signalsToFindings(sessionID string, toolName string, signals []Signal) []st
 	return findings
 }
 
+// ── Layer 2: Context-Rich AI Review (Change 7.5) ──────────────────────────
+//
+// After an enrichment completes with ai_review = "smart" or "cheap", the
+// agent runs an AI review that receives the full entity context — everything
+// known from previous enrichments, sibling entities, and the new data.
+// This enables cross-correlation that structural parsers can't do.
+
+// AIReviewResult is the structured response from the intelligence review LLM call.
+type AIReviewResult struct {
+	// Signals are the findings from the AI review, each with severity,
+	// evidence, recommended action, and optionally new entities to create.
+	Signals []AIReviewSignal `json:"signals"`
+	// FocusRecommendation advises whether to go deeper on this entity,
+	// move to siblings, or consider this entity fully explored.
+	FocusRecommendation string `json:"focus_recommendation"`
+	// TokenWorthy is a self-assessment: was this analysis worth the tokens?
+	// Used as a feedback signal for future technique→tier adjustments.
+	TokenWorthy bool `json:"token_worthy"`
+}
+
+// AIReviewSignal is a single finding from the AI review.
+type AIReviewSignal struct {
+	Finding     string              `json:"finding"`
+	Severity    string              `json:"severity"` // critical, high, medium, low, info
+	Evidence    string              `json:"evidence"`
+	Action      string              `json:"action"`
+	NewEntities []AIReviewNewEntity `json:"new_entities,omitempty"`
+}
+
+// AIReviewNewEntity is a new entity discovered by AI review that should be
+// added to the entity graph.
+type AIReviewNewEntity struct {
+	Type   string `json:"type"`   // entity type: endpoint, subdomain, ip, etc.
+	Value  string `json:"value"`  // the entity itself
+	Parent string `json:"parent"` // parent value for context
+}
+
+// AIReviewContext holds the assembled context for an intelligence review prompt.
+type AIReviewContext struct {
+	EntityValue                 string
+	EntityType                  string
+	ParentValue                 string
+	ParentType                  string
+	CompletedEnrichmentsSummary string
+	CurrentTechnique            string
+	CurrentTool                 string
+	TruncatedOutput             string
+	SiblingsSummary             string
+	ProfileGuidance             string
+}
+
+// performAIReview runs the context-rich AI review after an enrichment completes.
+// It assembles entity context, selects the appropriate analysis profiles, and
+// calls the LLM. Returns nil result (not error) if review is skipped.
+func (a *Agent) performAIReview(
+	ctx context.Context,
+	entity *store.Entity,
+	technique string,
+	toolName string,
+	toolOutput []byte,
+	tier string, // "smart" or "cheap"
+) (*AIReviewResult, error) {
+	// Look up which analysis profiles apply to this technique.
+	profileNames := ProfilesForTechnique(technique)
+	if len(profileNames) == 0 {
+		return nil, nil // No profiles → no review needed.
+	}
+
+	// Build the profile guidance by combining all applicable profiles.
+	var guidanceParts []string
+	for _, name := range profileNames {
+		profile, ok := a.config.Intelligence.AnalysisProfiles[name]
+		if !ok {
+			continue
+		}
+		var section strings.Builder
+		section.WriteString(fmt.Sprintf("## %s Analysis\n\n", titleCase(name)))
+		section.WriteString(profile.Guidance)
+		section.WriteString("\n\n**Examples of valuable findings:**\n")
+		for _, ex := range profile.Examples {
+			section.WriteString(fmt.Sprintf("- %s\n", ex))
+		}
+		section.WriteString("\n**Priorities:**\n")
+		for _, p := range profile.Priorities {
+			section.WriteString(fmt.Sprintf("- %s\n", p))
+		}
+		guidanceParts = append(guidanceParts, section.String())
+	}
+	if len(guidanceParts) == 0 {
+		return nil, nil // No profiles configured.
+	}
+
+	// Get entity with enrichments for full context.
+	entityWithEnrich, err := a.store.GetEntityWithEnrichments(entity.ID)
+	if err != nil {
+		return nil, fmt.Errorf("get entity context: %w", err)
+	}
+
+	// Build completed enrichments summary.
+	var enrichSummary strings.Builder
+	for _, en := range entityWithEnrich.Enrichments {
+		if en.Status != store.EnrichmentComplete {
+			continue
+		}
+		enrichSummary.WriteString(fmt.Sprintf("**%s** (via %s): %d findings",
+			en.Technique, en.Tool, en.FindingsCount))
+		if en.Notes != "" {
+			enrichSummary.WriteString(fmt.Sprintf(" — %s", en.Notes))
+		}
+		enrichSummary.WriteByte('\n')
+	}
+	if enrichSummary.Len() == 0 {
+		enrichSummary.WriteString("(first enrichment — no prior context)")
+	}
+
+	// Get parent entity info.
+	parentValue := "(root target)"
+	parentType := ""
+	if entity.ParentID != nil {
+		parent, pErr := a.store.GetEntity(*entity.ParentID)
+		if pErr == nil && parent != nil {
+			parentValue = parent.Value
+			parentType = parent.EntityType
+		}
+	}
+
+	// Get sibling entities for cross-correlation context.
+	siblings, _ := a.store.GetSiblingEntities(entity.ID, 5)
+	var sibSummary strings.Builder
+	if len(siblings) == 0 {
+		sibSummary.WriteString("(no sibling entities)")
+	}
+	for _, sib := range siblings {
+		sibSummary.WriteString(fmt.Sprintf("- %s (%s): status=%s",
+			sib.Value, sib.EntityType, string(sib.Status)))
+		if sib.Severity != "" {
+			sibSummary.WriteString(fmt.Sprintf(", severity=%s", sib.Severity))
+		}
+		sibSummary.WriteByte('\n')
+	}
+
+	// Truncate output to a reasonable size for the prompt.
+	truncatedOutput := sampleRawOutput(toolOutput, "head_tail", 4000)
+
+	// Build the prompt using the template.
+	reviewCtx := AIReviewContext{
+		EntityValue:                 entity.Value,
+		EntityType:                  entity.EntityType,
+		ParentValue:                 parentValue,
+		ParentType:                  parentType,
+		CompletedEnrichmentsSummary: enrichSummary.String(),
+		CurrentTechnique:            technique,
+		CurrentTool:                 toolName,
+		TruncatedOutput:             truncatedOutput,
+		SiblingsSummary:             sibSummary.String(),
+		ProfileGuidance:             strings.Join(guidanceParts, "\n---\n\n"),
+	}
+
+	prompt := buildAIReviewPrompt(reviewCtx)
+	systemPrompt := a.loadPrompt("intelligence_review.md", defaultIntelligenceReviewSystem)
+
+	messages := []llm.Message{
+		{Role: "system", Content: systemPrompt},
+		{Role: "user", Content: prompt},
+	}
+
+	// Use the appropriate tier for the LLM call.
+	result, err := llm.CompleteStructured[AIReviewResult](
+		llm.WithPurpose(ctx, "intelligence_review"),
+		a.router, tier, messages,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("intelligence review: %w", err)
+	}
+
+	return &result, nil
+}
+
+// buildAIReviewPrompt assembles the full prompt from the review context.
+// This is separate from the template file — the template provides the
+// system-level framing, this builds the user-level content.
+func buildAIReviewPrompt(rc AIReviewContext) string {
+	var sb strings.Builder
+
+	sb.WriteString(fmt.Sprintf("## Entity Under Review\n\n"))
+	sb.WriteString(fmt.Sprintf("**Entity**: %s (%s)\n", rc.EntityValue, rc.EntityType))
+	sb.WriteString(fmt.Sprintf("**Parent**: %s (%s)\n\n", rc.ParentValue, rc.ParentType))
+
+	sb.WriteString("### What We Know (from previous enrichments)\n")
+	sb.WriteString(rc.CompletedEnrichmentsSummary)
+	sb.WriteString("\n\n")
+
+	sb.WriteString(fmt.Sprintf("### New Data (from %s via %s)\n", rc.CurrentTechnique, rc.CurrentTool))
+	sb.WriteString(rc.TruncatedOutput)
+	sb.WriteString("\n\n")
+
+	sb.WriteString("### Related Entities\n")
+	sb.WriteString(rc.SiblingsSummary)
+	sb.WriteString("\n\n---\n\n")
+
+	sb.WriteString(rc.ProfileGuidance)
+
+	return sb.String()
+}
+
+// defaultIntelligenceReviewSystem is the fallback system prompt for AI review.
+const defaultIntelligenceReviewSystem = `You are an expert penetration tester reviewing enrichment data.
+Analyze ALL context — entity history, new data, and sibling entities — to find
+patterns, correlations, and attack chains that structural parsers cannot detect.
+Focus on the 3-5 most significant findings that should change what the agent does next.
+Respond as JSON with signals, focus_recommendation, and token_worthy fields.`
+
+// aiReviewSignalsToFindings converts AI review signals to store.Finding records.
+func aiReviewSignalsToFindings(sessionID, toolName, technique string, signals []AIReviewSignal) []store.Finding {
+	findings := make([]store.Finding, 0, len(signals))
+	for _, sig := range signals {
+		findings = append(findings, store.Finding{
+			SessionID:  sessionID,
+			EntityType: "ai_review",
+			Value:      sig.Finding,
+			SourceTool: fmt.Sprintf("%s/ai_review/%s", toolName, technique),
+			Confidence: severityToConfidence(sig.Severity),
+			Metadata:   fmt.Sprintf(`{"severity":%q,"evidence":%q,"action":%q,"source":"layer2"}`, sig.Severity, sig.Evidence, sig.Action),
+		})
+	}
+	return findings
+}
+
+// severityToConfidence maps severity levels to confidence strings.
+func severityToConfidence(severity string) string {
+	switch severity {
+	case "critical", "high":
+		return "high"
+	case "medium":
+		return "medium"
+	default:
+		return "low"
+	}
+}
+
+// ── Token Budget Tracking (Change 7.6) ────────────────────────────────────
+
+// canAffordAIReview checks whether the token budget allows an AI review
+// call at the given tier. Returns false if the budget is exhausted.
+func (a *Agent) canAffordAIReview(tier string) bool {
+	budget := a.config.Intelligence.TokenBudget
+	switch tier {
+	case "smart":
+		return a.aiReviewSmartTokens < budget.MaxSmartTokens
+	case "cheap":
+		return a.aiReviewCheapTokens < budget.MaxCheapTokens
+	default:
+		return false
+	}
+}
+
+// recordAIReviewTokens adds estimated token usage for an AI review call.
+// The estimate is based on prompt + response size since the router doesn't
+// break down usage by purpose.
+func (a *Agent) recordAIReviewTokens(tier string, estimatedTokens int) {
+	switch tier {
+	case "smart":
+		a.aiReviewSmartTokens += estimatedTokens
+	case "cheap":
+		a.aiReviewCheapTokens += estimatedTokens
+	}
+}
+
+// estimateReviewTokens provides a rough token estimate for an AI review call
+// based on the output size. Each ~4 chars ≈ 1 token. The prompt overhead
+// (profiles, entity context, siblings) adds ~500-1000 tokens.
+func estimateReviewTokens(outputBytes int) int {
+	// Input tokens: output + prompt overhead.
+	inputTokens := (outputBytes / 4) + 800
+	// Output tokens: typically 200-500 for a structured review.
+	outputTokens := 400
+	return inputTokens + outputTokens
+}
+
+// countNewEntities counts the total new entities across all AI review signals.
+func countNewEntities(signals []AIReviewSignal) int {
+	n := 0
+	for _, sig := range signals {
+		n += len(sig.NewEntities)
+	}
+	return n
+}
+
+// titleCase capitalises the first letter of a string.
+func titleCase(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
 // summarizeParsedFindings creates a compact summary of what the structural
 // parsers already extracted, so the LLM knows not to duplicate them.
 func summarizeParsedFindings(findings []store.Finding) string {
@@ -204,6 +500,51 @@ func setFromSlice(items []string) map[string]bool {
 		s[strings.ToLower(item)] = true
 	}
 	return s
+}
+
+// ── Layer 2: Enrichment-Driven Profile Selection (Change 7.4) ─────────────
+//
+// Maps enrichment techniques (from config.EnrichmentTechnique) to analysis
+// profiles (from config.AnalysisProfile). When an enrichment completes and
+// has ai_review = "smart" or "cheap", we look up which profiles apply and
+// run AI review with those profiles' guidance/examples/priorities.
+//
+// A technique can trigger MULTIPLE profiles (e.g., web_probe triggers both
+// infrastructure and security_posture analysis). Techniques not listed here
+// don't trigger AI review — structural parsers handle them.
+
+// profileMapping maps enrichment technique names to the analysis profiles
+// that should be used when reviewing that technique's output.
+var profileMapping = map[string][]string{
+	"web_probe":        {"infrastructure", "security_posture"},
+	"crawl":            {"attack_surface"},
+	"js_analysis":      {"attack_surface", "secrets"},
+	"fuzz":             {"attack_surface"},
+	"vuln_scan":        {"vulnerability"},
+	"xss_test":         {"vulnerability"},
+	"sqli_test":        {"vulnerability"},
+	"ssrf_test":        {"vulnerability"},
+	"auth_test":        {"vulnerability"},
+	"leak_check":       {"secrets"},
+	"repo_scan":        {"secrets", "source_analysis"},
+	"tech_fingerprint": {"infrastructure"},
+	"whois":            {"infrastructure"},
+	// These don't trigger AI review — structural parsers handle them:
+	// "passive_enum", "dns_brute", "dns_resolve", "port_scan",
+	// "cdn_check", "cert_graph", "screenshot", "wayback", "archive_enum",
+	// "asn_map", "google_dork", "host_discovery", "reverse_dns",
+	// "param_mining", "reflection_check", "ipv6_scan"
+}
+
+// ProfilesForTechnique returns the analysis profile names that apply to
+// a given enrichment technique. Returns nil if the technique doesn't
+// trigger AI review (structural-only techniques).
+func ProfilesForTechnique(technique string) []string {
+	profiles, ok := profileMapping[technique]
+	if !ok {
+		return nil
+	}
+	return profiles
 }
 
 // ── Logging helper ─────────────────────────────────────────────────────────

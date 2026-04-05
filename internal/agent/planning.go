@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 	"github.com/ResistanceIsUseless/zoidberg/internal/llm"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
 	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
@@ -612,6 +613,268 @@ func validatePlanResponse(resp planLLMResponse) error {
 		if len(s.ExpectedOutput) == 0 {
 			return fmt.Errorf("step %d (%s) has no expected_output", i+1, s.Phase)
 		}
+	}
+	return nil
+}
+
+// ── Enrichment strategy (Change 6.8) ──────────────────────────────────────
+
+// EnrichmentStrategy is the smart LLM's guidance for how to prioritize and
+// filter enrichment gaps. Generated before the enrichment-driven loop and
+// optionally revised as the session progresses.
+type EnrichmentStrategy struct {
+	// FocusEntities are entity values that should be enriched first.
+	// The gap finder will boost priority for these entities.
+	FocusEntities []string `json:"focus_entities,omitempty"`
+
+	// Depth controls how many techniques to apply per entity type.
+	// "full" = all techniques, "targeted" = deep on focus, shallow elsewhere,
+	// "quick" = only passive + web probe.
+	Depth string `json:"depth"`
+
+	// TechniqueGates defines prerequisite techniques that must complete
+	// before another technique can run on the same entity.
+	// Key: technique that is gated. Value: list of prerequisite techniques.
+	// E.g., {"crawl": ["web_probe"], "vuln_scan": ["crawl"]}.
+	TechniqueGates map[string][]string `json:"technique_gates,omitempty"`
+
+	// SkipEntities are entity values that should be deprioritized or skipped.
+	// CDN-hosted static sites, parked domains, etc.
+	SkipEntities []string `json:"skip_entities,omitempty"`
+
+	// SkipReasons explains why each entity in SkipEntities was skipped.
+	SkipReasons map[string]string `json:"skip_reasons,omitempty"`
+
+	// Reasoning is the smart LLM's explanation of the strategy.
+	Reasoning string `json:"reasoning"`
+
+	// Revision tracks how many times the strategy has been revised.
+	Revision int `json:"revision"`
+
+	// CreatedAt records when this strategy was generated.
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// enrichmentStrategyLLMResponse is the structured output from the strategy LLM call.
+type enrichmentStrategyLLMResponse struct {
+	FocusEntities  []string            `json:"focus_entities,omitempty"`
+	Depth          string              `json:"depth"`
+	TechniqueGates map[string][]string `json:"technique_gates,omitempty"`
+	SkipEntities   []string            `json:"skip_entities,omitempty"`
+	SkipReasons    map[string]string   `json:"skip_reasons,omitempty"`
+	Reasoning      string              `json:"reasoning"`
+}
+
+// toStrategy converts the LLM response to a full EnrichmentStrategy.
+func (r *enrichmentStrategyLLMResponse) toStrategy() *EnrichmentStrategy {
+	return &EnrichmentStrategy{
+		FocusEntities:  r.FocusEntities,
+		Depth:          r.Depth,
+		TechniqueGates: r.TechniqueGates,
+		SkipEntities:   r.SkipEntities,
+		SkipReasons:    r.SkipReasons,
+		Reasoning:      r.Reasoning,
+		Revision:       0,
+		CreatedAt:      time.Now(),
+	}
+}
+
+// ShouldSkipEntity returns true if the strategy says to skip this entity.
+func (es *EnrichmentStrategy) ShouldSkipEntity(value string) bool {
+	for _, skip := range es.SkipEntities {
+		if strings.EqualFold(skip, value) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsFocusEntity returns true if the entity is in the focus list.
+func (es *EnrichmentStrategy) IsFocusEntity(value string) bool {
+	if len(es.FocusEntities) == 0 {
+		return false // no focus = all entities are equally weighted
+	}
+	for _, focus := range es.FocusEntities {
+		if strings.EqualFold(focus, value) {
+			return true
+		}
+	}
+	return false
+}
+
+// ShouldSkipTechnique returns true if the strategy's depth setting excludes
+// this technique for a non-focus entity.
+func (es *EnrichmentStrategy) ShouldSkipTechnique(entityValue, technique string) bool {
+	if es.Depth == "full" {
+		return false // full = run everything
+	}
+	if es.IsFocusEntity(entityValue) {
+		return false // focus entities always get full treatment
+	}
+	// Quick mode: only allow passive and web_probe techniques.
+	if es.Depth == "quick" {
+		quickTechniques := map[string]bool{
+			"passive_enum": true, "dns_resolve": true, "web_probe": true,
+			"whois": true, "cert_graph": true, "asn_map": true,
+		}
+		return !quickTechniques[technique]
+	}
+	// Targeted mode: allow all techniques but deprioritize (handled by caller).
+	return false
+}
+
+// FilterGaps applies the enrichment strategy to a list of gaps, removing
+// skipped entities and deprioritized techniques, and boosting focus entities.
+func (es *EnrichmentStrategy) FilterGaps(gaps []EnrichmentGap) []EnrichmentGap {
+	if es == nil {
+		return gaps
+	}
+
+	var filtered []EnrichmentGap
+	for _, g := range gaps {
+		// Skip entities the strategy says to skip.
+		if es.ShouldSkipEntity(g.Entity.Value) {
+			continue
+		}
+		// Skip techniques excluded by depth setting.
+		if es.ShouldSkipTechnique(g.Entity.Value, g.Technique) {
+			continue
+		}
+		// Boost focus entities by lowering priority.
+		if es.IsFocusEntity(g.Entity.Value) {
+			g.Priority = max(0, g.Priority-100) // ensure focus entities sort first
+		}
+		filtered = append(filtered, g)
+	}
+
+	return filtered
+}
+
+// generateEnrichmentStrategy asks the smart LLM to produce an enrichment
+// strategy for the session. Called once before the enrichment-driven loop.
+func (a *Agent) generateEnrichmentStrategy(ctx context.Context, sessionID string) (*EnrichmentStrategy, error) {
+	session, err := a.store.GetSession(sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("get session for strategy: %w", err)
+	}
+
+	// Get entity graph summary.
+	entityCounts, _ := a.store.GetEntityCountsByStatus(sessionID)
+
+	// Get top enrichment gaps.
+	var topGaps []EnrichmentGap
+	if a.config.Enrichment.Enabled {
+		topGaps, _ = FindEnrichmentGaps(a.store, &a.config.Enrichment, a.registry, sessionID, 10)
+	}
+
+	// Build the enrichment map summary for the prompt.
+	enrichmentMap := a.config.Enrichment.Map
+
+	prompt := buildEnrichmentStrategyPrompt(session, entityCounts, topGaps, enrichmentMap)
+
+	systemPrompt := a.loadPrompt("plan_enrichment.md",
+		"You are planning an enrichment strategy for a security engagement. Decide which entities to prioritize, enrichment depth, technique dependencies, and what to skip. Respond only as JSON.")
+
+	messages := []llm.Message{
+		{Role: "system", Content: systemPrompt},
+		{Role: "user", Content: prompt},
+	}
+
+	resp, err := llm.CompleteStructured[enrichmentStrategyLLMResponse](
+		llm.WithPurpose(ctx, "enrichment_strategy"),
+		a.router, "smart", messages,
+		validateEnrichmentStrategy,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("enrichment strategy: %w", err)
+	}
+
+	strategy := resp.toStrategy()
+	log.Printf("[planner] Enrichment strategy: depth=%s, focus=%v, skip=%v: %s",
+		strategy.Depth, strategy.FocusEntities, strategy.SkipEntities, strategy.Reasoning)
+	return strategy, nil
+}
+
+// buildEnrichmentStrategyPrompt assembles the user prompt for enrichment strategy generation.
+func buildEnrichmentStrategyPrompt(
+	session *store.Session,
+	entityCounts []store.EntityCountByStatus,
+	topGaps []EnrichmentGap,
+	enrichmentMap map[string][]config.EnrichmentTechnique,
+) string {
+	var sb strings.Builder
+
+	fmt.Fprintf(&sb, "Target: %s\n", session.Target)
+	fmt.Fprintf(&sb, "Mode: %s\n", session.Mode)
+	fmt.Fprintf(&sb, "Objective: %s\n\n", session.Objective)
+
+	// Entity graph summary.
+	if len(entityCounts) > 0 {
+		sb.WriteString("Current entity graph summary:\n")
+		for _, ec := range entityCounts {
+			fmt.Fprintf(&sb, "  %s: %d total, %d enriched, %d discovered (need work)\n",
+				ec.EntityType, ec.Total, ec.Enriched, ec.Discovered)
+		}
+		sb.WriteString("\n")
+	} else {
+		sb.WriteString("No entities discovered yet (first run).\n\n")
+	}
+
+	// Top enrichment gaps.
+	if len(topGaps) > 0 {
+		sb.WriteString("Top under-enriched entities:\n")
+		for _, g := range topGaps {
+			fmt.Fprintf(&sb, "  - %s (%s): missing %s — %s\n",
+				g.Entity.Value, g.Entity.EntityType, g.Technique, g.TechniqueDesc)
+		}
+		sb.WriteString("\n")
+	}
+
+	// Available enrichment techniques.
+	if len(enrichmentMap) > 0 {
+		sb.WriteString("Available enrichment techniques per entity type:\n")
+		for entityType, techs := range enrichmentMap {
+			fmt.Fprintf(&sb, "\n  %s:\n", entityType)
+			for _, t := range techs {
+				fmt.Fprintf(&sb, "    - %s: %s (tools: %s)\n",
+					t.Technique, t.Description, strings.Join(t.Tools, ", "))
+			}
+		}
+		sb.WriteString("\n")
+	}
+
+	sb.WriteString(`Decide:
+1. Which entities should be prioritized for enrichment? (focus_entities)
+   - High-value indicators: "api" or "admin" in subdomain, non-standard ports, exposed services
+2. What enrichment depth is appropriate? (full / targeted / quick)
+   - full: all techniques on all entities
+   - targeted: deep on focus entities, shallow on everything else
+   - quick: only passive + web_probe
+3. Are there technique dependencies to enforce? (technique_gates)
+   - Default gates: crawl requires web_probe, vuln_scan requires crawl, xss_test requires crawl
+4. Should any entities be skipped? (CDN-hosted static sites, parked domains)
+
+Respond ONLY as JSON:
+{
+  "focus_entities": ["entity_value", ...],
+  "depth": "full|targeted|quick",
+  "technique_gates": {"crawl": ["web_probe"], "vuln_scan": ["crawl"], ...},
+  "skip_entities": ["entity_value", ...],
+  "skip_reasons": {"entity_value": "reason", ...},
+  "reasoning": "..."
+}`)
+
+	return sb.String()
+}
+
+// validateEnrichmentStrategy ensures the LLM returned a valid strategy.
+func validateEnrichmentStrategy(resp enrichmentStrategyLLMResponse) error {
+	validDepths := map[string]bool{"full": true, "targeted": true, "quick": true}
+	if resp.Depth == "" {
+		return fmt.Errorf("depth is required (full/targeted/quick)")
+	}
+	if !validDepths[resp.Depth] {
+		return fmt.Errorf("invalid depth %q — must be full, targeted, or quick", resp.Depth)
 	}
 	return nil
 }

@@ -29,6 +29,15 @@ type ToolManifest struct {
 	Presets      map[string]Preset `yaml:"presets,omitempty"`
 	Splitting    *SplittingConfig  `yaml:"splitting,omitempty"`
 	Parsing      ParsingConfig     `yaml:"parsing"`
+
+	// Batch enrichment fields (Change 6.7).
+	// BatchMode indicates the tool can process multiple entities in one invocation.
+	BatchMode bool `yaml:"batch_mode,omitempty"`
+	// BatchInput describes how batch targets are provided: "file" (-iL style),
+	// "stdin" (piped), or "comma" (comma-separated argument).
+	BatchInput string `yaml:"batch_input,omitempty"`
+	// MaxBatchSize caps how many entities can be batched in one invocation.
+	MaxBatchSize int `yaml:"max_batch_size,omitempty"`
 }
 
 // SplittingConfig controls automatic target fan-out for a tool.

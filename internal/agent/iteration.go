@@ -19,6 +19,7 @@ type IterationResult struct {
 	Skipped        bool           // true if the iteration was skipped (guardrail block, no tools, etc.)
 	SkipReason     string         // human-readable reason for skip
 	Error          error          // non-nil if a fatal error occurred
+	RawOutput      []byte         // raw tool stdout (for AI review — Change 7)
 }
 
 // executeIteration runs a single tool iteration: select → guardrails → run → parse → store.
@@ -353,6 +354,7 @@ func (a *Agent) executeWithDecision(
 	// Populate result.
 	result.Inserted = inserted
 	result.FindingsByType = countByType(findings)
+	result.RawOutput = runResult.Stdout
 
 	a.emit("findings_new", EventFindingsNew{
 		Count: inserted,

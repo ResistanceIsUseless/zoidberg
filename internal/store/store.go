@@ -318,6 +318,11 @@ func (s *Store) migrate() error {
 	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN response_text TEXT DEFAULT ''")
 	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN requested_model TEXT DEFAULT ''")
 
+	// Entity graph tables (Change 6).
+	if err := s.migrateEntityGraph(); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -447,6 +452,7 @@ func (s *Store) SetSessionCost(id string, cost float64, tokens int) error {
 // ---------------------------------------------------------------------------
 
 // SaveFindings inserts a batch of findings, ignoring duplicates (UNIQUE constraint).
+// Also dual-writes to the entities table for entity graph compatibility (Change 6.9).
 func (s *Store) SaveFindings(sessionID string, findings []Finding) (int, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -463,6 +469,24 @@ func (s *Store) SaveFindings(sessionID string, findings []Finding) (int, error) 
 	}
 	defer stmt.Close()
 
+	// Dual-write: also insert into entities table for graph compatibility.
+	entityStmt, err := tx.Prepare(
+		`INSERT INTO entities (session_id, entity_type, value, parent_id, source_tool, confidence, severity, metadata, status)
+		 VALUES (?, ?, ?, NULL, ?, ?, ?, ?, 'discovered')
+		 ON CONFLICT(session_id, entity_type, value) DO UPDATE SET
+		   metadata = CASE
+		     WHEN excluded.metadata IS NOT NULL AND excluded.metadata != '' THEN excluded.metadata
+		     ELSE entities.metadata
+		   END,
+		   updated_at = CURRENT_TIMESTAMP`)
+	if err != nil {
+		// Non-fatal: entities table may not exist in older DBs.
+		entityStmt = nil
+	}
+	if entityStmt != nil {
+		defer entityStmt.Close()
+	}
+
 	inserted := 0
 	for _, f := range findings {
 		res, err := stmt.Exec(sessionID, f.EntityType, f.Value, f.SourceTool, f.Confidence, f.Severity, f.Metadata)
@@ -471,6 +495,11 @@ func (s *Store) SaveFindings(sessionID string, findings []Finding) (int, error) 
 		}
 		n, _ := res.RowsAffected()
 		inserted += int(n)
+
+		// Dual-write to entities (best-effort, non-fatal).
+		if entityStmt != nil {
+			_, _ = entityStmt.Exec(sessionID, f.EntityType, f.Value, f.SourceTool, f.Confidence, f.Severity, f.Metadata)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
