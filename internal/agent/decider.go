@@ -96,7 +96,7 @@ var ctfChains = map[TargetType][]string{
 // AND services, httpx produces endpoints AND technologies), but they aren't
 // the priority — signals drive investigation of interesting findings instead.
 var quickChains = map[TargetType][]string{
-	TargetDomain: {"domain", "port", "vulnerability"},
+	TargetDomain: {"domain", "subdomain", "port", "vulnerability"},
 	TargetIP:     {"port", "vulnerability"},
 	TargetURL:    {"endpoint", "vulnerability"},
 	TargetRepo:   {"secret", "vulnerability"},

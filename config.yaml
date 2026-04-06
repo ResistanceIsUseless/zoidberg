@@ -39,10 +39,13 @@ llm:
 
   tiers:
     cheap:
+      # DISABLED cost-routing: Azure model-router in cost mode kept returning
+      # empty content, causing tool_select/reflection/planning failures.
+      # Now mirrors smart tier so the agent can actually function.
       provider: azure_openai
-      model: "model-router"       # Azure picks cheapest model (Cost routing mode)
-      max_tokens: 1024
-      temperature: 0.5
+      model: "model-router"
+      max_tokens: 4096
+      temperature: 0.7
     smart:
       provider: azure_openai
       model: "model-router"       # Azure picks best model (Quality/Balanced routing mode)
@@ -85,6 +88,12 @@ agent:
   stagnation_threshold: 3
   smart_eval_interval: 5
   default_mode: pentest
+
+# Enrichment — drives entity-type-aware technique selection.
+# Without this enabled, the enrichment execution path in agent.go is dead code
+# and the gap heuristic falls back to generic priority chains.
+enrichment:
+  enabled: true
 
 # Budget management
 budget:

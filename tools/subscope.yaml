@@ -16,6 +16,7 @@ replaces:
 requires: []  # domain target only, no prior findings needed
 tags: [recon, active, subdomain, dns, compound]
 produces:
+  - subdomain
   - domain
   - ip
   - technology
@@ -48,7 +49,7 @@ parsing:
       json_path: ".resolved_domains[]"
       entity_mappings:
         - field: ".domain"
-          entity_type: "domain"
+          entity_type: "subdomain"
         - field: ".dns_records.A"
           entity_type: "ip"
         - field: ".dns_records.CNAME"
@@ -83,7 +84,7 @@ parsing:
         - name: "cloud_provider_filter"
           # Extract cloud-hosted domains as high-priority targets
           json_filter: '.resolved_domains[] | select(.dns_records.CLOUD_SERVICE != null)'
-          entity_type: "domain"
+          entity_type: "subdomain"
           metadata_key: "cloud_hosted"
           confidence: "high"
 
@@ -91,19 +92,19 @@ parsing:
         # that influences downstream tool selection and preset choices.
         - name: "api_backend_annotation"
           json_filter: '.resolved_domains[] | select(.dns_records.CLOUD_SERVICE != null) | select(.dns_records.CLOUD_SERVICE | test("API.Gateway|Lambda|Cloud.Run|App.Engine")) | .domain'
-          entity_type: "domain"
+          entity_type: "subdomain"
           metadata_key: "annotation:api_backend"
           confidence: "high"
 
         - name: "static_content_annotation"
           json_filter: '.resolved_domains[] | select(.dns_records.CLOUD_SERVICE != null) | select(.dns_records.CLOUD_SERVICE | test("CloudFront|Cloudflare|Fastly|S3|Static")) | .domain'
-          entity_type: "domain"
+          entity_type: "subdomain"
           metadata_key: "annotation:static_content"
           confidence: "low"
 
         - name: "high_value_target_annotation"
           json_filter: '.resolved_domains[] | select(.domain | test("api|admin|internal|staging|dev|qa")) | .domain'
-          entity_type: "domain"
+          entity_type: "subdomain"
           metadata_key: "annotation:high_value_target"
           confidence: "high"
 

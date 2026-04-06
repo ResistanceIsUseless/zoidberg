@@ -11,7 +11,7 @@ requires:
 
 produces:
   - ip
-  - domain
+  - subdomain
   - technology
 
 tags: [recon, active, dns, network]
@@ -43,7 +43,7 @@ parsing:
     hosts:
       enabled: true
       json_path: ".host"
-      entity_type: "domain"
+      entity_type: "subdomain"  # dnsx resolves subdomains piped from discovery tools
       deduplicate: true
       normalize: "lowercase"
 

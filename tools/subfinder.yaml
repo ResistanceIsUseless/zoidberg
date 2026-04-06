@@ -7,7 +7,7 @@ timeout: 300
 
 requires: []
 produces:
-  - domain
+  - subdomain
 
 tags: [recon, passive, subdomain]
 
@@ -18,7 +18,7 @@ parsing:
     hosts:
       enabled: true
       json_path: ".host"
-      entity_type: "domain"
+      entity_type: "subdomain"
       deduplicate: true
       normalize: "lowercase"
 
