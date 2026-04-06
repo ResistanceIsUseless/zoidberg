@@ -80,6 +80,8 @@ type LLMCall struct {
 	FallbackProvider string    `json:"fallback_provider,omitempty"`
 	PromptHash       string    `json:"prompt_hash,omitempty"`   // SHA-256 hash of prompt for dedup/lookup
 	ResponseText     string    `json:"response_text,omitempty"` // truncated response for debugging
+	ErrorText        string    `json:"error_text,omitempty"`    // non-empty if call failed
+	IsError          bool      `json:"is_error"`                // true for failed calls
 	CreatedAt        time.Time `json:"created_at"`
 }
 
@@ -240,6 +242,8 @@ func (s *Store) migrate() error {
 		fallback_provider TEXT DEFAULT '',
 		prompt_hash       TEXT DEFAULT '',
 		response_text     TEXT DEFAULT '',
+		error_text        TEXT DEFAULT '',
+		is_error          INTEGER DEFAULT 0,
 		created_at        DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
 
@@ -317,7 +321,8 @@ func (s *Store) migrate() error {
 	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN prompt_hash TEXT DEFAULT ''")
 	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN response_text TEXT DEFAULT ''")
 	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN requested_model TEXT DEFAULT ''")
-
+	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN error_text TEXT DEFAULT ''")
+	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN is_error INTEGER DEFAULT 0")
 	// Entity graph tables (Change 6).
 	if err := s.migrateEntityGraph(); err != nil {
 		return err
@@ -946,12 +951,17 @@ func (s *Store) GetRawOutput(runID int64) (stdout, stderr []byte, err error) {
 
 // SaveLLMCall records an LLM invocation for cost tracking and debugging.
 func (s *Store) SaveLLMCall(sessionID string, call LLMCall) error {
+	isError := 0
+	if call.IsError {
+		isError = 1
+	}
 	_, err := s.db.Exec(
-		`INSERT INTO llm_calls (session_id, tier, provider, model, requested_model, prompt_tokens, completion_tokens, cost, purpose, latency_ms, fallback_provider, prompt_hash, response_text)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO llm_calls (session_id, tier, provider, model, requested_model, prompt_tokens, completion_tokens, cost, purpose, latency_ms, fallback_provider, prompt_hash, response_text, error_text, is_error)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sessionID, call.Tier, call.Provider, call.Model, call.RequestedModel,
 		call.PromptTokens, call.CompletionTokens, call.Cost, call.Purpose,
 		call.LatencyMs, call.FallbackProvider, call.PromptHash, call.ResponseText,
+		call.ErrorText, isError,
 	)
 	return err
 }
@@ -973,6 +983,7 @@ func (s *Store) GetLLMCalls(sessionID string) ([]LLMCall, error) {
 		        prompt_tokens, completion_tokens, cost, purpose,
 		        COALESCE(latency_ms, 0), COALESCE(fallback_provider, ''),
 		        COALESCE(prompt_hash, ''), COALESCE(response_text, ''),
+		        COALESCE(error_text, ''), COALESCE(is_error, 0),
 		        created_at
 		 FROM llm_calls WHERE session_id = ? ORDER BY created_at ASC`,
 		sessionID,
@@ -985,12 +996,14 @@ func (s *Store) GetLLMCalls(sessionID string) ([]LLMCall, error) {
 	var calls []LLMCall
 	for rows.Next() {
 		var c LLMCall
+		var isError int
 		if err := rows.Scan(&c.ID, &c.SessionID, &c.Tier, &c.Provider, &c.Model,
 			&c.RequestedModel, &c.PromptTokens, &c.CompletionTokens, &c.Cost,
 			&c.Purpose, &c.LatencyMs, &c.FallbackProvider, &c.PromptHash,
-			&c.ResponseText, &c.CreatedAt); err != nil {
+			&c.ResponseText, &c.ErrorText, &isError, &c.CreatedAt); err != nil {
 			return nil, err
 		}
+		c.IsError = isError != 0
 		calls = append(calls, c)
 	}
 	return calls, rows.Err()

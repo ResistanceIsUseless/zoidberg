@@ -85,6 +85,19 @@ func main() {
 				log.Fatalf("Eval failed: %v", err)
 			}
 			os.Exit(0)
+		case "status":
+			// Parse status-specific flags.
+			statusFlags := flag.NewFlagSet("status", flag.ExitOnError)
+			statusDB := statusFlags.String("db", "", "SQLite database path (default: zoidberg.db)")
+			statusFlags.Parse(os.Args[2:])
+			sessionID := "latest"
+			if statusFlags.NArg() > 0 {
+				sessionID = statusFlags.Arg(0)
+			}
+			if err := runStatus(sessionID, *statusDB); err != nil {
+				log.Fatalf("Status failed: %v", err)
+			}
+			os.Exit(0)
 		}
 	}
 
@@ -132,7 +145,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  zoidberg --agent [--channel discord|slack|imessage]  Listen for chat commands (agent mode)\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg setup [config.yaml]               Run the setup wizard\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg report <session-id|latest> [dir]  Generate a report for a session\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg eval [--provider X] [--quick]     Benchmark models and pick the best\n\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg eval [--provider X] [--quick]     Benchmark models and pick the best\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg status [session-id|latest]        Show session status, LLM stats, errors\n\n")
 		fmt.Fprintf(os.Stderr, "Examples:\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"do recon on example.com and find vulnerabilities on related endpoints\"\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"See how far you can get on the Natas CTF at https://overthewire.org/wargames/natas/\"\n")

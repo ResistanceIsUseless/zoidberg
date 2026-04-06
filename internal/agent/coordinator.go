@@ -193,6 +193,8 @@ func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
 			FallbackProvider: rec.FallbackProvider,
 			PromptHash:       rec.PromptHash,
 			ResponseText:     rec.ResponseText,
+			ErrorText:        rec.ErrorText,
+			IsError:          rec.IsError,
 		}); err != nil {
 			log.Printf("[coordinator] Failed to log LLM call: %v", err)
 		}

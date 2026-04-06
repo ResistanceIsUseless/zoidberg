@@ -107,7 +107,9 @@ type LLMCallRecord struct {
 	LatencyMs        int64  // wall-clock latency of the API call
 	FallbackProvider string // non-empty if a fallback provider was used
 	PromptHash       string // SHA-256 hash of the concatenated prompt messages
-	ResponseText     string // first 2000 chars of response for debugging
+	ResponseText     string // first N chars of response for debugging
+	ErrorText        string // non-empty if the call failed (error message)
+	IsError          bool   // true if this record represents a failed call
 }
 
 // LLMCallHook is a callback invoked after every LLM API call.
@@ -592,8 +594,14 @@ func (r *Router) Complete(ctx context.Context, tier string, messages []Message) 
 		r.handleProviderError(fb.Provider, err)
 	}
 
-	// All fallbacks exhausted.
-	return nil, fmt.Errorf("all providers failed for tier %q (primary: %w)", tier, primaryErr)
+	// All fallbacks exhausted — record the failure for observability.
+	finalErr := fmt.Errorf("all providers failed for tier %q (primary: %w)", tier, primaryErr)
+	r.trackError(ctx, tier, trackInfo{
+		RequestedModel: model,
+		LatencyMs:      latency,
+		PromptHash:     promptHash,
+	}, finalErr)
+	return nil, finalErr
 }
 
 // CompleteRaw sends a pre-built CompletionRequest via the specified tier,
@@ -678,7 +686,13 @@ func (r *Router) CompleteRaw(ctx context.Context, tier string, req CompletionReq
 		r.handleProviderError(fb.Provider, err)
 	}
 
-	return nil, nil, fmt.Errorf("all providers failed for tier %q (primary: %w)", tier, primaryErr)
+	finalErr := fmt.Errorf("all providers failed for tier %q (primary: %w)", tier, primaryErr)
+	r.trackError(ctx, tier, trackInfo{
+		RequestedModel: model,
+		LatencyMs:      latency,
+		PromptHash:     promptHash,
+	}, finalErr)
+	return nil, nil, finalErr
 }
 
 // Cheap sends a completion via the "cheap" tier.
@@ -759,6 +773,38 @@ func (r *Router) trackCost(ctx context.Context, tier string, info trackInfo) {
 	}
 }
 
+// trackError records a failed LLM call via the hook. Unlike trackCost, this
+// does NOT accumulate cost/token data — it only persists the error for debugging.
+func (r *Router) trackError(ctx context.Context, tier string, info trackInfo, callErr error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.callHook != nil {
+		provider := ""
+		if tc, ok := r.tiers[tier]; ok {
+			provider = tc.Provider
+		}
+
+		record := LLMCallRecord{
+			Tier:             tier,
+			Provider:         provider,
+			Model:            info.Model,
+			RequestedModel:   info.RequestedModel,
+			PromptTokens:     0,
+			CompletionTokens: 0,
+			Cost:             0,
+			Purpose:          purposeFromCtx(ctx),
+			LatencyMs:        info.LatencyMs,
+			FallbackProvider: info.FallbackProvider,
+			PromptHash:       info.PromptHash,
+			ResponseText:     info.ResponseText,
+			ErrorText:        callErr.Error(),
+			IsError:          true,
+		}
+		r.callHook(record)
+	}
+}
+
 // GetCostSession returns a snapshot of the accumulated cost data.
 func (r *Router) GetCostSession() CostSession {
 	r.mu.Lock()
@@ -802,14 +848,15 @@ func hashRequest(req CompletionRequest) string {
 	return hashMessages(req.Messages)
 }
 
-// truncateResponse returns the first 2000 characters of a response string.
-// Used for storing a preview of LLM responses for debugging.
+// truncateResponse returns the first 8000 characters of a response string.
+// Used for storing a preview of LLM responses for debugging. The larger limit
+// (vs. the original 2000) preserves enough structured JSON for post-hoc analysis.
 func truncateResponse(content string) string {
-	if len(content) <= 2000 {
+	if len(content) <= 8000 {
 		return content
 	}
-	// Find a clean rune boundary near 2000 bytes.
-	truncated := content[:2000]
+	// Find a clean rune boundary near 8000 bytes.
+	truncated := content[:8000]
 	// Trim any trailing partial UTF-8 sequence.
 	return strings.TrimRight(truncated, "\xef\xbf\xbd")
 }

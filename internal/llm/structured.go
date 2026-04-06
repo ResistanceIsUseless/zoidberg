@@ -152,6 +152,8 @@ func completeViaFunctionCall[T any](ctx context.Context, router *Router, tc conf
 // completeViaJSONFallback injects a JSON schema into the system prompt
 // and parses the response. Retries up to 3 times on parse failure.
 // Routes through Router.CompleteRaw() for fallback chain support.
+// Failed attempts (empty content, parse errors, validation errors) are
+// recorded via trackError for observability.
 func completeViaJSONFallback[T any](ctx context.Context, router *Router, tc config.TierConfig, tier string, messages []Message, validators ...func(T) error) (T, error) {
 	var zero T
 
@@ -177,6 +179,9 @@ func completeViaJSONFallback[T any](ctx context.Context, router *Router, tc conf
 		Temperature: tc.Temperature,
 	}
 
+	purpose := purposeFromCtx(ctx)
+	promptHash := hashMessages(messages)
+
 	var lastErr error
 	emptyCount := 0
 	for attempt := 0; attempt < 3; attempt++ {
@@ -194,10 +199,18 @@ func completeViaJSONFallback[T any](ctx context.Context, router *Router, tc conf
 		// Bail early if the model keeps returning empty content — don't waste retries.
 		if strings.TrimSpace(resp.Content) == "" {
 			emptyCount++
-			if emptyCount >= 2 {
-				return zero, fmt.Errorf("json fallback failed: model returned empty content %d times", emptyCount)
+			emptyErr := fmt.Errorf("structured json-fallback: empty response (attempt %d/%d, empty %d/3, purpose=%s)",
+				attempt+1, 3, emptyCount, purpose)
+			log.Printf("[llm] %v", emptyErr)
+			router.trackError(ctx, tier, trackInfo{
+				Model:          resp.Model,
+				RequestedModel: tc.Model,
+				PromptHash:     promptHash,
+			}, emptyErr)
+			if emptyCount >= 3 {
+				return zero, fmt.Errorf("json fallback failed: model returned empty content %d times (purpose=%s)", emptyCount, purpose)
 			}
-			lastErr = fmt.Errorf("empty response from model")
+			lastErr = emptyErr
 			continue
 		}
 
@@ -206,6 +219,12 @@ func completeViaJSONFallback[T any](ctx context.Context, router *Router, tc conf
 			// Run validators on the successfully parsed result.
 			if valErr := runValidators(result, validators); valErr != nil {
 				log.Printf("[llm] structured validation failed (json-fallback attempt %d): %v", attempt+1, valErr)
+				router.trackError(ctx, tier, trackInfo{
+					Model:          resp.Model,
+					RequestedModel: tc.Model,
+					PromptHash:     promptHash,
+					ResponseText:   truncateResponse(resp.Content),
+				}, fmt.Errorf("structured validation failed (attempt %d, purpose=%s): %w", attempt+1, purpose, valErr))
 				lastErr = valErr
 				augmented = append(augmented,
 					Message{Role: "assistant", Content: resp.Content},
@@ -216,6 +235,14 @@ func completeViaJSONFallback[T any](ctx context.Context, router *Router, tc conf
 			return result, nil
 		}
 		lastErr = err
+
+		// Record parse failure.
+		router.trackError(ctx, tier, trackInfo{
+			Model:          resp.Model,
+			RequestedModel: tc.Model,
+			PromptHash:     promptHash,
+			ResponseText:   truncateResponse(resp.Content),
+		}, fmt.Errorf("structured json parse failed (attempt %d, purpose=%s): %w", attempt+1, purpose, err))
 
 		// Add retry context to the working copy.
 		augmented = append(augmented,
