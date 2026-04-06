@@ -452,6 +452,27 @@ func (sa *SubAgent) Run() error {
 			}
 		}
 
+		// Prefer hostnames over bare IPs for web tools (virtual hosting/SNI).
+		// Per-host sub-agents are scoped to an IP, but web tools need the
+		// Host header to route correctly. Look up associated hostnames.
+		if target := decision.Args["target"]; looksLikeIP(target) && !strings.Contains(target, "/") {
+			isWebTool := false
+			for _, req := range manifest.Requires {
+				if req == "endpoint" || req == "domain" {
+					isWebTool = true
+					break
+				}
+			}
+			if isWebTool {
+				hostnames, err := sa.coordinator.store.GetHostnamesForIP(sa.sessionID, target, 5)
+				if err == nil && len(hostnames) > 0 {
+					log.Printf("[subagent:%s] Substituting IP %q with hostname %q for %s (Host header)",
+						sa.id, target, hostnames[0], decision.Tool)
+					decision.Args["target"] = hostnames[0]
+				}
+			}
+		}
+
 		start := time.Now()
 		runResult := sa.coordinator.executeToolWithRetry(sa.ctx, sa.sessionID, manifest, decision)
 		duration := time.Since(start)

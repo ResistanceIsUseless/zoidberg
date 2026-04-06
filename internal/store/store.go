@@ -625,6 +625,82 @@ func (s *Store) GetFindingValues(sessionID, entityType string, limit int) ([]str
 	return values, rows.Err()
 }
 
+// GetHostnamesForIP returns domain/subdomain values that are associated with
+// the given IP address. It checks two sources:
+//  1. Findings whose metadata JSON contains the IP (e.g., subscope stores A
+//     records in metadata).
+//  2. Domain/subdomain findings co-discovered by the same source_tool that
+//     also produced the IP finding (same tool run correlation).
+//
+// This is used to prefer hostnames over bare IPs for web tools, since virtual
+// hosting and SNI require the correct Host header.
+func (s *Store) GetHostnamesForIP(sessionID, ip string, limit int) ([]string, error) {
+	// Strategy 1: metadata contains the IP (most reliable — direct association).
+	rows, err := s.db.Query(
+		`SELECT DISTINCT value FROM findings
+		 WHERE session_id = ? AND entity_type IN ('domain', 'subdomain')
+		   AND metadata LIKE ?
+		 ORDER BY created_at ASC LIMIT ?`,
+		sessionID, "%"+ip+"%", limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	seen := make(map[string]bool)
+	var hostnames []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		if !seen[v] {
+			seen[v] = true
+			hostnames = append(hostnames, v)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if len(hostnames) >= limit {
+		return hostnames, nil
+	}
+
+	// Strategy 2: co-occurrence — same source_tool produced both the IP and
+	// domain/subdomain findings. Less precise but catches tools that don't
+	// store IPs in hostname metadata.
+	rows2, err := s.db.Query(
+		`SELECT DISTINCT f2.value FROM findings f1
+		 JOIN findings f2 ON f1.session_id = f2.session_id AND f1.source_tool = f2.source_tool
+		 WHERE f1.session_id = ? AND f1.entity_type = 'ip' AND f1.value = ?
+		   AND f2.entity_type IN ('domain', 'subdomain')
+		 ORDER BY f2.created_at ASC LIMIT ?`,
+		sessionID, ip, limit,
+	)
+	if err != nil {
+		return hostnames, nil // non-fatal: return what we have
+	}
+	defer rows2.Close()
+
+	for rows2.Next() {
+		var v string
+		if err := rows2.Scan(&v); err != nil {
+			break
+		}
+		if !seen[v] {
+			seen[v] = true
+			hostnames = append(hostnames, v)
+			if len(hostnames) >= limit {
+				break
+			}
+		}
+	}
+
+	return hostnames, nil
+}
+
 // CountNewFindingsSince counts findings created after the Nth-most-recent tool run.
 // Used for stagnation detection.
 func (s *Store) CountNewFindingsSince(sessionID string, runsBack int) (int, error) {

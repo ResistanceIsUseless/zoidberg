@@ -1779,9 +1779,14 @@ func (a *Agent) restoreMemory(sessionID string) bool {
 
 // resolveTargetForTool handles smart target resolution for tools:
 //
+//  0. For web tools (requiring "endpoint" or "domain") where the target is a
+//     bare IP: substitute with discovered hostnames (subdomains/domains) that
+//     resolve to that IP. Virtual hosting, SNI, and CDN routing all depend on
+//     the Host header — bare IPs often return default pages or 403s.
+//
 //  1. For tools requiring "endpoint": if the original target is a CIDR or bare
 //     IP with no HTTP scheme, build a comma-separated list of HTTP URLs from
-//     discovered service findings (e.g. "http://192.168.0.30:80,https://192.168.0.30:443").
+//     discovered service findings, preferring hostnames over bare IPs.
 //     Falls back to "http://{ip}" for each discovered IP if no services are known yet.
 //
 //  2. For tools requiring "ip" with a CIDR target: if we already have discovered
@@ -1798,13 +1803,46 @@ func (a *Agent) resolveTargetForTool(sessionID string, manifest *tools.ToolManif
 
 	requiresEndpoint := false
 	requiresIP := false
+	requiresDomain := false
 	for _, req := range manifest.Requires {
 		switch req {
 		case "endpoint":
 			requiresEndpoint = true
 		case "ip":
 			requiresIP = true
+		case "domain":
+			requiresDomain = true
 		}
+	}
+
+	isWebTool := requiresEndpoint || requiresDomain
+
+	// ── Case 0: web tool with bare IP target — prefer hostname ─────────────
+	// Virtual hosting, SNI, and CDN routing depend on the Host header.
+	// Hitting a bare IP often returns a default page, 403, or wrong site.
+	// Look up hostnames (subdomains/domains) that resolve to this IP.
+	if isWebTool && !requiresIP && looksLikeIP(target) && !strings.Contains(target, "/") {
+		hostnames, err := a.store.GetHostnamesForIP(sessionID, target, 20)
+		if err == nil && len(hostnames) > 0 {
+			if requiresEndpoint {
+				// Build proper URLs from hostnames + discovered services.
+				urls := a.buildEndpointURLsFromHosts(sessionID, hostnames, target)
+				if len(urls) > 0 {
+					joined := strings.Join(urls, ",")
+					log.Printf("[agent] Substituting IP %q with hostname URLs for %s: %s",
+						target, manifest.Name, joined)
+					args["target"] = joined
+					return
+				}
+			}
+			// For tools that just need a domain (httpx, katana, webscope):
+			// use the first hostname directly.
+			log.Printf("[agent] Substituting IP %q with hostname %q for %s (Host header)",
+				target, hostnames[0], manifest.Name)
+			args["target"] = hostnames[0]
+			return
+		}
+		// No hostnames found — fall through to existing Cases.
 	}
 
 	// ── Case 1: tool needs endpoints and target is a CIDR or bare IP ────────
@@ -1860,7 +1898,8 @@ func (a *Agent) resolveTargetForTool(sessionID string, manifest *tools.ToolManif
 
 // buildEndpointURLs constructs HTTP/HTTPS URLs from discovered service findings.
 // Services are stored as "port:proto" (e.g. "80:http", "443:https", "8080:http").
-// It pairs each service with each discovered IP to produce the full URL list.
+// Prefers hostnames over bare IPs when available — virtual hosting and SNI
+// require the correct Host header for proper routing.
 func (a *Agent) buildEndpointURLs(sessionID, originalTarget string) []string {
 	// Get discovered IPs.
 	ips, err := a.store.GetFindingValues(sessionID, "ip", 20)
@@ -1868,19 +1907,40 @@ func (a *Agent) buildEndpointURLs(sessionID, originalTarget string) []string {
 		return nil
 	}
 
+	// Build the list of hosts to use — prefer hostnames over bare IPs.
+	// For each IP, look up associated hostnames; fall back to the bare IP
+	// only if no hostnames are known.
+	var hosts []string
+	seen := make(map[string]bool)
+	for _, ip := range ips {
+		hostnames, _ := a.store.GetHostnamesForIP(sessionID, ip, 10)
+		if len(hostnames) > 0 {
+			for _, h := range hostnames {
+				if !seen[h] {
+					seen[h] = true
+					hosts = append(hosts, h)
+				}
+			}
+		} else {
+			if !seen[ip] {
+				seen[ip] = true
+				hosts = append(hosts, ip)
+			}
+		}
+	}
+
 	// Get discovered services.
 	services, err := a.store.GetFindingValues(sessionID, "service", 50)
 	if err != nil || len(services) == 0 {
-		// No services yet — return bare http URLs for each IP.
+		// No services yet — return bare https URLs for each host.
 		var urls []string
-		for _, ip := range ips {
-			urls = append(urls, "http://"+ip)
+		for _, h := range hosts {
+			urls = append(urls, "https://"+h)
 		}
 		return urls
 	}
 
 	// Build URLs from service findings. Format: "port:proto" e.g. "80:http", "443:https"
-	// Also handles "port:service:host" style if the service value includes a host.
 	httpPorts := make(map[string]string) // port → scheme
 	for _, svc := range services {
 		parts := strings.SplitN(svc, ":", 2)
@@ -1898,22 +1958,78 @@ func (a *Agent) buildEndpointURLs(sessionID, originalTarget string) []string {
 	}
 
 	if len(httpPorts) == 0 {
-		// No HTTP services found — return bare http for each IP.
+		// No HTTP services found — return bare https for each host.
 		var urls []string
-		for _, ip := range ips {
-			urls = append(urls, "http://"+ip)
+		for _, h := range hosts {
+			urls = append(urls, "https://"+h)
 		}
 		return urls
 	}
 
-	// Build one URL per (IP, port) combination.
+	// Build one URL per (host, port) combination.
 	var urls []string
-	for _, ip := range ips {
+	for _, host := range hosts {
 		for port, scheme := range httpPorts {
 			if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-				urls = append(urls, fmt.Sprintf("%s://%s", scheme, ip))
+				urls = append(urls, fmt.Sprintf("%s://%s", scheme, host))
 			} else {
-				urls = append(urls, fmt.Sprintf("%s://%s:%s", scheme, ip, port))
+				urls = append(urls, fmt.Sprintf("%s://%s:%s", scheme, host, port))
+			}
+		}
+	}
+	return urls
+}
+
+// buildEndpointURLsFromHosts constructs HTTP/HTTPS URLs using hostnames instead
+// of bare IPs. This is critical for virtual hosting, SNI, and CDN routing where
+// the Host header determines which site is served. Falls back to the fallbackIP
+// if no HTTP services are known yet.
+func (a *Agent) buildEndpointURLsFromHosts(sessionID string, hostnames []string, fallbackIP string) []string {
+	// Get discovered services to determine ports and schemes.
+	services, err := a.store.GetFindingValues(sessionID, "service", 50)
+	if err != nil || len(services) == 0 {
+		// No services discovered yet — return bare https URLs for each hostname
+		// (prefer https since most modern services use it).
+		var urls []string
+		for _, h := range hostnames {
+			urls = append(urls, "https://"+h)
+		}
+		return urls
+	}
+
+	// Parse HTTP-family services from discovered service findings.
+	httpPorts := make(map[string]string) // port → scheme
+	for _, svc := range services {
+		parts := strings.SplitN(svc, ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		port, proto := parts[0], strings.ToLower(parts[1])
+		switch {
+		case strings.HasPrefix(proto, "https") || port == "443" || port == "8443" || port == "7443":
+			httpPorts[port] = "https"
+		case strings.HasPrefix(proto, "http"):
+			httpPorts[port] = "http"
+		}
+	}
+
+	if len(httpPorts) == 0 {
+		// No HTTP services — return bare https URLs for each hostname.
+		var urls []string
+		for _, h := range hostnames {
+			urls = append(urls, "https://"+h)
+		}
+		return urls
+	}
+
+	// Build URLs pairing hostnames with discovered HTTP ports/schemes.
+	var urls []string
+	for _, host := range hostnames {
+		for port, scheme := range httpPorts {
+			if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+				urls = append(urls, fmt.Sprintf("%s://%s", scheme, host))
+			} else {
+				urls = append(urls, fmt.Sprintf("%s://%s:%s", scheme, host, port))
 			}
 		}
 	}
