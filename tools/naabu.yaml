@@ -5,6 +5,11 @@ install: "go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@latest"
 command: "naabu -host {target} -json -silent {flags}"
 timeout: 1800
 
+timeout_tips:
+  - "Reduce port range: --flags '-top-ports 100' instead of full scan"
+  - "Scan fewer hosts: target a single IP instead of a range"
+  - "Increase rate: --flags '-rate 5000' (default is conservative)"
+
 requires:
   - ip
   - domain

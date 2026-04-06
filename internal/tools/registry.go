@@ -38,6 +38,10 @@ type ToolManifest struct {
 	BatchInput string `yaml:"batch_input,omitempty"`
 	// MaxBatchSize caps how many entities can be batched in one invocation.
 	MaxBatchSize int `yaml:"max_batch_size,omitempty"`
+	// TimeoutTips are user-facing suggestions shown when this tool times out.
+	// Each entry is a single actionable tip string. If empty, a generic
+	// fallback ("increase timeout in tools/<name>.yaml") is shown.
+	TimeoutTips []string `yaml:"timeout_tips,omitempty"`
 }
 
 // SplittingConfig controls automatic target fan-out for a tool.

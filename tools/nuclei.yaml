@@ -5,6 +5,11 @@ install: "go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"
 command: "nuclei -u {target} -jsonl -silent {flags}"
 timeout: 900
 
+timeout_tips:
+  - "Reduce templates: --flags '-severity critical,high' to skip low/info checks"
+  - "Scan fewer targets: run against one endpoint instead of a list"
+  - "Limit template types: --flags '-type http' to skip network templates"
+
 requires:
   - endpoint
 

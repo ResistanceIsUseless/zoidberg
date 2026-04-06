@@ -5,6 +5,11 @@ install: "go install github.com/ffuf/ffuf/v2@latest"
 command: "ffuf -u {target}/FUZZ -w {wordlist:/usr/share/seclists/Discovery/Web-Content/common.txt} -of json -o /dev/stdout -mc {match_codes:200,204,301,302,307,401,403,405} -t {threads:40} -rate {rate:0} {flags}"
 timeout: 600
 
+timeout_tips:
+  - "Use a smaller wordlist: 'quick' preset uses common.txt (~4700 entries)"
+  - "Lower thread count: --threads 10 reduces load on target and network"
+  - "Target fewer services: split scanning across runs instead of all services at once"
+
 splitting:
   enabled: true
   strategy: "per_target"

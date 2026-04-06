@@ -5,6 +5,11 @@ install: ""  # nmap must be installed via system package manager
 command: "nmap {target} -oX - {flags}"
 timeout: 1800
 
+timeout_tips:
+  - "Reduce port range: --flags '-T4 --top-ports 100' instead of full scan"
+  - "Scan fewer hosts: target a single IP instead of a CIDR range"
+  - "Skip service detection: --flags '-sS -T4' for SYN-only (use naabu for fast port discovery)"
+
 requires:
   - ip
   - domain

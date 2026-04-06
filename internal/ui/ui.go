@@ -270,7 +270,9 @@ func Warning(tool, message string) string {
 
 // ToolTimeout formats a clear, actionable timeout message for the user.
 // Shows what happened, why, and what actions the user can take.
-func ToolTimeout(tool string, args map[string]string, timeoutSec int) string {
+// Tips come from the tool's YAML manifest (timeout_tips); a generic fallback
+// is used when the manifest has none.
+func ToolTimeout(tool string, args map[string]string, timeoutSec int, tips []string) string {
 	var b strings.Builder
 
 	// Header
@@ -302,19 +304,20 @@ func ToolTimeout(tool string, args map[string]string, timeoutSec int) string {
 	}
 	b.WriteString(DividerStyle.Render("  └─────────────────────────────────────────") + "\n")
 
-	// Advice
+	// Tool-specific advice from manifest, or generic fallback.
+	if len(tips) == 0 {
+		tips = []string{
+			fmt.Sprintf("Increase timeout: edit tools/%s.yaml → timeout: %d (currently %d)",
+				tool, timeoutSec+300, timeoutSec),
+		}
+	}
 	b.WriteString(fmt.Sprintf("  %s The agent will try a different approach. If this keeps happening:\n",
 		HeaderStyle.Render("Tip:")))
-	b.WriteString(fmt.Sprintf("  %s Reduce scope     %s\n",
-		IterStyle.Render("1."),
-		ReasonStyle.Render("e.g. scan a single host instead of a /24 subnet")))
-	b.WriteString(fmt.Sprintf("  %s Use a faster mode %s\n",
-		IterStyle.Render("2."),
-		ReasonStyle.Render("e.g. --flags '-T4 --top-ports 100' instead of full pentest preset")))
-	b.WriteString(fmt.Sprintf("  %s Increase timeout  %s\n",
-		IterStyle.Render("3."),
-		ReasonStyle.Render(fmt.Sprintf("edit tools/%s.yaml → timeout: %d (currently %d)",
-			tool, timeoutSec+300, timeoutSec))))
+	for i, tip := range tips {
+		b.WriteString(fmt.Sprintf("  %s %s\n",
+			IterStyle.Render(fmt.Sprintf("%d.", i+1)),
+			ReasonStyle.Render(tip)))
+	}
 
 	return b.String()
 }

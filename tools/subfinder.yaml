@@ -5,6 +5,10 @@ install: "go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@l
 command: "subfinder -d {target} -silent -json"
 timeout: 300
 
+timeout_tips:
+  - "Ensure API keys are configured: subfinder is much faster with sources like SecurityTrails, Shodan, etc."
+  - "Target the apex domain: 'example.com' not 'www.example.com' for best results"
+
 requires: []
 produces:
   - subdomain

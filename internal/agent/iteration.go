@@ -224,10 +224,11 @@ func (a *Agent) executeWithDecision(
 		// Emit a specific timeout event with actionable context, or a generic error.
 		if isTimeout(runResult) {
 			a.emit("tool_timeout", EventToolTimeout{
-				Tool:       decision.Tool,
-				Args:       decision.Args,
-				TimeoutSec: int(runResult.Duration.Seconds()),
-				Manifest:   manifest.Name,
+				Tool:        decision.Tool,
+				Args:        decision.Args,
+				TimeoutSec:  int(runResult.Duration.Seconds()),
+				Manifest:    manifest.Name,
+				TimeoutTips: manifest.TimeoutTips,
 			})
 		} else {
 			a.emit("error", EventError{

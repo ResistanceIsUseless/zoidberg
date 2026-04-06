@@ -10,6 +10,11 @@ install: "npm install -g @nichetools/jsrecon"
 command: "{cmd:tools/scripts/jsrecon-analyze.sh} {mode:--url} {target} {flags}"
 timeout: 300
 
+timeout_tips:
+  - "Use 'url' preset for a single JS file instead of 'crawl' for full domain"
+  - "Reduce crawl concurrency: --concurrency 2 in crawl mode"
+  - "Target specific JS URLs discovered by katana rather than full crawl"
+
 requires:
   - domain     # crawl mode works on any domain
   - endpoint   # url mode needs a JS URL or discovered endpoint

@@ -4,6 +4,12 @@ description: "DNS toolkit — resolves, brute-forces, and queries multiple recor
 install: "go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@latest"
 command: "dnsx -json -silent {flags}"
 timeout: 300
+
+timeout_tips:
+  - "Reduce record types: use 'quick' preset (-a -resp) for A records only"
+  - "Pipe fewer domains: limit subdomain list before passing to dnsx"
+  - "Skip brute-force: avoid 'brute' preset on large domains"
+
 accepts_stdin: true  # agent pipes discovered domains to stdin
 
 requires:

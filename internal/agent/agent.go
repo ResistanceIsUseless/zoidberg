@@ -95,10 +95,11 @@ type EventWarning struct {
 // EventToolTimeout is emitted when a tool exceeds its configured timeout.
 // Provides actionable context so the user understands what happened and how to fix it.
 type EventToolTimeout struct {
-	Tool       string            `json:"tool"`
-	Args       map[string]string `json:"args"`
-	TimeoutSec int               `json:"timeout_sec"`
-	Manifest   string            `json:"manifest"` // which manifest/preset was used
+	Tool        string            `json:"tool"`
+	Args        map[string]string `json:"args"`
+	TimeoutSec  int               `json:"timeout_sec"`
+	Manifest    string            `json:"manifest"`     // which manifest/preset was used
+	TimeoutTips []string          `json:"timeout_tips"` // tool-specific tips from manifest
 }
 
 // EventToolSplit is emitted when a tool's target is split into parallel shards.

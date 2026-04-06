@@ -5,6 +5,10 @@ install: "go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest"
 command: "httpx -u {target} -silent -json -title -status-code -tech-detect -follow-redirects {flags}"
 timeout: 300
 
+timeout_tips:
+  - "Reduce targets: pipe fewer subdomains or scan one host at a time"
+  - "Drop tech detection: --flags '-no-tech' to skip Wappalyzer fingerprinting"
+
 requires:
   - domain
   - endpoint

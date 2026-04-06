@@ -5,6 +5,10 @@ install: "pip3 install pip-audit"
 command: "pip-audit -r {target} --format json --progress-spinner off {flags}"
 timeout: 300
 
+timeout_tips:
+  - "Audit a single requirements.txt instead of the full installed package set"
+  - "Use --cache-dir to avoid re-downloading vulnerability database each run"
+
 requires:
   - source_file
   - dependency

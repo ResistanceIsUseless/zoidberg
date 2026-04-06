@@ -5,6 +5,11 @@ install: "brew install trufflehog"
 command: "trufflehog {source_type:git} {target} --json --only-verified {flags}"
 timeout: 600
 
+timeout_tips:
+  - "Skip verification: remove --only-verified to avoid network calls for each secret"
+  - "Limit git depth: add '--since-commit' or '--max-depth' to avoid scanning full history"
+  - "Use filesystem mode for local repos: faster than cloning over the network"
+
 requires:
   - source_file
   - domain

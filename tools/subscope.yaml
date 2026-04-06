@@ -4,6 +4,10 @@ description: "Compound subdomain enumeration — wraps subfinder+httpx+shuffledn
 install: "go install -v github.com/resistanceisuseless/subscope/cmd/subscope@latest"
 command: "subscope -d {target} -o {output_file} -f json {flags}"
 timeout: 600  # longer timeout — runs a full pipeline internally
+
+timeout_tips:
+  - "Use passive-only mode: --flags '--passive' skips brute-force and HTTP probing"
+  - "Skip geodns: geographic DNS resolution adds significant time for large zones"
 output_file: true  # subscope writes to file, not stdout — runner handles temp file
 
 # Subscope replaces multiple tools in a single call

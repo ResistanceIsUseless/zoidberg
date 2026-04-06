@@ -5,6 +5,10 @@ install: ""  # curl is pre-installed on all systems
 command: "curl -v -L --max-time 30 {flags} {target}"
 timeout: 60
 
+timeout_tips:
+  - "Reduce --max-time: 'curl --max-time 10' for faster individual requests"
+  - "Disable redirect following: remove -L if redirect chains are slow"
+
 requires: []   # can run against any target with no prior findings
 
 produces:

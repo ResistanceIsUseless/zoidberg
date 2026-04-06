@@ -10,6 +10,11 @@ install: "go install github.com/ResistanceIsUseless/reposentry@latest"
 command: "reposentry scan --no-progress {flags} && reposentry report --json {report_flags}"
 timeout: 1800
 
+timeout_tips:
+  - "Use 'quick' preset: scans only recent repos updated in the last 24h"
+  - "Use 'recent' preset: limits to 10 repos updated in the last week"
+  - "Scan specific repos with --recent N to limit scope"
+
 requires: []   # org config is in reposentry's own config file, not from zoidberg entities
 
 produces:

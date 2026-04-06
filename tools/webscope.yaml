@@ -6,6 +6,11 @@ command: "webscope -target {target} -of jsonl -o {output_file} {flags}"
 output_file: true
 timeout: 600  # longer timeout — runs full discovery pipeline internally
 
+timeout_tips:
+  - "Reduce targets: run against one host instead of a comma-separated list"
+  - "Use quick preset: --flags '-profile quick' skips deep crawling"
+  - "Limit modules: --flags '-profile normal -modules robots,sitemap' for faster runs"
+
 # WebScope replaces multiple individual web analysis tools
 replaces:
   - katana       # built-in crawling via katana Go library

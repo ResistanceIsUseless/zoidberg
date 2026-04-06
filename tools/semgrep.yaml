@@ -5,6 +5,11 @@ install: "pip3 install semgrep"
 command: "semgrep --config {config:auto} {target} --json --quiet {flags}"
 timeout: 600
 
+timeout_tips:
+  - "Target specific directories: scan 'src/' instead of the entire repo"
+  - "Use a focused ruleset: 'security' preset instead of 'auto' for faster scan"
+  - "Exclude test/vendor dirs: --flags '--exclude tests --exclude vendor'"
+
 requires:
   - source_file
 

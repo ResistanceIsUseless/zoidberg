@@ -808,7 +808,7 @@ func logEvents(events chan agent.Event, sb *ui.StatusBar) {
 			if d, ok := ev.Data.(agent.EventToolTimeout); ok {
 				sb.SetIdle()
 				sb.ClearShards()
-				sb.Println(ui.ToolTimeout(d.Tool, d.Args, d.TimeoutSec))
+				sb.Println(ui.ToolTimeout(d.Tool, d.Args, d.TimeoutSec, d.TimeoutTips))
 			}
 		case "tool_split":
 			if d, ok := ev.Data.(agent.EventToolSplit); ok {

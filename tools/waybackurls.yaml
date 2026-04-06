@@ -5,6 +5,10 @@ install: "go install github.com/tomnomnom/waybackurls@latest"
 command: "waybackurls {target}"
 timeout: 300
 
+timeout_tips:
+  - "Target the apex domain only: avoid running on every subdomain"
+  - "Wayback Machine API can be slow — consider retrying during off-peak hours"
+
 splitting:
   enabled: true
   strategy: "per_target"
