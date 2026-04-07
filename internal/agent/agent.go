@@ -1190,6 +1190,16 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 // ones. The gap is provided as a soft hint. This mirrors how OpenCode/Goose
 // work — the model has full agency over what to do next.
 //
+// toolSelectTier returns the LLM tier to use for tool selection decisions.
+// Quick mode upgrades from "cheap" to "smart" for better decisions with
+// a limited iteration budget.
+func (a *Agent) toolSelectTier() string {
+	if a.config.Agent.Quick {
+		return "smart"
+	}
+	return "cheap"
+}
+
 // DISCOVERY PIVOT: If the action queue (from Layer 2 Discovery Engine) has
 // entries, the highest-priority action is popped and converted to a ToolDecision.
 // If the action has a valid ToolHint, the LLM call is skipped entirely (token savings).
@@ -1255,11 +1265,11 @@ func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *Gap
 			{Role: "user", Content: prompt},
 		}
 
-		decision, err := llm.CompleteStructured[ToolDecision](llm.WithPurpose(ctx, "tool_select_discovery"), a.router, "cheap", messages,
+		decision, err := llm.CompleteStructured[ToolDecision](llm.WithPurpose(ctx, "tool_select_discovery"), a.router, a.toolSelectTier(), messages,
 			toolNameValidator(available),
 		)
 		if err != nil {
-			return nil, fmt.Errorf("cheap LLM (discovery objective): %w", err)
+			return nil, fmt.Errorf("LLM tool_select (discovery objective): %w", err)
 		}
 
 		// Annotate the reason with discovery context.
@@ -1304,11 +1314,11 @@ func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *Gap
 		{Role: "user", Content: prompt},
 	}
 
-	decision, err := llm.CompleteStructured[ToolDecision](llm.WithPurpose(ctx, "tool_select"), a.router, "cheap", messages,
+	decision, err := llm.CompleteStructured[ToolDecision](llm.WithPurpose(ctx, "tool_select"), a.router, a.toolSelectTier(), messages,
 		toolNameValidator(available),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("cheap LLM: %w", err)
+		return nil, fmt.Errorf("LLM tool_select: %w", err)
 	}
 
 	// Validate the selected tool exists and is not blacklisted.
@@ -1378,7 +1388,7 @@ func (a *Agent) selectToolForEnrichment(ctx context.Context, gap *EnrichmentGap)
 		{Role: "user", Content: prompt},
 	}
 
-	decision, err := llm.CompleteStructured[ToolDecision](llm.WithPurpose(ctx, "tool_select_enrichment"), a.router, "cheap", messages,
+	decision, err := llm.CompleteStructured[ToolDecision](llm.WithPurpose(ctx, "tool_select_enrichment"), a.router, a.toolSelectTier(), messages,
 		toolNameValidator(available),
 	)
 	if err != nil {

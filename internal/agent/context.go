@@ -373,29 +373,56 @@ GOAL: Solve the challenge. The answer is usually hidden, not scanned.
 - Do NOT run broad passive scans — go direct, be creative, think laterally`
 	default:
 		return `MODE: recon
-GOAL: Comprehensive attack surface mapping.
-- Breadth over depth: enumerate everything before drilling into specifics
-- Passive tools first (subfinder, waybackurls), then active (nmap, httpx, nuclei)
-- Use quick/standard presets — cover all targets before deep scanning any one
-- Stop when all entity types in the chain have adequate coverage`
+GOAL: Comprehensive attack surface mapping — expand and discover everything.
+PIPELINE (cyclical — each stage can feed back into earlier stages):
+  1. SEED: Passive subdomain enumeration, OSINT, cert transparency, breach data
+  2. SUBDOMAIN: Active resolution, permutation brute-force, wildcard detection, takeover checks
+  3. IP/HOST: Port scanning, service detection, reverse DNS (PTR records → new subdomains)
+  4. SERVICE: Version fingerprinting, CVE matching, default credential checks
+  5. TLS: Certificate parsing, SAN extraction (→ new subdomains), cipher audit
+  6. WEB RECON: HTTP probing, crawling, JS analysis, tech fingerprinting, param discovery
+  7. WEB VULN: Template scanning, header/cookie audit, injection probes
+  8. CLOUD/SUPPLY: Bucket discovery, repo scanning, dependency analysis
+STRATEGY:
+- Breadth over depth: enumerate all subdomains, all ports, all endpoints before drilling deep
+- Follow backward edges: PTR records, TLS SANs, JS-referenced hosts, redirect targets all
+  feed NEW hostnames back to subdomain resolution — process them
+- Passive tools first (subfinder, waybackurls, cert transparency), then active (nmap, httpx, nuclei)
+- Use standard/full presets — cover all targets before deep scanning any one
+- Stop when all entity types in the pipeline have adequate coverage and no new backward edges are producing assets`
 	}
 }
 
 // quickModeDirective returns the quick/triage mode prompt injection text.
-// This reshapes agent behavior: prioritize likely issues over exhaustive coverage.
+// Quick mode uses more powerful models and follows the same pipeline stages
+// as full recon, but with fewer iterations and signal-driven focus.
 func quickModeDirective() string {
-	return `=== QUICK MODE — TRIAGE APPROACH ===
-You are in QUICK/TRIAGE mode. This changes your strategy:
-- PRIORITIZE likely issues over exhaustive coverage
-- Run broad, fast tools first (quick presets) — NOT deep/intensive scans
-- When you notice something interesting (unusual port, interesting header,
-  error message, version with known CVEs), IMMEDIATELY investigate it
-- Skip methodical enumeration of every host/endpoint — focus on the 2-3
-  most promising attack vectors
-- Prefer tools that cover the most ground quickly (nmap quick, httpx, nuclei quick)
-- Stop early if you find confirmed vulnerabilities — don't keep enumerating
-- This is how an elite pentester works: scan fast, notice the anomaly, drill in
-=====================================`
+	return `=== QUICK MODE — TARGETED SIGNAL-DRIVEN APPROACH ===
+You are in QUICK mode. You follow the SAME pipeline stages as full recon
+(seed → subdomain → ip/host → service → tls → web_recon → web_vuln)
+but with a signal-driven focus:
+
+PIPELINE:
+1. SEED: Passive subdomain/OSINT discovery (subscope, subfinder)
+2. SUBDOMAIN: Resolve, check for takeovers, detect wildcards
+3. IP/HOST: Port scan live hosts, reverse DNS (PTR → new hostnames cycle)
+4. SERVICE: Version fingerprint, CVE match, default creds on interesting ports
+5. WEB RECON: httpx probe, crawl, JS analysis, tech fingerprint, param discovery
+6. WEB VULN: nuclei templates, header audit, injection probes on discovered endpoints
+7. SECRETS: Check repos and JS for leaked credentials
+
+QUICK MODE RULES:
+- Use quick presets for broad tools, then DRILL IN on anomalies
+- When you discover something interesting (unusual port, exposed admin panel,
+  JS file with API keys, version with known CVEs) — INVESTIGATE IT IMMEDIATELY
+- Do NOT exhaustively enumerate every subdomain or endpoint — focus on the 2-3
+  most promising attack vectors you discover
+- WEB RECON IS CRITICAL: Always run httpx and at least a shallow crawl before
+  nuclei — nuclei needs endpoints and context to be effective
+- Follow backward edges: if TLS SANs reveal new subdomains, process them;
+  if PTR records reveal hostnames, resolve them; if JS references new hosts, probe them
+- Stop early if you find confirmed high-impact vulnerabilities
+====================================================`
 }
 
 // portScanStrategy returns staged port scanning guidance when port scanning
@@ -701,7 +728,7 @@ func (ac *AgentContext) FormatAnalysis(isDoneEval bool) string {
 	}
 	b.WriteString("\n")
 	if ac.Quick {
-		b.WriteString("QUICK MODE: Triage approach — prioritize likely issues, stop early on confirmed findings.\n")
+		b.WriteString("QUICK MODE: Targeted signal-driven approach — stop early on confirmed high-impact findings, but ensure web_recon has run before declaring done.\n")
 	}
 	b.WriteString("\n")
 

@@ -89,17 +89,28 @@ var ctfChains = map[TargetType][]string{
 	TargetRepo:   {"source_file", "raw", "secret", "credential", "vulnerability", "exposure"},
 }
 
-// quickChains are sparse chains for quick/triage mode. They skip middle
-// layers (service, technology, endpoint enumeration) and jump straight from
-// initial discovery to exploitation-relevant types. The missing middle types
-// are still discovered as side-effects of broad tools (nmap produces ports
-// AND services, httpx produces endpoints AND technologies), but they aren't
-// the priority — signals drive investigation of interesting findings instead.
+// quickChains use the same pipeline stages as the full recon chains but with
+// fewer iterations per stage. The LLM is told to follow the most promising
+// signal paths instead of exhaustively enumerating. The full pipeline order
+// ensures no stage is structurally skipped — web_recon feeds into web_vuln,
+// service detection feeds into CVE matching, TLS SANs cycle back to subdomain
+// discovery, etc.
+//
+// Pipeline stages → entity types:
+//
+//	seed          → domain (implicit)
+//	subdomain     → subdomain, ip
+//	ip_host       → ip, port
+//	service       → service, technology
+//	tls           → certificate, technology
+//	web_recon     → endpoint, technology, javascript_source, form, parameter
+//	web_vuln      → vulnerability
+//	cloud/supply  → secret, dependency
 var quickChains = map[TargetType][]string{
-	TargetDomain: {"domain", "subdomain", "port", "vulnerability"},
-	TargetIP:     {"port", "vulnerability"},
-	TargetURL:    {"endpoint", "vulnerability"},
-	TargetRepo:   {"secret", "vulnerability"},
+	TargetDomain: {"domain", "subdomain", "ip", "port", "service", "endpoint", "technology", "vulnerability", "secret"},
+	TargetIP:     {"ip", "port", "service", "endpoint", "technology", "vulnerability"},
+	TargetURL:    {"endpoint", "technology", "javascript_source", "form", "parameter", "vulnerability", "secret"},
+	TargetRepo:   {"source_file", "dependency", "secret", "vulnerability"},
 }
 
 // chainsForMode returns the priority chain map appropriate for the given mode.

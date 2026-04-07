@@ -18,6 +18,7 @@ requires:
 produces:
   - ip
   - subdomain
+  - domain       # CNAME, MX, NS records resolve to domain entities
   - technology
 
 tags: [recon, active, dns, network]

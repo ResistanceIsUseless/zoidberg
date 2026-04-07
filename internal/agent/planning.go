@@ -711,11 +711,27 @@ func (es *EnrichmentStrategy) ShouldSkipTechnique(entityValue, technique string)
 	if es.IsFocusEntity(entityValue) {
 		return false // focus entities always get full treatment
 	}
-	// Quick mode: only allow passive and web_probe techniques.
+	// Quick mode: allow techniques that cover the core pipeline stages
+	// (seed through web_recon). Exclude only the deepest exploitation
+	// techniques (sqli_test, ssrf_test, dast, auth_test) and slow passive
+	// techniques (google_dork, screenshot) that don't feed the pipeline.
 	if es.Depth == "quick" {
 		quickTechniques := map[string]bool{
-			"passive_enum": true, "dns_resolve": true, "web_probe": true,
-			"whois": true, "cert_graph": true, "asn_map": true,
+			// Seed / OSINT
+			"passive_enum": true, "whois": true, "cert_graph": true, "asn_map": true,
+			// Subdomain
+			"dns_resolve": true,
+			// IP / Host
+			"port_scan": true, "reverse_dns": true,
+			// Service
+			"version_check": true, "default_creds": true,
+			// Web recon
+			"web_probe": true, "crawl": true, "js_analysis": true,
+			"tech_fingerprint": true, "wayback": true,
+			// Web vuln (lightweight)
+			"vuln_scan": true, "leak_check": true,
+			// Secrets
+			"validate": true,
 		}
 		return !quickTechniques[technique]
 	}

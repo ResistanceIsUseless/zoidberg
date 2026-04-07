@@ -252,18 +252,19 @@ type ScopeConfig struct {
 	BlockDestructive bool `yaml:"block_destructive"`
 }
 
-// ApplyQuickOverrides adjusts configuration values for quick mode — a triage
-// approach that favors signal-driven investigation over exhaustive enumeration.
-// Quick mode is orthogonal to scan mode: --quick --mode pentest and
-// --quick --mode recon both make sense.
+// ApplyQuickOverrides adjusts configuration values for quick mode — a targeted
+// approach that runs the full pipeline with fewer iterations and signal-driven
+// focus. Quick mode uses more powerful models for tool selection to make better
+// decisions with limited iteration budget.
 func (c *Config) ApplyQuickOverrides() {
-	c.Agent.MaxIterations = 15
-	c.Agent.StagnationThreshold = 2
-	c.Agent.SmartEvalInterval = 3
-	c.Budget.MaxCostPerSession = 2.0
+	c.Agent.MaxIterations = 20                 // enough for full pipeline pass (was 15)
+	c.Agent.StagnationThreshold = 2            // pivot fast on stagnation
+	c.Agent.SmartEvalInterval = 4              // check done slightly more often
+	c.Budget.MaxCostPerSession = 3.0           // allow smart model for tool_select
 	c.Intelligence.SignalPriorityThreshold = 3 // widen from 2 → 3 (fires on medium signals)
-	c.SubAgent.PerHostEnabled = false          // no per-host deep dives
+	c.SubAgent.PerHostEnabled = false          // no per-host deep dives in quick mode
 	c.SubAgent.PerAgentMaxIterations = 5       // shorter investigation budget
+	c.Agent.Quick = true                       // propagate to context builder
 }
 
 // WebUIConfig controls the embedded web dashboard.
