@@ -2,7 +2,7 @@
 name: ffuf
 description: "Web fuzzer — brute-forces directories, files, parameters, and virtual hosts using wordlists"
 install: "go install github.com/ffuf/ffuf/v2@latest"
-command: "ffuf -u {target}/FUZZ -w {wordlist:/usr/share/seclists/Discovery/Web-Content/common.txt} -of json -o /dev/stdout -mc {match_codes:200,204,301,302,307,401,403,405} -t {threads:40} -rate {rate:0} {flags}"
+command: "ffuf -u {target}/FUZZ -w {wordlist} -of json -o /dev/stdout -mc {match_codes:200,204,301,302,307,401,403,405} -t {threads:40} -rate {rate:0} {flags}"
 timeout: 600
 
 timeout_tips:
@@ -30,24 +30,39 @@ tags: [recon, active, web, fuzzing, brute]
 presets:
   quick:
     flags: "-mc 200,301,302,307 -fs 0"
-    wordlist: "/usr/share/seclists/Discovery/Web-Content/common.txt"
     description: "Common paths, filter empty responses"
+    params:
+      wordlist: "content:common"
   dirs:
     flags: "-mc 200,301,302,307,401,403 -recursion -recursion-depth 2"
-    wordlist: "/usr/share/seclists/Discovery/Web-Content/directory-list-2.3-medium.txt"
-    description: "Directory brute-force with recursion"
+    description: "Directory brute-force with recursion (220k paths, slow)"
+    params:
+      wordlist: "content:directory-medium"
   files:
     flags: "-mc 200 -e .php,.asp,.aspx,.jsp,.html,.js,.json,.xml,.yaml,.yml,.txt,.bak,.old,.log,.env,.config"
-    wordlist: "/usr/share/seclists/Discovery/Web-Content/raft-medium-files.txt"
     description: "File discovery with common extensions"
+    params:
+      wordlist: "files:raft-medium-files"
   vhosts:
     flags: "-H 'Host: FUZZ.{target}' -mc 200,301,302"
-    wordlist: "/usr/share/seclists/Discovery/DNS/subdomains-top1million-5000.txt"
-    description: "Virtual host discovery"
+    description: "Virtual host discovery via Host header fuzzing"
+    params:
+      wordlist: "vhosts:subdomains-5k"
   params:
     flags: "-mc 200 -X POST -d 'FUZZ=test'"
-    wordlist: "/usr/share/seclists/Discovery/Web-Content/burp-parameter-names.txt"
-    description: "Parameter discovery"
+    description: "Parameter discovery (POST body fuzzing)"
+    params:
+      wordlist: "params:burp-params"
+  api:
+    flags: "-mc 200,201,204,301,302,307,401,403,405"
+    description: "API endpoint discovery — REST paths and common API routes"
+    params:
+      wordlist: "api:api-endpoints"
+  quickhits:
+    flags: "-mc 200,204,301,302,307,401,403,405,500 -fs 0"
+    description: "High-value paths only (admin panels, config files, backups) — fast, targeted"
+    params:
+      wordlist: "content:quickhits"
 
 parsing:
   format: "json"

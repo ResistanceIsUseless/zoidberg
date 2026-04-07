@@ -257,6 +257,10 @@ type Agent struct {
 	// per session, gated by config.Intelligence.TokenBudget.
 	aiReviewSmartTokens int // estimated smart-tier tokens used for AI review
 	aiReviewCheapTokens int // estimated cheap-tier tokens used for AI review
+
+	// Pattern scanner — compiled regex pre-filter for deterministic signal detection.
+	// Initialized once at agent creation; nil if loading fails (non-fatal).
+	patternScanner *PatternScanner
 }
 
 // NewAgent creates an agent with all dependencies wired.
@@ -272,19 +276,20 @@ func NewAgent(
 	cb.Quick = cfg.Agent.Quick
 
 	return &Agent{
-		router:       router,
-		registry:     registry,
-		runner:       runner,
-		parser:       parser,
-		store:        s,
-		ctxBuild:     cb,
-		config:       cfg,
-		failTracker:  newFailureTracker(),
-		yieldTracker: newYieldTracker(),
-		promptsDir:   cfg.Prompts.Dir,
-		Events:       make(chan Event, 100),
-		actionQueue:  NewActionQueue(),
-		scope:        NewScopeFromConfig(cfg.Scope),
+		router:         router,
+		registry:       registry,
+		runner:         runner,
+		parser:         parser,
+		store:          s,
+		ctxBuild:       cb,
+		config:         cfg,
+		failTracker:    newFailureTracker(),
+		yieldTracker:   newYieldTracker(),
+		promptsDir:     cfg.Prompts.Dir,
+		Events:         make(chan Event, 100),
+		actionQueue:    NewActionQueue(),
+		scope:          NewScopeFromConfig(cfg.Scope),
+		patternScanner: GetPatternScanner(cfg.Tools.Dir),
 	}
 }
 
@@ -472,6 +477,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 		}
 		agentCtx.MaxIter = maxIter
 		agentCtx.YieldSummary = a.yieldTracker.YieldSummary()
+		agentCtx.WordlistCatalog = buildWordlistCatalog(&a.config.Tools.Wordlists)
 		if isResuming {
 			agentCtx.Resuming = true
 			isResuming = false // only flag the first iteration after resume

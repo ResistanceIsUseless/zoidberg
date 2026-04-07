@@ -250,15 +250,33 @@ func (a *Agent) executeWithDecision(
 	parsed := a.parser.Extract(manifest, runResult)
 	findings := convertFindings(sessionID, decision.Tool, parsed)
 
+	// ── 5a0. Pattern scanner (pre-filter) ────────────────────────────
+	// Runs compiled regexes against raw output for fast, deterministic
+	// detection of known secrets, error messages, and infrastructure.
+	// Zero LLM cost. Signals merge into the same pipeline as Layer 1.
+	var signals []Signal
+	if a.patternScanner != nil && len(runResult.Stdout) > 0 {
+		patternSignals := a.patternScanner.ScanOutput(runResult.Stdout, patternScanMaxBytes)
+		if len(patternSignals) > 0 {
+			signals = append(signals, patternSignals...)
+			log.Printf("[patterns] %s: %d pattern matches detected", decision.Tool, len(patternSignals))
+		}
+	}
+
 	// ── 5a. Layer 1: Intelligence signal analysis ─────────────────────
 	// Runs on every tool completion (cheap tier). Detects signals that
 	// structural parsers missed — source exposure, auth surfaces, etc.
 	// Replaces the conditional llm_review system with always-on analysis.
-	signals, sigErr := a.analyzeOutputSignals(ctx, manifest, runResult, findings)
+	llmSignals, sigErr := a.analyzeOutputSignals(ctx, manifest, runResult, findings)
 	if sigErr != nil {
 		log.Printf("[intelligence] Signal analysis failed for %s: %v", decision.Tool, sigErr)
-	} else if len(signals) > 0 {
-		logSignals(decision.Tool, signals)
+	} else if len(llmSignals) > 0 {
+		logSignals(decision.Tool, llmSignals)
+		signals = append(signals, llmSignals...)
+	}
+
+	// Emit combined signals (pattern + LLM) and convert to findings.
+	if len(signals) > 0 {
 		signalFindings := signalsToFindings(sessionID, decision.Tool, signals)
 		findings = append(findings, signalFindings...)
 
@@ -305,6 +323,24 @@ func (a *Agent) executeWithDecision(
 	inserted, err := a.store.SaveFindings(sessionID, findings)
 	if err != nil {
 		log.Printf("[agent] Failed to save findings: %v", err)
+	}
+
+	// ── 5c. Entity synthesis (TLS endpoints + backward edges) ────────
+	// Derives tls_endpoint entities from HTTPS services and subdomain
+	// entities from PTR records, URL hostnames, and JS-referenced hosts.
+	if len(findings) > 0 {
+		existingSubs, existingTLS := a.loadExistingEntitySets(sessionID)
+		synthetic := synthesizeEntities(sessionID, decision.Tool, findings, existingSubs, existingTLS, agentCtx.Target)
+		if len(synthetic) > 0 {
+			synthInserted, synthErr := a.store.SaveFindings(sessionID, synthetic)
+			if synthErr != nil {
+				log.Printf("[agent] Failed to save synthetic entities: %v", synthErr)
+			} else {
+				inserted += synthInserted
+			}
+			// Include synthetic findings in tree ingestion below.
+			findings = append(findings, synthetic...)
+		}
 	}
 
 	// Ingest findings into the recon tree (hierarchical overlay).

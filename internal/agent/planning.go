@@ -477,10 +477,50 @@ func buildPlanPrompt(session *store.Session, targetType string, entityCounts map
 - Each step must have a clear phase name, expected output, and dependencies.
 - Prefer compound tools (subscope, webscope) over calling individual tools separately.
 - Set focus_targets to narrow scope when the objective targets specific subdomains, services, or endpoints. Don't scan everything if the objective says "find vulns on the API."
-- Order matters: enumeration before analysis, analysis before exploitation.
-- For domain targets: subdomain enum → DNS/IP resolution → HTTP probing → content analysis → vulnerability scanning is the standard flow. Compress steps that compound tools handle together.
-- For URL targets: skip domain enumeration, start with content analysis.
-- For CIDR targets: skip domain enumeration, start with host/port discovery.
+
+PIPELINE STAGES (follow this order — each stage feeds the next):
+  1. SEED: Passive enumeration + OSINT (subfinder, subscope) → domain, subdomain
+  2. SUBDOMAIN: DNS resolution + web probing (dnsx, httpx) → ip, endpoint
+  3. IP/HOST: Port scanning + service detection (nmap, naabu) → port, service
+  4. SERVICE: Version fingerprinting + CVE matching (nmap, nuclei) → technology, vulnerability
+  5. TLS: Certificate parsing + SAN extraction (nmap --script ssl-cert) → tls_endpoint, subdomain (backward edge)
+  6. WEB RECON: Crawling + JS analysis + content discovery (katana, ffuf, jsrecon) → endpoint, parameter, secret
+  7. WEB VULN: Template scanning + injection testing (nuclei, ffuf) → vulnerability
+  8. CLOUD/SUPPLY: Repo scanning + dependency audit (trufflehog, semgrep, pip-audit) → secret, vulnerability
+
+BACKWARD EDGES (cycles that feed new assets to earlier stages):
+  - PTR records (stage 3) → new subdomains (stage 2)
+  - TLS SANs (stage 5) → new subdomains (stage 2) or IPs (stage 3)
+  - JS-referenced hosts (stage 6) → new subdomains (stage 2)
+
+`)
+
+	// Add mode-specific planning guidance.
+	switch session.Mode {
+	case "recon":
+		sb.WriteString(`MODE GUIDANCE (recon): Plan for COMPREHENSIVE coverage.
+- Include all pipeline stages. Breadth before depth.
+- Ensure backward edges are processed (TLS SAN → subdomain resolution, PTR → subdomain).
+- Use standard/full presets — cover all targets.
+`)
+	case "bounty":
+		sb.WriteString(`MODE GUIDANCE (bounty): Plan for HIGH-IMPACT vulnerability discovery.
+- Full subdomain + endpoint enumeration first.
+- Then focused vulnerability scanning on interesting targets.
+- Every finding must be validated — theoretical vulns don't pay out.
+`)
+	case "pentest":
+		sb.WriteString(`MODE GUIDANCE (pentest): Plan for DEMONSTRATED ACCESS.
+- Enumeration supports exploitation — don't stop at discovery.
+- Chain: version → CVE → exploit → access verification.
+- Include credential checking and default auth probes.
+`)
+	}
+
+	sb.WriteString(`
+- For domain targets: follow pipeline stages 1→2→3→4→5→6→7 in order.
+- For URL targets: skip stages 1-3, start at stage 6 (web recon).
+- For CIDR targets: skip stages 1-2, start at stage 3 (host/port discovery).
 
 Respond ONLY as JSON matching this schema:
 {
@@ -533,6 +573,9 @@ func buildRevisionPrompt(session *store.Session, plan *Plan, entityCounts map[st
 1. Should any remaining steps be reordered based on new findings?
 2. Should focus_targets be narrowed or expanded?
 3. Should new steps be added (e.g., a finding suggests a new attack surface)?
+   - BACKWARD EDGES: If new subdomains were discovered via PTR/TLS SANs/JS,
+     add steps to resolve and probe them (feed back to pipeline stage 2).
+   - TLS: If HTTPS services were found but TLS analysis hasn't run, add it.
 4. Should any remaining steps be skipped (objective partially met)?
 5. Is the objective fully met? (Set all remaining steps to "skipped" if so.)
 

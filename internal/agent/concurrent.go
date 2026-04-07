@@ -173,6 +173,21 @@ func (a *Agent) executeSingleTool(
 		log.Printf("[agent] Failed to save findings for %s: %v", decision.Tool, err)
 	}
 
+	// Entity synthesis: derive tls_endpoint and backward-edge subdomain entities.
+	if len(findings) > 0 {
+		existingSubs, existingTLS := a.loadExistingEntitySets(sessionID)
+		synthetic := synthesizeEntities(sessionID, decision.Tool, findings, existingSubs, existingTLS, agentCtx.Target)
+		if len(synthetic) > 0 {
+			synthInserted, synthErr := a.store.SaveFindings(sessionID, synthetic)
+			if synthErr != nil {
+				log.Printf("[agent] Failed to save synthetic entities for %s: %v", decision.Tool, synthErr)
+			} else {
+				inserted += synthInserted
+			}
+			findings = append(findings, synthetic...)
+		}
+	}
+
 	runID := a.saveToolRun(sessionID, decision, result, inserted)
 	if err := a.store.SaveRawOutput(runID, result.Stdout, result.Stderr); err != nil {
 		log.Printf("[agent] Failed to save raw output for %s: %v", decision.Tool, err)

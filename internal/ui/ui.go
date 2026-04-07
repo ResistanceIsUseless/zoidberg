@@ -1803,6 +1803,8 @@ func nodeTypeColor(nodeType string) lipgloss.Color {
 		return colorSeafoam
 	case "technology":
 		return colorPurple
+	case "tls_endpoint":
+		return colorSeafoam
 	case "url", "endpoint":
 		return colorSand
 	case "vulnerability":

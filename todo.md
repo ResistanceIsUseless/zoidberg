@@ -364,5 +364,195 @@ Entrypoints (main.go, gateway.go)
            ├── checkAndSpawnHostAgents() → per-host sub-agents
            │   └── SubAgent (broad toolset, target=host IP, full recon)
            ├── monitorFindings() → findings bus, budget enforcement
-           └── TaskRegistry → CRUD lifecycle for all agents
+            └── TaskRegistry → CRUD lifecycle for all agents
 ```
+
+### Recon/Quick Mode Pipeline Rework — Complete
+
+Goal: Align both recon ("turtle") and quick ("rabbit") modes with the 9-stage cyclical pipeline defined in `docs/pipeline.yaml`.
+
+- [x] **Full audit** of pipeline.yaml vs codebase — identified gaps in tools, entity types, enrichment techniques, and cycle handling
+- [x] **Comprehensive enrichment_map in config.yaml** — covers all 8 actionable pipeline stages with ~40 techniques across 14 entity types (domain, subdomain, ip, cidr, service, tls_endpoint, endpoint, url, parameter, source_file, dependency, vulnerability, secret). Each technique has tools, description, ai_review tier, and requires_enrichment gates.
+- [x] **Updated priority chains in decider.go** — all 6 chain sets now include `tls_endpoint`, follow pipeline stage ordering, use consistent entity type names
+- [x] **ShouldSkipTechnique() quick whitelist** — updated in `planning.go` to match enrichment map technique names
+- [x] **modeStrategy() recon mode** — full pipeline description with backward edges (PTR → subdomain, TLS SAN → subdomain, JS hosts → subdomain)
+- [x] **quickModeDirective()** — signal-driven "rabbit" philosophy: same pipeline stages but drill into anomalies, stop early on confirmed findings
+- [x] **Entity synthesis engine** — `synthesis.go` with `synthesizeEntities()`:
+  - TLS endpoint synthesis: HTTPS services (443:https, 993:imaps, etc.) and HTTPS endpoint URLs automatically create `tls_endpoint` entities
+  - Backward edge detection: PTR hostnames, URL-referenced hosts, and JS-discovered hosts automatically create `subdomain` entities (filtered by root domain match)
+  - Dedup against existing entities in DB
+- [x] **Wired into all 3 save paths** — main agent (`iteration.go`), concurrent execution (`concurrent.go`), sub-agents (`subagent.go`)
+- [x] **IngestFindingsToTree tls_endpoint support** — `recontree.go` handles `tls_endpoint` nodes, attaches under port or IP parent
+- [x] **UI color for tls_endpoint** — seafoam green in terminal recon tree display
+- [x] **Pipeline-aware plan generation** — `buildPlanPrompt()` now includes full 8-stage pipeline description, backward edge awareness, and mode-specific planning guidance (recon/bounty/pentest)
+- [x] **Pipeline-aware plan revision** — `buildRevisionPrompt()` prompts LLM to check for backward edges and missing TLS analysis steps
+- [x] **28 new tests** — 11 synthesis integration tests + 17 helper function tests (isTLSService, extractRootDomain, isSubdomainCandidate, parseServiceValue, extractHostPort)
+- [x] Build clean, all tests pass, binary rebuilt
+
+**Files created:**
+- `internal/agent/synthesis.go` — Entity synthesis engine (TLS endpoints + backward edges)
+- `internal/agent/synthesis_test.go` — 28 tests
+
+**Files modified:**
+- `config.yaml` — Full enrichment_map (~150 lines)
+- `internal/agent/decider.go` — Priority chains (6 chain maps)
+- `internal/agent/planning.go` — Quick whitelist, plan prompts (pipeline stages + backward edges)
+- `internal/agent/context.go` — modeStrategy(), quickModeDirective()
+- `internal/agent/iteration.go` — Entity synthesis hook
+- `internal/agent/concurrent.go` — Entity synthesis hook
+- `internal/agent/subagent.go` — Entity synthesis hook
+- `internal/store/recontree.go` — tls_endpoint ingestion
+- `internal/ui/ui.go` — tls_endpoint color
+
+### Curated Port List Integration — Complete
+
+- [x] **nmap.yaml — "interesting" preset** — curated ~100 ports covering RDP, SMB, LDAP, Redis, etcd, Kubernetes, VNC, WinRM, management consoles, web servers, caches. Uses explicit `-p` list instead of `--top-ports`
+- [x] **nmap.yaml — "http" preset** — all HTTP/HTTPS ports: standard web, app servers (Tomcat, WebLogic, JBoss), API gateways, management UIs, Kubernetes API, proxies. Use before httpx probing
+- [x] **naabu.yaml — "interesting" preset** — same curated port list as nmap, high-rate scan
+- [x] **naabu.yaml — "web" preset replaced** — old 9-port list (`80,443,8080,8443,8000,8888,3000,5000,9090`) replaced with comprehensive HTTP services list (~60 ports)
+- [x] **httpx.yaml — "web_ports" preset** — uses `-ports` flag to probe a domain/IP across all curated HTTP ports; discovers web services on non-standard ports without needing prior port scan
+- [x] **portScanStrategy() updated** — both pre-discovery and post-discovery guidance now includes "TARGETED PORT PRESETS" section recommending `interesting`/`web`/`http`/`web_ports` presets with mode-specific advice (quick: use "interesting" instead of top-1000; recon: use "interesting" first, then "standard" to catch stragglers)
+- [x] Build clean, all tests pass
+
+**Port list sources:**
+- ALL Interesting Services (~100 ports): SSH, HTTP, SMB, LDAP, IPMI, CUPS, RDP, Redis, etcd, K8s, VNC, WinRM, management consoles, web servers, memcached
+- HTTP Services (~60 ports): subset of above focused on ports likely to serve HTTP/HTTPS content
+
+### Custom Wordlist Support — Complete
+
+- [x] **`WordlistConfig` structs in config.go** — `WordlistConfig` (BasePath, Categories map), `WordlistCategory` (Description, Default, Lists), `WordlistEntry` (Name, Path, Description)
+- [x] **`ResolveWordlistPath()` method** — resolves category names, "category:name" pairs, absolute paths, relative paths, and name-search across all categories
+- [x] **`defaultWordlistCategories()`** — 7 built-in categories (content, files, dns, params, vhosts, passwords, api) with SecLists-relative paths and LLM-friendly descriptions
+- [x] **`applyDefaults()` updated** — BasePath defaults to `$SECLISTS_PATH` env var or `/usr/share/seclists`; categories default to `defaultWordlistCategories()`
+- [x] **Runner wordlist integration** — `SetWordlistConfig()`, `resolveWordlistVar()`, `resolveWordlists()` (handles both `{wordlist}` and auto-populates `{wordlist_flag}` for tools like dnsx)
+- [x] **Wordlist resolution wired into both `Run()` and `RunWithStdin()`** — after preset resolution, before variable validation
+- [x] **`RunDirect()`/`RunWithStdinDirect()` propagate `wordlistCfg`** to temporary runners
+- [x] **`SECLISTS_PATH` added to `safeEnvKeys`**
+- [x] **main.go wired** — `runner.SetWordlistConfig(&cfg.Tools.Wordlists)` after limiter setup
+- [x] **ffuf.yaml rewritten** — command template uses `{wordlist}` (no hardcoded default); all presets use `params.wordlist` with category references (e.g. `"content:common"`, `"files:raft-medium-files"`); added `api` and `quickhits` presets
+- [x] **dnsx.yaml refactored** — command template uses `{wordlist_flag}`; brute preset uses `params.wordlist: "dns:subdomains-5k"` instead of hardcoded path in flags
+- [x] **`buildWordlistCatalog()` function** — renders compact LLM-friendly catalog of all wordlists grouped by category with descriptions and usage examples
+- [x] **Wordlist catalog populated in agent** — `buildWordlistCatalog(&config.Tools.Wordlists)` called after `ContextBuilder.Build()` in both `agent.go` and `coordinator.go`
+- [x] **Wordlist catalog injected into `FormatToolSelect()` prompt** — appears after port scanning strategy, before "Findings so far"
+- [x] **Wordlist usage instructions in LLM prompt** — instruction block includes `category:name` reference format guidance
+- [x] **config.yaml wordlists section** — documented example under `tools:` showing `base_path` override and custom list addition
+- [x] Build clean, all tests pass
+
+**Files modified:**
+- `internal/config/config.go` — WordlistConfig/Category/Entry structs, ResolveWordlistPath(), defaultWordlistCategories(), applyDefaults()
+- `internal/tools/runner.go` — wordlistCfg field, SetWordlistConfig(), resolveWordlistVar(), resolveWordlists(), SECLISTS_PATH in safeEnvKeys
+- `internal/agent/context.go` — WordlistCatalog field on AgentContext, buildWordlistCatalog(), FormatToolSelect() catalog injection + instruction
+- `internal/agent/agent.go` — WordlistCatalog populated after Build()
+- `internal/agent/coordinator.go` — WordlistCatalog populated after Build()
+- `cmd/zoidberg/main.go` — runner.SetWordlistConfig() call
+- `tools/ffuf.yaml` — rewritten with params.wordlist category refs
+- `tools/dnsx.yaml` — refactored to use params.wordlist + {wordlist_flag}
+- `config.yaml` — wordlists section with commented examples
+
+### Bundled Wordlists + Pattern Scanner Integration — Complete
+
+Goal: Full integration of user's personal security wordlists and regex patterns into Zoidberg, plus recommended community wordlists from GitHub.
+
+#### Wordlist Downloads — Complete
+
+- [x] **4 user custom files** downloaded to `tools/wordlists/`:
+  - `api.txt` (793 lines) — API paths
+  - `defaultPaths.txt` (2640 lines) — web paths
+  - `newInteresting.txt` (11 lines) — high-value paths
+  - `regex.txt` (2285 lines) — detection regex patterns
+- [x] **6 community wordlists** downloaded to `tools/wordlists/`:
+  - `n0kovo-subdomains-small.txt` (200k lines) — SSL cert-derived DNS, fast
+  - `n0kovo-subdomains-medium.txt` (500k lines) — SSL cert-derived DNS, standard
+  - `assetnote-best-dns.txt` (9.5M lines) — BigQuery-derived DNS, exhaustive
+  - `assetnote-httparchive-dirs.txt` (702k lines) — real directory paths from HTTP Archive
+  - `boom-fuzz.txt` (5366 lines) — curated dangerous/sensitive file paths
+  - `assetnote-api-routes.txt` (365k lines) — real API routes from HTTP Archive
+
+#### Bundled Wordlist Path Resolution — Complete
+
+- [x] **`BundledDir` field on `WordlistConfig`** — set automatically from `Tools.Dir + "/wordlists/"` in `applyDefaults()`
+- [x] **`absPath()` updated** — paths prefixed with `"bundled:"` resolve against `BundledDir` instead of `BasePath` (SecLists root)
+- [x] **9 bundled wordlists registered** in `defaultWordlistCategories()`:
+  - `content` category: +4 entries (custom-paths, custom-interesting, assetnote-dirs, fuzz-dangerous)
+  - `dns` category: +3 entries (n0kovo-200k, n0kovo-500k, assetnote-best-dns)
+  - `api` category: +2 entries (custom-api, assetnote-api-routes)
+
+#### Pattern Scanner — Complete
+
+- [x] **`internal/agent/patterns.go` created** — `PatternScanner` with 17 curated regex categories:
+  - private_keys, jwt_tokens, aws_keys, github_tokens, stripe_keys, google_keys, slack_tokens
+  - webhook_urls, url_credentials, jdbc_strings, aws_infrastructure, firebase_config
+  - serialization_markers, error_messages, dangerous_functions, tech_fingerprints, generic_secrets
+- [x] **Vendor pattern loader** — loads additional patterns from `regex.txt` at startup with noise filtering
+  - `isVendorAPIKeyPattern()`, `isCredEnvVarPattern()`, `isNamedCredentialPattern()` classifiers
+  - `isTooGeneric()` filters ~17 known noisy patterns (bare `secret.+`, `token.+`, generic UUID, etc.)
+  - `isCoveredByCurated()` prevents duplicate detection from overlapping curated patterns
+- [x] **Thread-safe singleton** via `sync.Once` (`GetPatternScanner(toolsDir)`)
+- [x] **`ScanOutput()`** — limits to 512KB, caps at 5 matches per category, dedupes values within category
+- [x] **Produces `[]Signal`** compatible with existing intelligence pipeline
+
+#### Pattern Scanner Wired Into Execution — Complete
+
+- [x] **`iteration.go`** — pattern scanner runs as step 5a0 before LLM signal analysis (5a), signals merged
+- [x] **`subagent.go`** — pattern scanner runs before LLM analysis, signals merged with LLM signals
+- [x] **`agent.go`** — `patternScanner *PatternScanner` field, initialized in `NewAgent()` via `GetPatternScanner(cfg.Tools.Dir)`
+
+#### Tests — Complete
+
+- [x] **`internal/agent/patterns_test.go` created** — 20 tests:
+  - Detection: private keys, JWT, AWS keys, GitHub tokens, Stripe keys, Google keys, Slack tokens, AWS infrastructure, error messages, serialization markers, Firebase config, JDBC strings, URL credentials, webhook URLs, multiple secret types
+  - Behavioral: empty output, maxBytes limiting, per-category match capping, dedup, no false positives on clean nmap output
+- [x] All 20 tests pass, build clean
+
+#### Housekeeping — Complete
+
+- [x] **`.gitignore` updated** — large community wordlists excluded (`assetnote-*.txt`, `n0kovo-*.txt`, `boom-fuzz.txt`); user's custom files (api.txt, defaultPaths.txt, newInteresting.txt, regex.txt) remain tracked
+
+**Files created:**
+- `internal/agent/patterns.go` — Pattern scanner (singleton, 17 curated categories, regex.txt vendor loader, ScanOutput)
+- `internal/agent/patterns_test.go` — 20 tests
+- `tools/wordlists/api.txt`, `defaultPaths.txt`, `newInteresting.txt`, `regex.txt` — User custom files
+- `tools/wordlists/n0kovo-subdomains-small.txt`, `n0kovo-subdomains-medium.txt`, `assetnote-best-dns.txt`, `assetnote-httparchive-dirs.txt`, `boom-fuzz.txt`, `assetnote-api-routes.txt` — Community wordlists
+
+**Files modified:**
+- `internal/config/config.go` — BundledDir field, absPath() bundled: prefix, applyDefaults() BundledDir, defaultWordlistCategories() +9 entries
+- `internal/agent/agent.go` — patternScanner field + init in NewAgent()
+- `internal/agent/iteration.go` — Pattern scanner step 5a0, signal merging
+- `internal/agent/subagent.go` — Pattern scanner pre-filter, signal merging
+- `.gitignore` — Large community wordlist exclusions
+
+### LLM Profile Enhancement (Pattern Scanner Awareness) — Complete
+
+Goal: Enhance all LLM intelligence profiles to be aware of the regex-based pattern scanner, so the LLM focuses on what it uniquely contributes (contextual analysis, obfuscated secrets, cross-correlation) instead of duplicating deterministic regex matches.
+
+#### Layer 1 Output Profiles (config.yaml) — Enhanced
+
+- [x] **web_crawl** — Added scanner-awareness NOTE, +4 examples (credential query params, secret-bearing file paths, Firebase config paths, archived .env snapshots), +2 priorities (config file credentials, cloud config endpoints)
+- [x] **http_response** — Added scanner-awareness NOTE, +6 examples (JS config objects, base64 config blobs, Set-Cookie weak attributes, connection strings in errors, HTML comments with debug creds, Sentry DSN/analytics API keys), +3 priorities (JS config secrets, base64 blobs, connection strings)
+- [x] **port_scan** — Added scanner-awareness NOTE, +5 examples (nmap script output, service banner details, RDP/VNC/SSH combo, K8s/etcd/Docker ports, IPMI/BMC), +3 priorities (container orchestration, BMC, anonymous FTP/SNMP)
+- [x] **vuln_scan** — Added scanner-awareness NOTE, +3 examples (nuclei .env correlation, deserialization+serialization markers, multi-info-disclosure stack reveal), +2 priorities (deserialization matching, combined info disclosure)
+- [x] **source_analysis** — Added scanner-awareness NOTE, +6 examples (concatenated secrets, commented-out creds, git history secrets, admin/role bypass, SSRF-prone code, race conditions), +3 priorities (concatenated secrets, auth bypass logic, SSRF paths)
+- [x] **fuzz** — Added scanner-awareness NOTE, +5 examples (config/env files, backup archives, API docs, phpinfo, content-length baselines), +3 priorities (env/config files, API docs, phpinfo/server-status)
+
+#### Layer 2 Analysis Profiles (config.go defaults) — Enhanced
+
+- [x] **infrastructure** — Added scanner-awareness NOTE referencing AWS infrastructure/Firebase/tech fingerprint detection, +2 examples (S3+CloudFront correlation, Firebase Firestore rule check), +1 priority (cloud resource misconfiguration)
+- [x] **attack_surface** — Added scanner-awareness NOTE, +2 examples (AWS key + S3 correlation, JDBC string in error = new target), +1 priority (scanner-detected secrets + API endpoints)
+- [x] **vulnerability** — Added scanner-awareness NOTE referencing serialization markers/error detection, +2 examples (Java serialization + deserialization endpoint, SQL error correlation), +1 priority (deserialization + scanner format match)
+- [x] **secrets** — Rewrote guidance with detailed scanner coverage list (17 categories + 700+ vendor patterns), 4-point focus framework (validation, correlation, obfuscated, scope), +4 examples (Slack webhook structure, vendor key prioritization, base64 blobs, JS concatenation), +2 priorities (obfuscated secrets, scanner-service correlation)
+- [x] **source_analysis** — Added scanner-awareness NOTE, +3 examples (dangerous function tracing, PHP serialization correlation, config template vs deployed), +2 priorities (dangerous functions at endpoints, deserialization with user input)
+
+#### Verification — Complete
+
+- [x] Build compiles clean (`go build -buildvcs=false ./...`)
+- [x] All agent tests pass (20 pattern scanner + all other agent tests)
+- [x] All config tests pass
+
+**Files modified:**
+- `config.yaml` — All 6 Layer 1 output profiles enhanced (web_crawl, http_response, port_scan, vuln_scan, source_analysis, fuzz)
+- `internal/config/config.go` — All 5 Layer 2 analysis profiles enhanced (infrastructure, attack_surface, vulnerability, secrets, source_analysis)
+
+### Deferred / Future Enhancements
+
+- [x] ~~Enhance LLM output profiles in config.yaml with regex-derived examples (so LLM catches variants regexes miss)~~ — DONE
+- [ ] Write queue if SQLite contention observed (conditional on real-world load)

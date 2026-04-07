@@ -1,0 +1,363 @@
+# Attack Surface Monitoring Pipeline
+# Cyclical graph model — stages can feed backward into earlier stages
+# when new assets are discovered (e.g., cert SANs → new subdomains).
+
+config:
+  # Global controls to prevent infinite loops and scope drift
+  max_iterations: 5            # Hard cap on full pipeline passes
+  dedup_strategy: seen_set     # Track processed assets per type
+  scope:
+    in_scope_domains: []       # Populate per engagement
+    in_scope_asn: []
+    in_scope_cidr: []
+    scope_filter_on_cycle: true  # Re-validate scope on every loopback
+  finding_sink: defectdojo     # Where findings go (separate from pipeline data)
+  data_store: neo4j            # Graph DB recommended for cyclical asset relationships
+
+stages:
+
+  # ─────────────────────────────────────────────────────────────
+  - id: seed
+    name: Seed / OSINT
+    inputs:
+      - root_domains
+      - org_name
+      - known_cidr
+      - asn
+    actions:
+      - passive_dns
+      - cert_transparency_search
+      - google_dorking
+      - github_code_search
+      - breach_data_lookup
+      - whois_rdap
+      - asn_enumeration
+    tools:
+      - theHarvester
+      - subfinder        # passive sources
+      - amass            # intel mode
+      - assetfinder
+      - crt.sh
+      - censys
+      - shodan
+      - securitytrails
+      - postleaks
+      - trufflehog       # github
+      - dehashed
+      - bgp.he.net
+    outputs:
+      - subdomains
+      - ip_ranges
+      - asns
+      - emails
+      - exposed_repos
+    findings:
+      - leaked_credentials
+      - secrets_in_public_code
+      - breach_exposure
+      - typosquat_domains
+    feeds_into:
+      - subdomain
+      - ip_host
+
+  # ─────────────────────────────────────────────────────────────
+  - id: subdomain
+    name: Subdomain Resolution & Enumeration
+    inputs:
+      - subdomains       # from seed, tls, web_recon, web_vuln (cyclical)
+    actions:
+      - active_resolution
+      - permutation_bruteforce
+      - wildcard_detection
+      - takeover_check
+    tools:
+      - dnsx
+      - puredns
+      - alterx
+      - shuffledns
+      - massdns
+      - subzy
+      - nuclei           # takeover templates
+    outputs:
+      - resolved_ips
+      - cname_chains
+      - live_hostnames
+    findings:
+      - dangling_cname_takeover
+      - wildcard_misconfig
+      - internal_hostname_leak
+    feeds_into:
+      - ip_host
+      - web_recon
+
+  # ─────────────────────────────────────────────────────────────
+  - id: ip_host
+    name: IP / Host Discovery
+    inputs:
+      - resolved_ips     # from subdomain, tls, service (reverse DNS cycles)
+      - ip_ranges
+    actions:
+      - port_scan
+      - service_detection
+      - os_fingerprint
+      - reverse_dns      # ← cyclical: PTR records can reveal new hostnames
+      - scope_validation
+    tools:
+      - naabu
+      - masscan
+      - nmap             # -sV -sC
+      - rustscan
+      - shodan           # passive alternative
+      - censys
+    outputs:
+      - open_ports
+      - service_banners
+      - ptr_records      # feeds back to subdomain
+    findings:
+      - unexpected_exposed_service   # RDP, SMB, DBs, k8s API, redis, elastic
+      - shadow_it
+      - out_of_scope_asset
+    feeds_into:
+      - service
+      - subdomain        # ← CYCLE: PTR records → new hostnames
+
+  # ─────────────────────────────────────────────────────────────
+  - id: service
+    name: Service Enumeration
+    inputs:
+      - open_ports_with_protocol
+    actions:
+      - version_fingerprint
+      - protocol_specific_enum   # SMB, SSH, FTP, SNMP, RDP, DBs
+      - default_cred_check
+      - cve_matching
+    tools:
+      - nmap             # NSE scripts
+      - nuclei           # network templates
+      - enum4linux-ng
+      - netexec          # formerly crackmapexec
+      - searchsploit
+    outputs:
+      - software_versions
+      - auth_mechanisms
+      - additional_hostnames     # SMB/LDAP enum often reveals these
+    findings:
+      - known_cve
+      - default_credentials
+      - anonymous_access
+      - missing_auth
+      - deprecated_protocol
+    feeds_into:
+      - tls              # if service is TLS-wrapped
+      - web_recon        # if HTTP/S
+      - subdomain        # ← CYCLE: SMB/LDAP can leak hostnames
+
+  # ─────────────────────────────────────────────────────────────
+  - id: tls
+    name: TLS / Certificate Analysis
+    # Broken out as its own stage because certs are a major cycle source
+    inputs:
+      - tls_endpoints    # from service, web_recon
+    actions:
+      - cert_parse
+      - san_extraction          # ← cyclical goldmine
+      - chain_validation
+      - cipher_audit
+      - ct_log_correlation
+    tools:
+      - testssl.sh
+      - sslyze
+      - openssl
+      - tlsx             # projectdiscovery
+    outputs:
+      - cert_metadata
+      - san_hostnames    # feeds back to subdomain
+      - issuer_chain
+    findings:
+      - expired_cert
+      - weak_cipher
+      - deprecated_tls_version
+      - self_signed_in_prod
+      - mismatched_cn
+    feeds_into:
+      - subdomain        # ← CYCLE: SANs → new subdomains
+      - ip_host          # ← CYCLE: cert IPs in SAN
+
+  # ─────────────────────────────────────────────────────────────
+  - id: web_recon
+    name: Web Reconnaissance
+    inputs:
+      - http_endpoints
+    actions:
+      - http_probe
+      - tech_fingerprint
+      - content_discovery
+      - crawling
+      - js_analysis             # ← cyclical: JS often references new hosts
+      - param_discovery
+      - screenshot
+      - api_discovery
+    tools:
+      - httpx
+      - katana
+      - hakrawler
+      - gau
+      - waybackurls
+      - gospider
+      - feroxbuster
+      - ffuf
+      - gowitness
+      - webanalyze
+      - linkfinder
+      - getJS
+      - kiterunner       # APIs
+      - arjun            # params
+    outputs:
+      - live_urls
+      - tech_stack
+      - endpoints
+      - js_referenced_hosts     # feeds back to subdomain
+      - api_specs
+      - parameters
+    findings:
+      - exposed_admin_panel
+      - directory_listing
+      - debug_endpoint
+      - swagger_graphql_introspection
+      - secrets_in_js
+      - exposed_dotgit_or_dotenv
+      - default_install_page
+    feeds_into:
+      - web_vuln
+      - subdomain        # ← CYCLE: hosts referenced in JS, redirects, links
+      - tls              # newly discovered HTTPS endpoints
+
+  # ─────────────────────────────────────────────────────────────
+  - id: web_vuln
+    name: Web Vulnerability Scanning
+    inputs:
+      - urls_with_params
+    actions:
+      - template_scan
+      - header_cookie_audit
+      - cors_csp_check
+      - auth_session_check
+      - safe_injection_probes
+      - ssrf_check
+    tools:
+      - nuclei           # full template set
+      - nikto
+      - wapiti
+      - zap              # baseline/active
+      - dalfox           # XSS
+      - sqlmap           # scope-gated
+      - corsy
+    outputs:
+      - vulnerability_findings
+      - redirect_chains         # can reveal new hosts
+    findings:
+      - owasp_top_10
+      - security_misconfig
+      - info_disclosure
+      - missing_security_headers
+    feeds_into:
+      - triage
+      - subdomain        # ← CYCLE: redirects/SSRF responses reveal new hosts
+
+  # ─────────────────────────────────────────────────────────────
+  - id: cloud_supply_chain
+    name: Cloud & Supply Chain
+    inputs:
+      - org_name
+      - domains
+      - repos
+      - container_images
+    actions:
+      - bucket_discovery
+      - registry_scan
+      - sbom_generation
+      - dependency_scan
+      - typosquat_check
+    tools:
+      - cloud_enum
+      - s3scanner
+      - trufflehog
+      - gitleaks
+      - trivy
+      - grype
+      - syft
+      - dependency-track
+      - dnstwist
+    outputs:
+      - public_buckets
+      - sboms
+      - dependency_graph
+    findings:
+      - public_cloud_storage
+      - leaked_cloud_keys
+      - vulnerable_dependency
+      - malicious_package
+      - typosquat
+    feeds_into:
+      - triage
+      - seed             # ← CYCLE: leaked keys may reveal new infra/orgs
+
+  # ─────────────────────────────────────────────────────────────
+  - id: triage
+    name: Triage & Reporting
+    # Terminal stage — findings only, no further pipeline cycles
+    inputs:
+      - all_findings
+    actions:
+      - dedup
+      - severity_score          # CVSS + EPSS + KEV
+      - asset_ownership_mapping
+      - ticket_creation
+      - sla_tracking
+    tools:
+      - defectdojo
+      - faraday
+      - jira              # or servicenow
+      - epss_feed
+      - cisa_kev_catalog
+    outputs:
+      - tickets
+      - dashboards
+      - metrics
+    feeds_into: []       # terminal
+
+# ─────────────────────────────────────────────────────────────
+# Cycle summary — explicit list of backward edges for orchestrator
+cycles:
+  - from: ip_host
+    to: subdomain
+    trigger: new_ptr_record
+    reason: Reverse DNS reveals hostnames not in passive sources
+  - from: tls
+    to: subdomain
+    trigger: new_san_hostname
+    reason: Cert SANs frequently expose internal/related hostnames
+  - from: tls
+    to: ip_host
+    trigger: san_contains_ip
+    reason: Some certs are issued to IPs
+  - from: web_recon
+    to: subdomain
+    trigger: new_host_in_js_or_links
+    reason: JS files, redirects, and crawled links reference new hosts
+  - from: web_recon
+    to: tls
+    trigger: new_https_endpoint
+    reason: Newly discovered endpoints need cert analysis
+  - from: web_vuln
+    to: subdomain
+    trigger: redirect_or_ssrf_reveals_host
+    reason: Vuln scan responses can leak internal hostnames
+  - from: service
+    to: subdomain
+    trigger: smb_ldap_hostname_leak
+    reason: SMB/LDAP enumeration exposes Windows hostnames
+  - from: cloud_supply_chain
+    to: seed
+    trigger: leaked_key_reveals_new_org_assets
+    reason: Compromised keys may unlock entirely new infrastructure

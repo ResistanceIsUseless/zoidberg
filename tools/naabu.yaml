@@ -44,10 +44,13 @@ presets:
     flags: "-p - -rate 500 -retries 2"
     description: "All 65535 ports. SLOW — only use after quick/standard found interesting hosts."
 
-  # ── Targeted scans ───────────────────────────────────────────────────
+  # ── Targeted presets (curated port lists) ─────────────────────────────
+  interesting:
+    flags: "-p 22,80,139,389,443,445,623,631,636,999,1080,1880,1098,1099,2379,2443,3128,3389-3398,3443,3632,4001,4443,4848,5001,5002,5443,5800,5836,5900-5910,5985,5986,6002,6379,6782-6784,6739,6443,7001,7002,7071,7443,8000-8010,8080,8081,8118,8443,8444,8500,8888,9001,9060,9090,9093,9099,9100,9443,9901,9999,10000,10250,10255,10256,11211,38801,53281 -rate 1000"
+    description: "Curated ~100 interesting service ports: RDP, SMB, LDAP, Redis, etcd, Kubernetes, VNC, WinRM, management consoles, web servers, caches. Best default for targeted recon."
   web:
-    flags: "-p 80,443,8080,8443,8000,8888,3000,5000,9090 -rate 1000"
-    description: "Common web ports only. Fast check for HTTP services."
+    flags: "-p 80,443,999,1080,1880,1098,1099,2379,2443,3128,3443,3632,4001,4443,4848,5001,5002,5443,5800,5836,5985,5986,6002,6379,6782-6784,6739,6443,7001,7002,7071,7443,8000-8010,8080,8081,8118,8443,8444,8500,8888,9001,9060,9090,9093,9099,9100,9443,9901,9999,10000,10250,10255,10256,38801,53281 -rate 1000"
+    description: "All HTTP/HTTPS ports: standard web, app servers, API gateways, management UIs, Kubernetes API, proxies. Use before httpx probing."
   service:
     flags: "-top-ports 1000 -sV -rate 500"
     description: "Port discovery with service version detection. Slower but more informative."

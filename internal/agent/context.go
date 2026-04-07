@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
 	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
 )
@@ -57,6 +58,9 @@ type AgentContext struct {
 
 	// Recon tree state (hierarchical overlay on findings).
 	ReconTreeSummary string // compact tree view for LLM context (set by sub-agent)
+
+	// Wordlist catalog for LLM-aware wordlist selection (from config).
+	WordlistCatalog string // rendered catalog of available wordlists per category
 }
 
 // PreviousSessionInfo is a compressed representation of a prior session
@@ -455,7 +459,14 @@ You have discovered %d live host(s). From now on:
 - Do NOT re-scan the full subnet/CIDR. The broad sweep is done.
 - PROGRESSION: ping sweep (done) → port scan (live hosts only) → service detection (open ports only) → deep scan (interesting services only)
 STAGE NOW: Use discovered IPs as target. For service detection, add -p with specific port numbers.
-NEVER run a broad subnet scan again — each stage must be narrower than the last.`, ipCount)
+NEVER run a broad subnet scan again — each stage must be narrower than the last.
+
+TARGETED PORT PRESETS (prefer these over top-N scans):
+- naabu/nmap "interesting" preset: ~100 curated high-value ports (RDP, SMB, LDAP, Redis, etcd, K8s, VNC, WinRM, management consoles, web servers, caches)
+- naabu/nmap "web"/"http" preset: all HTTP/HTTPS ports (app servers, API gateways, management UIs, K8s API, proxies) — run BEFORE httpx
+- httpx "web_ports" preset: probes a domain/IP across all curated HTTP ports — discovers web services on non-standard ports
+For quick mode, use "interesting" preset on discovered hosts instead of --top-ports 1000.
+For recon mode, use "interesting" first, then "standard" (top 1000) to catch anything the curated list misses.`, ipCount)
 	}
 
 	return `PORT SCANNING STRATEGY (staged approach — do NOT jump to full scans):
@@ -464,7 +475,14 @@ NEVER run a broad subnet scan again — each stage must be narrower than the las
 3. SERVICE DETECTION: Only on known-open ports — nmap service preset with -p flag listing specific ports
 4. DEEP SCANS: nmap vuln/pentest/full presets — only on hosts with interesting services
 NEVER start with full-port or service-version scans on unknown hosts.
-CRITICAL: Each stage NARROWS the scope. If you discovered 5 hosts from a /24, the next scan targets those 5 IPs, not the /24.`
+CRITICAL: Each stage NARROWS the scope. If you discovered 5 hosts from a /24, the next scan targets those 5 IPs, not the /24.
+
+TARGETED PORT PRESETS (prefer these over top-N scans):
+- naabu/nmap "interesting" preset: ~100 curated high-value ports (RDP, SMB, LDAP, Redis, etcd, K8s, VNC, WinRM, management consoles, web servers, caches)
+- naabu/nmap "web"/"http" preset: all HTTP/HTTPS ports (app servers, API gateways, management UIs, K8s API, proxies) — run BEFORE httpx
+- httpx "web_ports" preset: probes a domain/IP across all curated HTTP ports — discovers web services on non-standard ports
+For quick mode, use "interesting" preset on discovered hosts instead of --top-ports 1000.
+For recon mode, use "interesting" first, then "standard" (top 1000) to catch anything the curated list misses.`
 }
 
 // ── Prompt formatters ──────────────────────────────────────────────────────
@@ -500,6 +518,11 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 	// --- Port scanning strategy (when relevant) ---
 	if portStrategy := portScanStrategy(ac.Mode, ac.EntityCounts); portStrategy != "" {
 		fmt.Fprintf(&b, "%s\n\n", portStrategy)
+	}
+
+	// --- Wordlist catalog (when available) ---
+	if ac.WordlistCatalog != "" {
+		fmt.Fprintf(&b, "%s\n", ac.WordlistCatalog)
 	}
 
 	// --- What we know so far ---
@@ -676,6 +699,7 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 	b.WriteString("- The 'flags' arg passes raw CLI flags to the tool. Only use flags that the specific tool supports.\n")
 	b.WriteString("- Do NOT put nuclei flags (-tags, -severity, -type) on nmap, httpx, curl, or other tools.\n")
 	b.WriteString("- If unsure what flags a tool supports, use a preset instead.\n")
+	b.WriteString("- For tools that accept a 'wordlist' arg, set it to a category:name reference (e.g. 'content:quickhits', 'dns:subdomains-20k'). Use just the category name for its default list.\n")
 	b.WriteString("Respond ONLY as JSON:\n")
 	b.WriteString(`{"tool": "<name>", "args": {"target": "<value>", "preset": "<preset_name>"}, "reason": "<one sentence>"}`)
 	b.WriteString("\n")
@@ -837,6 +861,43 @@ func FormatRawReview(toolName, prompt, rawSample string) string {
 	b.WriteString("\n\nReport findings as JSON array:\n")
 	b.WriteString(`[{"entity_type": "...", "value": "...", "confidence": "high|medium|low", "note": "..."}]`)
 	b.WriteString("\n")
+
+	return b.String()
+}
+
+// ── Wordlist catalog ───────────────────────────────────────────────────────
+
+// buildWordlistCatalog renders a compact, LLM-friendly catalog of all
+// available wordlists grouped by category. The output is injected into the
+// tool-select prompt so the LLM can reference wordlists by "category:name".
+func buildWordlistCatalog(wc *config.WordlistConfig) string {
+	if wc == nil || len(wc.Categories) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString("AVAILABLE WORDLISTS (set the 'wordlist' arg to a category:name reference):\n")
+
+	// Sort categories for deterministic output.
+	catNames := make([]string, 0, len(wc.Categories))
+	for name := range wc.Categories {
+		catNames = append(catNames, name)
+	}
+	sort.Strings(catNames)
+
+	for _, catName := range catNames {
+		cat := wc.Categories[catName]
+		fmt.Fprintf(&b, "  %s — %s", catName, cat.Description)
+		if cat.Default != "" {
+			fmt.Fprintf(&b, " [default: %s]", catName)
+		}
+		b.WriteString("\n")
+		for _, entry := range cat.Lists {
+			fmt.Fprintf(&b, "    %s:%s — %s\n", catName, entry.Name, entry.Description)
+		}
+	}
+	b.WriteString("  Use \"category\" for the default list, or \"category:name\" for a specific one.\n")
+	b.WriteString("  Example: wordlist=content → common.txt, wordlist=dns:subdomains-20k → top 20k subdomains\n")
 
 	return b.String()
 }

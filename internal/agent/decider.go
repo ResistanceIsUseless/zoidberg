@@ -51,37 +51,84 @@ func DetectTargetType(target string) TargetType {
 
 // ── Priority chains ────────────────────────────────────────────────────────
 
-// priorityChains defines the default entity type priority order per target type.
-// Earlier entries represent bigger gaps (should be filled first).
+// priorityChains defines the default (recon mode) entity type priority order.
+// Follows the full ASM pipeline: seed → subdomain → ip_host → service → tls →
+// web_recon → web_vuln → cloud/supply. Earlier entries = bigger gaps.
+// Recon mode: exhaustive coverage, all stages, all backward edges.
 var priorityChains = map[TargetType][]string{
-	TargetDomain: {"domain", "ip", "port", "service", "endpoint", "technology", "vulnerability"},
-	TargetIP:     {"host", "port", "service", "endpoint", "technology", "vulnerability"},
-	TargetURL:    {"endpoint", "javascript_source", "form", "technology", "vulnerability"},
-	TargetRepo:   {"source_file", "dependency", "secret", "vulnerability"},
+	TargetDomain: {
+		"domain",                                                           // Stage 1: Seed/OSINT
+		"subdomain",                                                        // Stage 2: Subdomain resolution
+		"ip",                                                               // Stage 3: IP/Host discovery
+		"port",                                                             // Stage 3: Port scanning
+		"service",                                                          // Stage 4: Service enumeration
+		"tls_endpoint",                                                     // Stage 5: TLS/Certificate analysis
+		"endpoint", "technology", "javascript_source", "form", "parameter", // Stage 6: Web recon
+		"vulnerability",                       // Stage 7: Web vuln scanning
+		"secret", "source_file", "dependency", // Stage 8: Cloud/supply chain
+	},
+	TargetIP: {
+		"ip",                     // Stage 3: IP/Host
+		"port",                   // Stage 3: Ports
+		"service",                // Stage 4: Service enum
+		"tls_endpoint",           // Stage 5: TLS
+		"endpoint", "technology", // Stage 6: Web recon
+		"vulnerability", // Stage 7: Web vuln
+	},
+	TargetURL: {
+		"endpoint",                                             // Stage 6: Web recon (entry point)
+		"technology", "javascript_source", "form", "parameter", // Stage 6: Deep web recon
+		"vulnerability", // Stage 7: Web vuln
+		"secret",        // Stage 8: Secrets
+	},
+	TargetRepo: {"source_file", "dependency", "secret", "vulnerability"},
 }
 
-// pentestChains extends the default chains with post-exploitation entity types
-// relevant to penetration testing engagements.
+// pentestChains extends the recon pipeline with post-exploitation entity types.
+// Follows the same pipeline order but includes credential, misconfiguration,
+// and access_vector types after vulnerability discovery.
 var pentestChains = map[TargetType][]string{
-	TargetDomain: {"domain", "ip", "port", "service", "technology", "vulnerability", "credential", "misconfiguration", "access_vector", "exposure"},
-	TargetIP:     {"host", "port", "service", "technology", "vulnerability", "credential", "misconfiguration", "access_vector"},
-	TargetURL:    {"endpoint", "technology", "vulnerability", "form", "misconfiguration", "credential", "exposure", "access_vector"},
-	TargetRepo:   {"source_file", "dependency", "secret", "vulnerability", "misconfiguration", "credential", "exposure"},
+	TargetDomain: {
+		"domain", "subdomain", "ip", "port", "service", "tls_endpoint",
+		"endpoint", "technology",
+		"vulnerability", "credential", "misconfiguration", "access_vector", "exposure",
+	},
+	TargetIP: {
+		"ip", "port", "service", "tls_endpoint",
+		"endpoint", "technology",
+		"vulnerability", "credential", "misconfiguration", "access_vector",
+	},
+	TargetURL: {
+		"endpoint", "technology", "parameter",
+		"vulnerability", "form", "misconfiguration", "credential", "exposure", "access_vector",
+	},
+	TargetRepo: {"source_file", "dependency", "secret", "vulnerability", "misconfiguration", "credential", "exposure"},
 }
 
-// bountyChains prioritises high-impact finding types that are typical for
-// bug-bounty programmes.
+// bountyChains prioritises high-impact finding types for bug-bounty programmes.
+// Follows the pipeline but biases toward breadth (subdomains, endpoints) before
+// depth (service enum, TLS) since bounty programs reward wide coverage.
 var bountyChains = map[TargetType][]string{
-	TargetDomain: {"domain", "ip", "port", "service", "endpoint", "technology", "vulnerability", "credential", "exposure"},
-	TargetIP:     {"host", "port", "service", "endpoint", "technology", "vulnerability", "credential"},
-	TargetURL:    {"endpoint", "javascript_source", "form", "technology", "vulnerability", "credential", "exposure"},
-	TargetRepo:   {"source_file", "dependency", "secret", "vulnerability", "credential", "exposure"},
+	TargetDomain: {
+		"domain", "subdomain", "ip", "port", "service", "tls_endpoint",
+		"endpoint", "technology", "javascript_source",
+		"vulnerability", "credential", "exposure",
+	},
+	TargetIP: {
+		"ip", "port", "service", "tls_endpoint",
+		"endpoint", "technology",
+		"vulnerability", "credential",
+	},
+	TargetURL: {
+		"endpoint", "javascript_source", "form", "parameter", "technology",
+		"vulnerability", "credential", "exposure",
+	},
+	TargetRepo: {"source_file", "dependency", "secret", "vulnerability", "credential", "exposure"},
 }
 
 // ctfChains are intentionally flat and broad — CTF challenges span arbitrary
-// techniques and aren't strictly ordered. The chain is short so the agent
-// reaches "vulnerability" fast and pivots via the smart LLM analysis prompt
-// rather than mechanically filling every entity type.
+// techniques and aren't strictly ordered. Short chain so the agent reaches
+// "vulnerability" fast and pivots via the smart LLM analysis prompt.
 var ctfChains = map[TargetType][]string{
 	TargetDomain: {"domain", "raw", "endpoint", "credential", "secret", "vulnerability", "exposure"},
 	TargetIP:     {"ip", "raw", "port", "service", "credential", "secret", "vulnerability", "exposure"},
@@ -89,26 +136,25 @@ var ctfChains = map[TargetType][]string{
 	TargetRepo:   {"source_file", "raw", "secret", "credential", "vulnerability", "exposure"},
 }
 
-// quickChains use the same pipeline stages as the full recon chains but with
-// fewer iterations per stage. The LLM is told to follow the most promising
-// signal paths instead of exhaustively enumerating. The full pipeline order
-// ensures no stage is structurally skipped — web_recon feeds into web_vuln,
-// service detection feeds into CVE matching, TLS SANs cycle back to subdomain
-// discovery, etc.
+// quickChains — the "rabbit" approach. Same pipeline stages as recon but the
+// agent is instructed to follow the most promising signal paths instead of
+// exhaustively enumerating. The chain includes all stages so no stage is
+// structurally skipped, but the enrichment depth filter (ShouldSkipTechnique)
+// prunes slow/exhaustive techniques for non-focus entities.
 //
 // Pipeline stages → entity types:
 //
 //	seed          → domain (implicit)
 //	subdomain     → subdomain, ip
 //	ip_host       → ip, port
-//	service       → service, technology
-//	tls           → certificate, technology
-//	web_recon     → endpoint, technology, javascript_source, form, parameter
+//	service       → service
+//	tls           → tls_endpoint (quick: cert parse + SAN only)
+//	web_recon     → endpoint, technology, javascript_source
 //	web_vuln      → vulnerability
-//	cloud/supply  → secret, dependency
+//	secrets       → secret
 var quickChains = map[TargetType][]string{
-	TargetDomain: {"domain", "subdomain", "ip", "port", "service", "endpoint", "technology", "vulnerability", "secret"},
-	TargetIP:     {"ip", "port", "service", "endpoint", "technology", "vulnerability"},
+	TargetDomain: {"domain", "subdomain", "ip", "port", "service", "tls_endpoint", "endpoint", "technology", "vulnerability", "secret"},
+	TargetIP:     {"ip", "port", "service", "tls_endpoint", "endpoint", "technology", "vulnerability"},
 	TargetURL:    {"endpoint", "technology", "javascript_source", "form", "parameter", "vulnerability", "secret"},
 	TargetRepo:   {"source_file", "dependency", "secret", "vulnerability"},
 }

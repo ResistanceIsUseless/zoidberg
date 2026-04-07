@@ -385,6 +385,11 @@ func (s *Store) IngestFindingsToTree(sessionID string, findings []Finding, sourc
 
 		case "vulnerability":
 			s.ingestVulnerability(sessionID, f.Value, sourceTool, f.Metadata)
+
+		case "tls_endpoint":
+			if pid := s.ingestTLSEndpoint(sessionID, f.Value, sourceTool, f.Metadata); pid != 0 {
+				parentsExpanded[pid] = true
+			}
 		}
 	}
 
@@ -457,6 +462,41 @@ func (s *Store) ingestService(sessionID, serviceVal, sourceTool, metadata string
 		return portNode.ID
 	}
 	s.UpsertReconNode(sessionID, "service", serviceVal, nil, sourceTool, meta)
+	return 0
+}
+
+// ingestTLSEndpoint attaches a tls_endpoint (host:port) to a service parent.
+// Returns the parent node ID if attached, 0 otherwise.
+func (s *Store) ingestTLSEndpoint(sessionID, tlsVal, sourceTool, metadata string) int64 {
+	// TLS endpoint values are "host:port" (e.g., "10.0.0.1:443", "example.com:8443").
+	// Try to attach under the service node for that port.
+	parts := strings.SplitN(tlsVal, ":", 2)
+	if len(parts) != 2 {
+		s.UpsertReconNode(sessionID, "tls_endpoint", tlsVal, nil, sourceTool, metadata)
+		return 0
+	}
+	port := parts[1]
+
+	// Look for a service node on the matching port.
+	// Service nodes from ingestService are named by service name (e.g., "https"),
+	// but their parent port node has the port number. Try finding the port node
+	// and then attaching under it — TLS is a property of the port/service.
+	portNode := s.findNodeByTypePrefix(sessionID, "port", port+"/")
+	if portNode != nil {
+		s.UpsertReconNode(sessionID, "tls_endpoint", tlsVal, &portNode.ID, sourceTool, metadata)
+		return portNode.ID
+	}
+
+	// No port node found — try attaching under IP node.
+	host := parts[0]
+	ipNode := s.findNodeByTypeValue(sessionID, "ip", host)
+	if ipNode != nil {
+		s.UpsertReconNode(sessionID, "tls_endpoint", tlsVal, &ipNode.ID, sourceTool, metadata)
+		return ipNode.ID
+	}
+
+	// No parent found — attach as root.
+	s.UpsertReconNode(sessionID, "tls_endpoint", tlsVal, nil, sourceTool, metadata)
 	return 0
 }
 

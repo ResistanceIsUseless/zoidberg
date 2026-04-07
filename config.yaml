@@ -92,8 +92,215 @@ agent:
 # Enrichment — drives entity-type-aware technique selection.
 # Without this enabled, the enrichment execution path in agent.go is dead code
 # and the gap heuristic falls back to generic priority chains.
+#
+# Pipeline stages (from docs/pipeline.yaml):
+#   seed → subdomain → ip_host → service → tls → web_recon → web_vuln → cloud_supply → triage
+# Backward edges (cycles):
+#   ip_host → subdomain (PTR records), tls → subdomain (SAN hostnames),
+#   tls → ip_host (SAN IPs), web_recon → subdomain (JS/link hosts),
+#   web_vuln → subdomain (redirect/SSRF hosts), service → subdomain (SMB/LDAP hostnames),
+#   cloud_supply → seed (leaked keys reveal new infra)
+#
+# Quick mode runs a subset of techniques (marked by the depth filter in planning.go).
+# Recon mode runs ALL techniques on ALL entities.
 enrichment:
   enabled: true
+  enrichment_map:
+    # ── Stage 1: Seed / OSINT ─────────────────────────────────────────
+    # Entity type: domain (root domain or org scope)
+    domain:
+      - technique: passive_enum
+        tools: [subfinder, subscope]
+        description: "Passive subdomain enumeration via certificate logs, DNS databases, and search engines"
+        ai_review: "cheap"
+      - technique: whois
+        tools: [subscope]
+        description: "WHOIS/RDAP lookup for registrant info, nameservers, and registration dates"
+      - technique: cert_graph
+        tools: [subscope]
+        description: "Certificate transparency log search for related domains and subdomains"
+        ai_review: "cheap"
+      - technique: asn_map
+        tools: [subscope]
+        description: "ASN enumeration to discover IP ranges owned by the organization"
+      - technique: dns_resolve
+        tools: [dnsx]
+        description: "Active DNS resolution — A, AAAA, CNAME, MX, NS, TXT records"
+        requires_enrichment: [passive_enum]
+      - technique: leak_check
+        tools: [trufflehog]
+        description: "Check for leaked credentials, secrets in public repos and breach databases"
+      - technique: google_dork
+        tools: [manual]
+        description: "Google dorking for exposed files, directories, and login pages"
+
+    # ── Stage 2: Subdomain Resolution & Enumeration ───────────────────
+    subdomain:
+      - technique: dns_resolve
+        tools: [dnsx]
+        description: "Active DNS resolution to confirm subdomain is live and get IP addresses"
+      - technique: web_probe
+        tools: [httpx]
+        description: "HTTP/HTTPS probing to detect live web services, status codes, technologies"
+        requires_enrichment: [dns_resolve]
+      - technique: takeover_check
+        tools: [nuclei]
+        description: "Check for dangling CNAME / subdomain takeover vulnerabilities"
+        requires_enrichment: [dns_resolve]
+        ai_review: "smart"
+
+    # ── Stage 3: IP / Host Discovery ──────────────────────────────────
+    ip:
+      - technique: port_scan
+        tools: [naabu, nmap]
+        description: "Port scanning to discover open TCP/UDP ports on the host"
+      - technique: reverse_dns
+        tools: [dnsx]
+        description: "Reverse DNS (PTR) lookup — may reveal new hostnames feeding back to subdomain stage"
+        ai_review: "cheap"
+      - technique: service_detect
+        tools: [nmap]
+        description: "Service version detection on discovered open ports (-sV)"
+        requires_enrichment: [port_scan]
+      - technique: os_fingerprint
+        tools: [nmap]
+        description: "OS detection via TCP/IP stack fingerprinting (-O)"
+        requires_enrichment: [port_scan]
+
+    # CIDR ranges get their own enrichment — hosts must be discovered first
+    cidr:
+      - technique: host_discovery
+        tools: [nmap, naabu]
+        description: "Ping sweep / host discovery across the IP range"
+      - technique: port_scan
+        tools: [naabu, nmap]
+        description: "Port scanning on discovered live hosts (NOT the full range)"
+        requires_enrichment: [host_discovery]
+
+    # ── Stage 4: Service Enumeration ──────────────────────────────────
+    service:
+      - technique: version_check
+        tools: [nmap]
+        description: "Detailed version fingerprinting via NSE scripts"
+      - technique: default_creds
+        tools: [nuclei, nmap]
+        description: "Default credential checks for identified services"
+        ai_review: "smart"
+      - technique: cve_match
+        tools: [nuclei]
+        description: "CVE matching against discovered software versions"
+        requires_enrichment: [version_check]
+        ai_review: "smart"
+      - technique: protocol_enum
+        tools: [nmap]
+        description: "Protocol-specific enumeration (SMB shares, SNMP communities, FTP anon, etc.)"
+
+    # ── Stage 5: TLS / Certificate Analysis ───────────────────────────
+    # Entity type: tls_endpoint (any host:port serving TLS)
+    # This is a CYCLE SOURCE — SAN extraction feeds new hostnames back to subdomain
+    tls_endpoint:
+      - technique: cert_parse
+        tools: [nmap, curl]
+        description: "Parse TLS certificate for CN, SANs, issuer, expiry, and chain validation"
+        ai_review: "cheap"
+      - technique: cipher_audit
+        tools: [nmap]
+        description: "Audit supported TLS versions and cipher suites for weak configurations"
+      - technique: san_extract
+        tools: [nmap, curl]
+        description: "Extract Subject Alternative Names — CRITICAL cycle source feeding new subdomains/IPs back to earlier stages"
+        ai_review: "smart"
+
+    # ── Stage 6: Web Reconnaissance ───────────────────────────────────
+    # Entity type: endpoint (any URL, typically http/https)
+    endpoint:
+      - technique: web_probe
+        tools: [httpx, curl]
+        description: "HTTP probing — status code, title, technologies, headers, response body"
+      - technique: tech_fingerprint
+        tools: [httpx, webscope]
+        description: "Technology stack fingerprinting from headers, cookies, and response patterns"
+        requires_enrichment: [web_probe]
+      - technique: crawl
+        tools: [katana, webscope]
+        description: "Web crawling to discover endpoints, forms, JS files, and parameters"
+        requires_enrichment: [web_probe]
+        ai_review: "cheap"
+      - technique: js_analysis
+        tools: [jsrecon, webscope, katana]
+        description: "JavaScript AST analysis for hardcoded secrets, API endpoints, and internal URLs"
+        requires_enrichment: [crawl]
+        ai_review: "smart"
+      - technique: content_discovery
+        tools: [ffuf, webscope]
+        description: "Directory/file brute-force to find hidden endpoints, admin panels, backup files"
+        requires_enrichment: [web_probe]
+      - technique: wayback
+        tools: [waybackurls]
+        description: "Historical URL discovery from Wayback Machine, Common Crawl, and other archives"
+      - technique: param_discovery
+        tools: [ffuf, webscope]
+        description: "Parameter fuzzing to discover hidden GET/POST parameters"
+        requires_enrichment: [crawl]
+
+    # Entity type: url (same stage but for fully qualified URLs discovered mid-session)
+    url:
+      - technique: web_probe
+        tools: [httpx, curl]
+        description: "HTTP probing — status code, headers, response body analysis"
+      - technique: crawl
+        tools: [katana, webscope]
+        description: "Crawl from this URL to discover linked endpoints, forms, and JS"
+        requires_enrichment: [web_probe]
+
+    # ── Stage 7: Web Vulnerability Scanning ───────────────────────────
+    # Techniques on endpoint entities — requires web_recon techniques to have run first
+    # These are separate from the web_recon enrichments above via requires_enrichment gates
+    # Note: vuln techniques are defined here but the enrichment engine picks them up
+    # because they share the endpoint entity type. The requires_enrichment field
+    # ensures they don't run until crawl/probe have completed.
+    parameter:
+      - technique: injection_test
+        tools: [nuclei, ffuf]
+        description: "Test parameters for SQL injection, XSS, SSTI, and command injection"
+        ai_review: "smart"
+      - technique: ssrf_test
+        tools: [nuclei]
+        description: "Test URL/path parameters for SSRF vulnerabilities"
+        ai_review: "smart"
+
+    # ── Stage 8: Cloud & Supply Chain ─────────────────────────────────
+    source_file:
+      - technique: secret_scan
+        tools: [trufflehog, semgrep]
+        description: "Scan source files for hardcoded secrets, API keys, and credentials"
+        ai_review: "smart"
+      - technique: vuln_analysis
+        tools: [semgrep]
+        description: "Static analysis for injection flaws, insecure patterns, and logic bugs"
+        ai_review: "smart"
+
+    dependency:
+      - technique: cve_scan
+        tools: [pip-audit]
+        description: "Check dependencies for known CVEs and vulnerable versions"
+      - technique: validate
+        tools: [pip-audit]
+        description: "Verify dependency integrity and check for supply chain compromise indicators"
+
+    # ── Vulnerability enrichment (post-discovery) ─────────────────────
+    vulnerability:
+      - technique: validate
+        tools: [curl, nuclei]
+        description: "Validate reported vulnerability — confirm exploitability with targeted probe"
+        ai_review: "smart"
+
+    # ── Secret enrichment (post-discovery) ────────────────────────────
+    secret:
+      - technique: validate
+        tools: [curl, trufflehog]
+        description: "Validate discovered secret — check if credential is live / API key works"
+        ai_review: "smart"
 
 # Budget management
 budget:
@@ -107,6 +314,26 @@ budget:
 tools:
   dir: "tools"
   auto_install: true
+  # Wordlist configuration — controls how tools resolve wordlist references.
+  # Built-in categories (content, dns, files, params, vhosts, passwords, api) are
+  # provided by default. Customize base_path or add custom wordlists here.
+  wordlists:
+    # Root directory for wordlists. Relative paths in categories resolve against this.
+    # Default: $SECLISTS_PATH env var, or /usr/share/seclists if unset.
+    # base_path: "/opt/SecLists"
+    #
+    # To add custom wordlists, extend categories:
+    # categories:
+    #   content:
+    #     lists:
+    #       - name: my-custom
+    #         path: "/home/user/wordlists/custom-dirs.txt"
+    #         description: "Custom directory list for internal apps"
+    #   dns:
+    #     lists:
+    #       - name: internal-subs
+    #         path: "/home/user/wordlists/internal-subdomains.txt"
+    #         description: "Known internal subdomain patterns"
 
 prompts:
   dir: "prompts"              # directory containing prompt templates
@@ -188,6 +415,13 @@ intelligence:
         Look beyond individual URLs — consider patterns across the full output.
         This covers active crawlers, passive/historical sources, and compound
         discovery tools.
+
+        NOTE: A regex-based pattern scanner already runs before this analysis.
+        It catches exact-format secrets (AWS keys, JWTs, private keys, Stripe/Google/Slack tokens,
+        vendor API keys, JDBC strings, webhook URLs). DO NOT duplicate those detections.
+        Instead focus on: (1) secrets in non-standard formats, (2) encoded/obfuscated credentials,
+        (3) contextual patterns like config file fragments or .env structures visible in URLs/responses,
+        (4) cross-correlation between discovered URLs and known secret-bearing paths.
       examples:
         - "Path patterns indicating source exposure: .git/, .svn/, .env, .DS_Store, backup files (.bak, .old, ~)"
         - "CMS signatures: /wp-admin, /wp-content, /administrator, /user/login (Drupal)"
@@ -200,12 +434,18 @@ intelligence:
         - "Parameter patterns suggesting injection points: id=, file=, path=, url=, redirect="
         - "Historical URLs revealing deprecated endpoints still accessible"
         - "Archived versions of pages with credentials or secrets removed from current version"
+        - "URLs containing credential-like query params: ?api_key=, ?token=, ?auth=, ?password= — may expose keys in server logs"
+        - "Paths to known secret-bearing files: /config.js, /settings.json, /wp-config.php.bak, /application.yml, /appsettings.json"
+        - "Firebase/cloud config paths: /__/firebase/init.json, /firebase-messaging-sw.js with embedded config objects"
+        - "Archived .env or config snapshots in Wayback that may still contain valid credentials (keys rotate slowly)"
       priorities:
         - "Source control exposure (.git/HEAD, .svn/entries) — CRITICAL: enables source code dump"
         - "Environment files (.env, .env.bak, web.config) — CRITICAL: may contain secrets"
         - "Admin panels with weak access control (200/302 on /admin) — HIGH"
         - "GraphQL/Swagger endpoints — HIGH: full API documentation exposure"
         - "Deprecated API versions still responding — HIGH: may lack current security controls"
+        - "Config files with embedded credentials visible in URL paths — CRITICAL"
+        - "Cloud service config endpoints (Firebase, AWS Amplify) — HIGH: may leak API keys and project IDs"
 
     http_response:
       # Covers: httpx, curl, wget, headless chrome, browser MCP
@@ -215,6 +455,15 @@ intelligence:
         rendered content. This covers lightweight HTTP clients (curl, wget, httpx),
         headless browsers that execute JavaScript and capture dynamic content,
         and HTTP probing tools.
+
+        NOTE: A regex-based pattern scanner already runs before this analysis.
+        It catches exact-format secrets and error messages (AWS keys, JWTs, vendor tokens,
+        SQL errors, stack traces, PHP errors, framework debug info). DO NOT duplicate those.
+        Instead focus on: (1) secrets embedded in JavaScript objects or HTML attributes,
+        (2) API keys split across multiple lines or constructed via string concatenation,
+        (3) encoded credentials (base64 config blobs, data URIs with embedded keys),
+        (4) response header combinations that reveal architecture (not just individual headers),
+        (5) authentication tokens in Set-Cookie values with weak attributes.
       examples:
         - "Server header changes between requests indicating reverse proxy or multiple backends"
         - "Technology fingerprints in headers: X-Powered-By, X-AspNet-Version, X-Generator"
@@ -227,11 +476,20 @@ intelligence:
         - "Client-side authentication logic or hardcoded tokens in rendered DOM"
         - "WebSocket connections initiated by JavaScript (visible in browser but not curl)"
         - "Differences between curl/wget response and browser-rendered response indicating JS-dependent content"
+        - "JavaScript config objects: window.__CONFIG__ = {apiKey: '...', endpoint: '...'} — extract keys and correlate with discovered APIs"
+        - "Base64-encoded config blobs in data attributes or inline scripts (decode and inspect for credentials)"
+        - "Set-Cookie headers with auth tokens that lack Secure/HttpOnly/SameSite — session hijack risk"
+        - "Response bodies containing connection strings, DSN values, or database URLs in error output"
+        - "HTML comments containing developer notes, internal URLs, or debug credentials"
+        - "Meta tags or link elements referencing internal services (Sentry DSN, analytics endpoints with API keys)"
       priorities:
         - "Debug/verbose error modes enabled — HIGH: information disclosure"
         - "Default credentials or auth bypass indicators — CRITICAL"
         - "CORS misconfiguration (Access-Control-Allow-Origin: *) — HIGH"
         - "Client-side secrets visible in rendered DOM — CRITICAL"
+        - "JavaScript config objects with API keys or service credentials — CRITICAL"
+        - "Base64-encoded credential blobs in page source — HIGH"
+        - "Connection strings or DSN values in error responses — CRITICAL"
 
     web_screenshot:
       # Covers: web screenshot MCP, headless chrome screenshot mode
@@ -260,6 +518,13 @@ intelligence:
       guidance: |
         Analyze port scan results for security-relevant signals.
         Consider the combination of open ports and services, not just individual entries.
+
+        NOTE: A regex-based pattern scanner already runs before this analysis.
+        It catches AWS infrastructure patterns (S3 buckets, EC2 hostnames, ARNs),
+        technology fingerprints, and error messages in service banners. DO NOT duplicate those.
+        Instead focus on: (1) port combinations that reveal architecture (e.g., app server + DB + cache on same host),
+        (2) version-specific vulnerabilities the scanner can't assess, (3) service misconfigurations
+        detectable from banner/script output (e.g., anonymous FTP, unauthenticated Redis, SNMP default community).
       examples:
         - "Database ports exposed externally: 3306 (MySQL), 5432 (PostgreSQL), 27017 (MongoDB), 6379 (Redis)"
         - "Management interfaces: 8080 (admin), 9090 (monitoring), 8443 (management HTTPS)"
@@ -268,10 +533,18 @@ intelligence:
         - "Unusual high ports suggesting custom applications or backdoors"
         - "Multiple web servers on different ports suggesting microservices or containers"
         - "Filtered ports indicating firewall presence — compare with open ports for ACL mapping"
+        - "nmap script output revealing anonymous FTP access, open SNMP community strings, or unauthenticated service access"
+        - "Service banners containing hostnames, internal IPs, or environment details (e.g., 'MySQL 5.7.32-0ubuntu0.18.04.1' reveals exact OS)"
+        - "RDP/VNC open alongside SSH — multiple remote access vectors, test for weak credentials on all"
+        - "Kubernetes API (6443), etcd (2379), Docker API (2375/2376) exposed — container orchestration attack surface"
+        - "IPMI/iLO/iDRAC ports (623, 443 with specific banners) — BMC access, often has default credentials"
       priorities:
         - "Database with no authentication (MongoDB, Redis, Elasticsearch) — CRITICAL"
         - "Known vulnerable service version — HIGH"
         - "Management interface exposed (Jenkins, Grafana, phpMyAdmin) — HIGH"
+        - "Container orchestration ports exposed (K8s API, etcd, Docker) — CRITICAL"
+        - "BMC/IPMI access detected — HIGH: often has default credentials"
+        - "Anonymous FTP or open SNMP detected in script output — HIGH"
 
     dns_resolve:
       # Covers: dnsx, subfinder, subscope, amass
@@ -296,6 +569,14 @@ intelligence:
       guidance: |
         Analyze vulnerability scan results for accuracy and exploitability.
         Distinguish between confirmed vulnerabilities and false positives.
+
+        NOTE: A regex-based pattern scanner already runs before this analysis.
+        It catches secrets, serialization markers (Java/.NET/PHP deserialization),
+        and technology fingerprints in vuln scanner output. DO NOT duplicate those.
+        Instead focus on: (1) exploitability assessment given the target's architecture,
+        (2) vulnerability chaining (two mediums combining into a high),
+        (3) false positive filtering based on response context,
+        (4) correlating vuln findings with previously discovered services and configurations.
       examples:
         - "Multiple vulnerabilities on the same service suggesting unpatched system"
         - "Authentication bypass vulnerabilities"
@@ -303,17 +584,32 @@ intelligence:
         - "Information disclosure vulnerabilities that chain with other findings"
         - "Default credential findings"
         - "Missing security patches indicated by version detection"
+        - "Nuclei template triggered for .env exposure — correlate with the .env path found during content discovery; if both confirm, it's definitely live"
+        - "Deserialization vulnerability found via nuclei — check if the serialization markers detected by pattern scanner (Java/PHP/NET) match the technology stack"
+        - "Multiple low-severity info disclosures on same host — combined, they reveal full stack: OS + framework + DB + cache = enough for targeted exploit search"
       priorities:
         - "Confirmed RCE — CRITICAL"
         - "Authentication bypass — CRITICAL"
         - "Default credentials confirmed — CRITICAL"
         - "SQL injection confirmed — HIGH"
+        - "Deserialization vulnerability matching detected serialization format — HIGH"
+        - "Multiple info disclosures revealing full technology stack — MEDIUM (enables targeted attacks)"
 
     source_analysis:
       # Covers: trufflehog, semgrep, pip-audit, git-dumper
       guidance: |
         Analyze source code analysis output for security findings.
         Consider the context and severity of each finding.
+
+        NOTE: A regex-based pattern scanner already runs before this analysis.
+        It catches exact-format secrets (all major cloud providers, 700+ vendor API key formats,
+        private keys, JWTs, connection strings, webhook URLs) and dangerous function calls
+        (eval, exec, system, unserialize, etc.). DO NOT duplicate those detections.
+        Instead focus on: (1) secrets constructed via string concatenation or environment variable
+        assembly, (2) credential rotation patterns (are old secrets still valid?),
+        (3) correlation between source-discovered secrets and deployed services,
+        (4) business logic vulnerabilities that aren't pattern-matchable,
+        (5) privilege escalation paths visible in code (admin checks, role assignments).
       examples:
         - "Hardcoded secrets: API keys, database passwords, JWT secrets"
         - "Vulnerable dependencies with known CVEs"
@@ -321,10 +617,19 @@ intelligence:
         - "Insecure cryptographic usage (weak algorithms, hardcoded IVs)"
         - "Debug/test code left in production"
         - "Insecure deserialization patterns"
+        - "Secrets built via concatenation: API_KEY = 'prefix_' + config.get('suffix') — reconstruct the full key"
+        - "Commented-out credential lines that may contain the previous (still-valid) key"
+        - "Git history showing secrets that were 'removed' but exist in older commits — test if still valid"
+        - "Admin/role bypass: if user.role != 'admin' but the role check is client-side only"
+        - "SSRF-prone code: requests.get(user_input) without URL validation"
+        - "Race condition patterns: check-then-act without locking on sensitive operations"
       priorities:
         - "Hardcoded production secrets — CRITICAL"
         - "Known CVE in dependency with public exploit — HIGH"
         - "RCE-class source vulnerability — HIGH"
+        - "Secrets constructed via concatenation or config assembly — HIGH: reconstruct and validate"
+        - "Authorization bypass patterns in business logic — HIGH"
+        - "SSRF-prone code paths reachable from discovered endpoints — HIGH"
 
     fuzz:
       # Covers: ffuf, gobuster, feroxbuster, wfuzz

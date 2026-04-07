@@ -275,13 +275,121 @@ type WebUIConfig struct {
 
 // ToolsConfig controls tool manifest discovery.
 type ToolsConfig struct {
-	Dir         string `yaml:"dir"`
-	AutoInstall bool   `yaml:"auto_install"`
+	Dir         string         `yaml:"dir"`
+	AutoInstall bool           `yaml:"auto_install"`
+	Wordlists   WordlistConfig `yaml:"wordlists"`
+}
+
+// WordlistConfig controls wordlist path resolution and available wordlists.
+// Tools reference wordlists by category name (e.g. "content", "dns") and the
+// runner resolves them to absolute paths using BasePath + the category's default
+// or any user-supplied custom lists.
+type WordlistConfig struct {
+	// BasePath is the root directory containing wordlists (typically a SecLists checkout).
+	// Relative paths in categories are resolved against this.
+	// Default: /usr/share/seclists (Kali/Parrot), overridden by SECLISTS_PATH env var.
+	BasePath string `yaml:"base_path"`
+
+	// BundledDir is the directory containing wordlists bundled with the tool.
+	// Paths prefixed with "bundled:" are resolved against this directory.
+	// Set automatically by applyDefaults() based on Tools.Dir.
+	BundledDir string `yaml:"-"`
+
+	// Categories maps a purpose name to a set of wordlists for that purpose.
+	// Built-in categories: content, dns, files, params, vhosts, passwords, api.
+	// Users can add custom categories or extend existing ones.
+	Categories map[string]WordlistCategory `yaml:"categories"`
+}
+
+// WordlistCategory groups wordlists for a specific purpose (e.g. "content discovery").
+type WordlistCategory struct {
+	// Description is shown to the LLM so it understands when to use this category.
+	Description string `yaml:"description"`
+
+	// Default is the relative path (under BasePath) to the default wordlist for this category.
+	// Used when the LLM picks the category but doesn't specify a specific list.
+	Default string `yaml:"default"`
+
+	// Lists are all available wordlists in this category (including the default).
+	// Each entry has a name, relative path, and description for the LLM.
+	Lists []WordlistEntry `yaml:"lists"`
+}
+
+// WordlistEntry is a single wordlist file available for tool use.
+type WordlistEntry struct {
+	// Name is a short identifier the LLM can reference (e.g. "common", "raft-large", "api-endpoints").
+	Name string `yaml:"name"`
+	// Path is relative to BasePath (e.g. "Discovery/Web-Content/common.txt").
+	// If it starts with "/" it is treated as an absolute path (for user-supplied custom lists).
+	Path string `yaml:"path"`
+	// Description helps the LLM choose the right wordlist for the task.
+	Description string `yaml:"description"`
 }
 
 // PromptsConfig controls prompt template discovery.
 type PromptsConfig struct {
 	Dir string `yaml:"dir"`
+}
+
+// ResolveWordlistPath resolves a wordlist reference to an absolute path.
+// Accepts:
+//   - A category name (e.g. "content") → resolves to category's default list
+//   - A "category:name" pair (e.g. "content:quickhits") → resolves specific list
+//   - An absolute path (starts with "/") → returned as-is
+//   - A relative path → resolved against BasePath
+//
+// Returns the absolute path and true if resolution succeeded, or ("", false) if not found.
+func (wc *WordlistConfig) ResolveWordlistPath(ref string) (string, bool) {
+	if ref == "" {
+		return "", false
+	}
+
+	// Absolute path — return as-is.
+	if filepath.IsAbs(ref) {
+		return ref, true
+	}
+
+	// Check "category:name" format.
+	if parts := strings.SplitN(ref, ":", 2); len(parts) == 2 {
+		cat, name := parts[0], parts[1]
+		if category, ok := wc.Categories[cat]; ok {
+			for _, entry := range category.Lists {
+				if entry.Name == name {
+					return wc.absPath(entry.Path), true
+				}
+			}
+		}
+		return "", false
+	}
+
+	// Check if it's a category name → use default.
+	if category, ok := wc.Categories[ref]; ok && category.Default != "" {
+		return wc.absPath(category.Default), true
+	}
+
+	// Search all categories for a list with this name.
+	for _, category := range wc.Categories {
+		for _, entry := range category.Lists {
+			if entry.Name == ref {
+				return wc.absPath(entry.Path), true
+			}
+		}
+	}
+
+	// Treat as a relative path under BasePath.
+	return wc.absPath(ref), true
+}
+
+// absPath resolves a path against BasePath. Absolute paths are returned as-is.
+// Paths prefixed with "bundled:" are resolved against BundledDir instead of BasePath.
+func (wc *WordlistConfig) absPath(p string) string {
+	if filepath.IsAbs(p) {
+		return p
+	}
+	if strings.HasPrefix(p, "bundled:") {
+		return filepath.Join(wc.BundledDir, strings.TrimPrefix(p, "bundled:"))
+	}
+	return filepath.Join(wc.BasePath, p)
 }
 
 // IntelligenceConfig controls the intelligence layers (signal detection + discovery engine).
@@ -653,6 +761,23 @@ func (c *Config) applyDefaults() {
 	if c.Tools.Dir == "" {
 		c.Tools.Dir = "tools"
 	}
+	// Wordlist defaults.
+	if c.Tools.Wordlists.BasePath == "" {
+		// Check SECLISTS_PATH env var first, then common install locations.
+		if envPath := os.Getenv("SECLISTS_PATH"); envPath != "" {
+			c.Tools.Wordlists.BasePath = envPath
+		} else {
+			c.Tools.Wordlists.BasePath = "/usr/share/seclists"
+		}
+	}
+	if c.Tools.Wordlists.Categories == nil {
+		c.Tools.Wordlists.Categories = defaultWordlistCategories()
+	}
+	// Set BundledDir for resolving "bundled:" prefixed paths in wordlist entries.
+	// This points to tools/wordlists/ where custom and community wordlists are stored.
+	if c.Tools.Wordlists.BundledDir == "" {
+		c.Tools.Wordlists.BundledDir = filepath.Join(c.Tools.Dir, "wordlists")
+	}
 	if c.Prompts.Dir == "" {
 		c.Prompts.Dir = "prompts"
 	}
@@ -838,7 +963,14 @@ and where the interesting boundaries between systems are.
 Focus on PATTERNS ACROSS ENTITIES, not individual data points.
 The structural parsers already extracted the individual values —
 you're looking for what they can't see: correlations, anomalies,
-and architectural insights.`,
+and architectural insights.
+
+NOTE: A regex-based pattern scanner has already run on the raw output.
+It detects: AWS infrastructure (S3 buckets, EC2 hostnames, ARNs, CloudFront,
+ELB, RDS, ElastiCache), Firebase configurations, and technology fingerprints
+(Drupal, PHP, ASP.NET, Express, Django, Jira, Grafana, Kibana, Elasticsearch).
+DO NOT re-report these. Focus on cross-entity correlations and architectural
+insights the scanner cannot detect.`,
 			Examples: []string{
 				"Server header on api.* subdomains is nginx, but admin.* returns Apache — different backend infrastructure, possibly different security controls",
 				"Three subdomains CNAME to the same CloudFront distribution but one has a different origin — worth probing the odd one out",
@@ -846,6 +978,8 @@ and architectural insights.`,
 				"Redirect chain: /app → /auth/saml → external-idp.com → /app/callback — SAML flow, check for relay state manipulation",
 				"dev.example.com and staging.example.com resolve to the same IP as prod but return different Server headers — shared hosting with different configs",
 				"All subdomains return X-Request-Id headers except payments.* — different infrastructure stack for payment processing",
+				"S3 bucket and CloudFront detected by scanner — correlate: if bucket name matches subdomain pattern, test for public listing and upload permissions",
+				"Firebase config detected by scanner — check if Firestore rules allow unauthenticated read/write (common misconfiguration)",
 			},
 			Priorities: []string{
 				"Dangling CNAME / subdomain takeover candidate — CRITICAL",
@@ -854,6 +988,7 @@ and architectural insights.`,
 				"Internal/dev/staging environment reachable from outside — HIGH",
 				"Different backend behind reverse proxy (path-based routing) — HIGH: may have different auth controls",
 				"Known vulnerable service version in banner — HIGH",
+				"Cloud resource misconfiguration correlating scanner-detected endpoints with access controls — HIGH",
 			},
 		},
 		"attack_surface": {
@@ -878,6 +1013,13 @@ a human tester would see:
    A /graphql endpoint with introspection enabled is worth 10x more
    analysis than a static marketing page.
 
+NOTE: A regex-based pattern scanner has already run on the raw output.
+It detects exact-format secrets (AWS keys, JWTs, private keys, vendor
+tokens, webhook URLs, JDBC strings, etc.) and error messages/stack traces.
+DO NOT re-report those. Focus on contextual patterns: secrets in JS config
+objects, base64-encoded blobs, API keys constructed via concatenation,
+and cross-correlation between secrets and discovered endpoints.
+
 Do NOT list every URL. Focus on the 3-5 most significant patterns
 or findings that should change what the agent does next.`,
 			Examples: []string{
@@ -889,6 +1031,8 @@ or findings that should change what the agent does next.`,
 				"File upload at /api/documents accepts POST with multipart — test for unrestricted upload, path traversal in filename, SSRF via URL parameter",
 				"Wayback shows /api/debug was accessible 6 months ago, currently 404 — try /api/v1/debug, /debug, /api/debug/ with trailing slash",
 				"Response to /search?q=test reflects the parameter in 3 places: title tag, body, and a hidden input — multiple XSS vectors, test each context",
+				"Scanner detected AWS key in crawled JS — correlate with discovered S3 bucket or CloudFront endpoint to test actual access scope",
+				"Scanner detected JDBC string in error page found during crawl — database host in connection string may be a new target entity",
 			},
 			Priorities: []string{
 				"Source control exposure (.git/HEAD accessible) — CRITICAL: enables full source dump",
@@ -899,6 +1043,7 @@ or findings that should change what the agent does next.`,
 				"File upload endpoint — HIGH: test for RCE, path traversal",
 				"Admin panel login page accessible — HIGH: test default creds, brute force",
 				"Reflected parameter in multiple response contexts — HIGH: likely XSS",
+				"Scanner-detected secrets correlating with discovered API endpoints — HIGH: immediate exploitation path",
 			},
 		},
 		"security_posture": {
@@ -929,9 +1074,18 @@ Scanner output contains false positives and duplicate findings.
 Your job: determine what's actually exploitable, what chains
 together, and what the realistic impact is.
 
+NOTE: A regex-based pattern scanner has already run on the raw output.
+It detects serialization markers (Java BinaryFormatter, PHP serialize,
+.NET BinaryFormatter, gzipped serialized objects) and error messages
+(SQL errors, stack traces, PHP errors). DO NOT re-report exact matches.
+Instead focus on: (1) exploitability assessment using full context,
+(2) vulnerability chaining with other findings (e.g., deserialization
+marker + unserialize endpoint = confirmed RCE path), (3) false positive
+filtering, (4) blast radius estimation.
+
 For each significant finding, consider:
 - Is this confirmed or theoretical?
-- What's the blast radius? (one endpoint vs. systemic)
+- What is the blast radius? (one endpoint vs. systemic)
 - Does it chain with other findings to increase impact?
 - What would you need to prove exploitability?`,
 			Examples: []string{
@@ -940,6 +1094,8 @@ For each significant finding, consider:
 				"SQL injection on /products?id= confirmed by time-based detection — combine with the DB port (3306) being open to assess whether direct DB access is also possible",
 				"SSRF via /proxy?url= parameter — test against cloud metadata (169.254.169.254), internal services found during port scan",
 				"Auth bypass on /api/v1/* (from version downgrade finding) — test whether v1 auth tokens work on v2 endpoints too",
+				"Scanner detected Java serialization markers in response — if nuclei also found a deserialization endpoint, this confirms the attack vector is live",
+				"Scanner detected SQL error in vuln scan output — correlate with the specific parameter that triggered it for confirmed injection point",
 			},
 			Priorities: []string{
 				"Confirmed RCE — CRITICAL",
@@ -948,6 +1104,7 @@ For each significant finding, consider:
 				"SQL injection confirmed — HIGH",
 				"Stored XSS — HIGH",
 				"Vulnerability chain (two mediums = one high) — assess combined impact",
+				"Deserialization vulnerability with scanner-confirmed serialization format — HIGH",
 			},
 		},
 		"secrets": {
@@ -955,19 +1112,32 @@ For each significant finding, consider:
 either rotated, scoped to dev environments, or placeholder values.
 Your job: determine which ones are likely live and dangerous.
 
-For each secret, consider:
-- Is this a real key or a placeholder/example? (look at entropy,
-  format, surrounding context)
-- Does it correlate with any discovered service? (AWS key +
-  CloudFront CNAME = test S3 access)
-- Is it in current code or only in historical/archived sources?
-- What's the maximum access scope if the key is live?`,
+NOTE: A regex-based pattern scanner has already run on the raw output.
+It detects: AWS keys (AKIA/ASIA), GitHub/GitLab tokens, Stripe keys,
+Google API keys/OAuth tokens, Slack tokens/webhooks, Discord/Zapier/Teams
+webhooks, JWTs, private keys (RSA/EC/DSA/PGP/OpenSSH), JDBC connection
+strings, URL-embedded credentials, 700+ vendor-specific API key formats,
+credential environment variable assignments, and generic secret patterns.
+These are already captured as signals — DO NOT re-report exact matches.
+
+Instead focus on:
+1. VALIDATION: Are the scanner-detected secrets live or placeholder?
+   (Check entropy, surrounding context, variable names like "example" or "test")
+2. CORRELATION: Match secrets to discovered services
+   (AWS key + S3 bucket found in infrastructure = test access)
+3. OBFUSCATED SECRETS: Keys split across variables, base64-encoded config
+   objects, string concatenation patterns the scanner cannot match
+4. SCOPE ASSESSMENT: What is the blast radius if this key is live?`,
 			Examples: []string{
 				"AWS access key in main.js matches AKIA format with high entropy — likely real. Correlate with the CloudFront CNAME on cdn.example.com to test S3 bucket access",
 				"JWT_SECRET in .env.bak from wayback archive — may be rotated, but test against current JWT tokens on /api endpoints",
 				"Google Maps API key in page source — low impact, likely restricted to specific referrers. Don't waste time validating",
 				"Internal API base URL in config.js: https://internal-api.corp:8443 — not a secret per se, but a new target entity. Add to entity graph and probe",
 				"Three different API keys found across two JS files — test each against the /api/v1 endpoints discovered during crawl",
+				"Scanner detected Slack webhook URL — check if the channel name in the URL reveals internal team structure; test if webhook accepts arbitrary payloads",
+				"Multiple vendor API keys detected by scanner (Stripe, Twilio, SendGrid) — prioritize Stripe (financial) over SendGrid (email) for validation",
+				"Base64-encoded JSON blob in a data attribute decodes to {apiKey, secret} — scanner cannot catch encoded secrets, extract and test",
+				"Config object: window.ENV = {API_URL, KEY: prefix + suffix} — scanner cannot match concatenated keys, reconstruct and validate",
 			},
 			Priorities: []string{
 				"Cloud provider credentials (AWS/GCP/Azure) — CRITICAL: test immediately",
@@ -976,22 +1146,127 @@ For each secret, consider:
 				"Admin/service account tokens — HIGH",
 				"Third-party SaaS API keys — MEDIUM (depends on service)",
 				"Internal hostnames/IPs (not a secret, but a new attack vector) — HIGH",
+				"Obfuscated/encoded secrets not caught by pattern scanner — HIGH: unique LLM contribution",
+				"Scanner-detected secrets correlated with discovered services — HIGH: actionable validation targets",
 			},
 		},
 		"source_analysis": {
 			Guidance: `Assess source code findings for exploitability in the deployed app.
 Static analysis tools produce many findings — focus on what's
-reachable and exploitable given what we know about the running services.`,
+reachable and exploitable given what we know about the running services.
+
+NOTE: A regex-based pattern scanner has already run on the raw output.
+It detects: all major secret formats (AWS, GitHub, Stripe, Google, Slack,
+JWTs, private keys, JDBC strings, webhook URLs, 700+ vendor API keys),
+dangerous function calls (eval, exec, system, popen, unserialize, assert),
+serialization markers (Java/.NET/PHP), and error messages. DO NOT re-report
+exact matches. Focus on: (1) whether source-found secrets are reachable from
+discovered endpoints, (2) business logic flaws the scanner cannot detect,
+(3) exploitability assessment given the deployed architecture.`,
 			Examples: []string{
 				"Hardcoded DB password in config.py — cross-reference with the exposed MySQL on port 3306 found in port scan",
 				"SQL injection in /api/search handler (semgrep) — we found /api/search in the crawl, test it live",
 				"Vulnerable dependency: lodash < 4.17.21 in package.json — check if the prototype pollution is reachable from any discovered endpoint",
 				"Debug flag set to true in settings.py — explains the verbose error pages we saw during web probing",
+				"Scanner detected dangerous function (eval) — trace the code path: is user input reaching it? If endpoint /api/template was found in crawl, it may be the entry point",
+				"Scanner detected PHP serialization markers — correlate with the unserialize() calls also detected; if the endpoint accepts user-controlled data, it is a deserialization RCE",
+				"Multiple secrets found by scanner in same file — assess if this is a config template (placeholder values) or deployed config (real credentials)",
 			},
 			Priorities: []string{
 				"Hardcoded production secrets in current code — CRITICAL",
 				"CVE with public exploit in dependency — HIGH (if reachable)",
 				"RCE-class code pattern — HIGH (if endpoint is accessible)",
+				"Scanner-detected dangerous functions reachable from discovered endpoints — HIGH",
+				"Deserialization vulnerability with user-controlled input — CRITICAL",
+			},
+		},
+	}
+}
+
+// defaultWordlistCategories returns the built-in wordlist categories with
+// SecLists-relative paths and bundled community/custom wordlists. Paths prefixed
+// with "bundled:" are resolved against Tools.Dir/wordlists/ instead of BasePath.
+// Users can override or extend these in config.yaml.
+func defaultWordlistCategories() map[string]WordlistCategory {
+	return map[string]WordlistCategory{
+		"content": {
+			Description: "Web content discovery — directories, paths, and common files",
+			Default:     "Discovery/Web-Content/common.txt",
+			Lists: []WordlistEntry{
+				{Name: "common", Path: "Discovery/Web-Content/common.txt", Description: "~4700 common paths — fast, good default for initial content discovery"},
+				{Name: "raft-medium-dirs", Path: "Discovery/Web-Content/raft-medium-directories.txt", Description: "~30k directories — good balance of coverage and speed"},
+				{Name: "directory-medium", Path: "Discovery/Web-Content/directory-list-2.3-medium.txt", Description: "~220k paths — thorough directory brute-force (slow)"},
+				{Name: "directory-large", Path: "Discovery/Web-Content/directory-list-2.3-big.txt", Description: "~1.2M paths — exhaustive discovery, very slow"},
+				{Name: "quickhits", Path: "Discovery/Web-Content/quickhits.txt", Description: "~2500 high-value paths (admin panels, config files, backups)"},
+				{Name: "api-endpoints", Path: "Discovery/Web-Content/api/api-endpoints.txt", Description: "Common REST API paths (/api/v1/users, /graphql, etc.)"},
+				{Name: "combined-words", Path: "Discovery/Web-Content/combined_words.txt", Description: "Combined wordlist — large general-purpose web content"},
+				// Bundled community + custom wordlists
+				{Name: "custom-paths", Path: "bundled:defaultPaths.txt", Description: "~2640 comprehensive web content paths — admin panels, SAP/WebSphere/WebLogic, config files, framework paths, debug endpoints, CMS admin"},
+				{Name: "custom-interesting", Path: "bundled:newInteresting.txt", Description: "11 high-value focused paths — owncloud, Confluence, CFIDE, VPN traversals. Use alongside other lists for quick wins"},
+				{Name: "assetnote-dirs", Path: "bundled:assetnote-httparchive-dirs.txt", Description: "~700k real directory paths from HTTP Archive (Assetnote, monthly refresh). Thorough but slow"},
+				{Name: "fuzz-dangerous", Path: "bundled:boom-fuzz.txt", Description: "~5400 potentially dangerous/sensitive file paths (Bo0oM) — backup files, config files, traversals, misconfigurations"},
+			},
+		},
+		"files": {
+			Description: "File discovery — specific file names with extensions",
+			Default:     "Discovery/Web-Content/raft-medium-files.txt",
+			Lists: []WordlistEntry{
+				{Name: "raft-medium-files", Path: "Discovery/Web-Content/raft-medium-files.txt", Description: "~17k common file names (index, config, readme, etc.)"},
+				{Name: "raft-large-files", Path: "Discovery/Web-Content/raft-large-files.txt", Description: "~57k file names — thorough file discovery"},
+				{Name: "backup-files", Path: "Discovery/Web-Content/CommonBackdoors-PHP.fuzz.txt", Description: "PHP backdoor/backup file patterns"},
+			},
+		},
+		"dns": {
+			Description: "DNS subdomain brute-force wordlists — tiered from fast (5k) to exhaustive (10M)",
+			Default:     "Discovery/DNS/subdomains-top1million-5000.txt",
+			Lists: []WordlistEntry{
+				// SecLists — classic community defaults
+				{Name: "subdomains-5k", Path: "Discovery/DNS/subdomains-top1million-5000.txt", Description: "Top 5000 subdomain names — fast, good default"},
+				{Name: "subdomains-20k", Path: "Discovery/DNS/subdomains-top1million-20000.txt", Description: "Top 20k subdomain names — moderate coverage"},
+				{Name: "subdomains-110k", Path: "Discovery/DNS/subdomains-top1million-110000.txt", Description: "Top 110k subdomain names — thorough (slow)"},
+				{Name: "bitquark-top100k", Path: "Discovery/DNS/bitquark-subdomains-top100000.txt", Description: "Bitquark's top 100k — alternative large subdomain list"},
+				{Name: "dns-jhaddix", Path: "Discovery/DNS/dns-Jhaddix.txt", Description: "Jason Haddix all.txt — comprehensive bug bounty subdomain list (~2M)"},
+				// Bundled community wordlists — SSL cert and HTTP Archive derived
+				{Name: "n0kovo-200k", Path: "bundled:n0kovo-subdomains-small.txt", Description: "200k subdomains from SSL certs across entire IPv4 space (n0kovo). Fast, high hit-rate — real subdomains that actually exist"},
+				{Name: "n0kovo-500k", Path: "bundled:n0kovo-subdomains-medium.txt", Description: "500k subdomains from SSL certs (n0kovo medium). Good balance of speed and coverage for standard recon"},
+				{Name: "assetnote-best-dns", Path: "bundled:assetnote-best-dns.txt", Description: "~9.5M subdomains (Assetnote best-dns). Exhaustive — BigQuery-derived from real-world data. Use for thorough DNS brute-force only"},
+			},
+		},
+		"params": {
+			Description: "Parameter discovery — query parameters and POST body parameter names",
+			Default:     "Discovery/Web-Content/burp-parameter-names.txt",
+			Lists: []WordlistEntry{
+				{Name: "burp-params", Path: "Discovery/Web-Content/burp-parameter-names.txt", Description: "~6k common parameter names from Burp Suite traffic analysis"},
+				{Name: "arjun-params", Path: "Discovery/Web-Content/burp-parameter-names.txt", Description: "Parameter names for hidden parameter discovery"},
+			},
+		},
+		"vhosts": {
+			Description: "Virtual host discovery — subdomain names used as Host headers",
+			Default:     "Discovery/DNS/subdomains-top1million-5000.txt",
+			Lists: []WordlistEntry{
+				{Name: "subdomains-5k", Path: "Discovery/DNS/subdomains-top1million-5000.txt", Description: "Top 5000 subdomain names — default for vhost brute-force"},
+				{Name: "subdomains-20k", Path: "Discovery/DNS/subdomains-top1million-20000.txt", Description: "Top 20k for thorough vhost discovery"},
+			},
+		},
+		"passwords": {
+			Description: "Password lists for authentication brute-force and credential testing",
+			Default:     "Passwords/Common-Credentials/10-million-password-list-top-1000.txt",
+			Lists: []WordlistEntry{
+				{Name: "top-1000", Path: "Passwords/Common-Credentials/10-million-password-list-top-1000.txt", Description: "Top 1000 most common passwords"},
+				{Name: "top-10000", Path: "Passwords/Common-Credentials/10-million-password-list-top-10000.txt", Description: "Top 10k passwords — good balance"},
+				{Name: "rockyou-50k", Path: "Passwords/Common-Credentials/10-million-password-list-top-100000.txt", Description: "Top 100k passwords from RockYou breach"},
+				{Name: "default-creds", Path: "Passwords/Default-Credentials/default-passwords.csv", Description: "Default credentials for common services/devices"},
+			},
+		},
+		"api": {
+			Description: "API-specific wordlists for REST/GraphQL/SOAP endpoint discovery",
+			Default:     "Discovery/Web-Content/api/api-endpoints.txt",
+			Lists: []WordlistEntry{
+				{Name: "api-endpoints", Path: "Discovery/Web-Content/api/api-endpoints.txt", Description: "Common REST API endpoint paths"},
+				{Name: "graphql", Path: "Discovery/Web-Content/graphql.txt", Description: "GraphQL introspection and common query paths"},
+				// Bundled community + custom wordlists
+				{Name: "custom-api", Path: "bundled:api.txt", Description: "~793 curated API paths — Spring Boot actuators, K8s API, Swagger/OpenAPI, GraphQL v1-v4, REST CRUD, health/metrics/status endpoints"},
+				{Name: "assetnote-api-routes", Path: "bundled:assetnote-api-routes.txt", Description: "~365k real API routes from HTTP Archive (Assetnote, monthly refresh). Thorough API endpoint brute-force"},
 			},
 		},
 	}

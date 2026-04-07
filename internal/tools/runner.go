@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 	"github.com/ResistanceIsUseless/zoidberg/internal/ratelimit"
 )
 
@@ -41,6 +42,7 @@ var safeEnvKeys = []string{
 	"TMPDIR", "TMP", "TEMP",
 	"GOPATH", "GOROOT", "GOBIN",
 	"XDG_", "DISPLAY", "WAYLAND_DISPLAY",
+	"SECLISTS_PATH",
 }
 
 // Runner executes tools as subprocesses based on their manifests.
@@ -48,6 +50,7 @@ type Runner struct {
 	autoInstall    bool
 	envPassthrough []string               // additional env var names/prefixes to forward
 	limiter        *ratelimit.ToolLimiter // nil = no rate limiting
+	wordlistCfg    *config.WordlistConfig // nil = no wordlist resolution
 }
 
 // NewRunner creates a runner. If autoInstall is true, missing tool binaries
@@ -67,6 +70,46 @@ func NewRunner(autoInstall bool, envPassthrough ...string) *Runner {
 // runs from saturating the network.
 func (r *Runner) SetLimiter(limiter *ratelimit.ToolLimiter) {
 	r.limiter = limiter
+}
+
+// SetWordlistConfig attaches wordlist configuration for path resolution.
+// When set, wordlist template variables (e.g. {wordlist:...}) are resolved
+// against the configured base path and category defaults.
+func (r *Runner) SetWordlistConfig(wc *config.WordlistConfig) {
+	r.wordlistCfg = wc
+}
+
+// resolveWordlistVar resolves a wordlist variable value. If the runner has
+// wordlist config, it tries to resolve the value as a category/name reference
+// first. Falls back to the raw value (which may be an absolute path or
+// a seclists-relative path resolved by expandTemplate's default mechanism).
+func (r *Runner) resolveWordlistVar(val string) string {
+	if r.wordlistCfg == nil {
+		return val
+	}
+	if resolved, ok := r.wordlistCfg.ResolveWordlistPath(val); ok {
+		return resolved
+	}
+	return val
+}
+
+// resolveWordlists resolves wordlist variables in the vars map and populates
+// the {wordlist_flag} template variable when needed. This is called from both
+// Run() and RunWithStdin() after preset resolution.
+func (r *Runner) resolveWordlists(manifest *ToolManifest, vars map[string]string) {
+	wl, ok := vars["wordlist"]
+	if !ok {
+		return
+	}
+	resolved := r.resolveWordlistVar(wl)
+	vars["wordlist"] = resolved
+
+	// Auto-populate {wordlist_flag} if the command template uses it.
+	// This allows tools like dnsx to have "-w <path>" injected only when
+	// a wordlist is specified (e.g. brute preset) without affecting other presets.
+	if _, hasFlag := vars["wordlist_flag"]; !hasFlag && strings.Contains(manifest.Command, "{wordlist_flag}") {
+		vars["wordlist_flag"] = "-w " + resolved
+	}
 }
 
 // buildSafeEnv constructs a minimal environment for tool subprocesses.
@@ -290,6 +333,9 @@ func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[strin
 		vars["flags"] = sanitizeFlags(manifest.Name, flags)
 	}
 
+	// Resolve wordlist paths and auto-populate {wordlist_flag} when needed.
+	r.resolveWordlists(manifest, vars)
+
 	// Validate variable values to prevent injection.
 	for key, val := range vars {
 		if _, err := sanitizeVarValue(val); err != nil {
@@ -455,6 +501,7 @@ func (r *Runner) RunDirect(ctx context.Context, manifest *ToolManifest, vars map
 		autoInstall:    r.autoInstall,
 		envPassthrough: r.envPassthrough,
 		limiter:        nil, // no rate limiting for shards
+		wordlistCfg:    r.wordlistCfg,
 	}
 	return noLimit.Run(ctx, manifest, vars)
 }
@@ -466,6 +513,7 @@ func (r *Runner) RunWithStdinDirect(ctx context.Context, manifest *ToolManifest,
 		autoInstall:    r.autoInstall,
 		envPassthrough: r.envPassthrough,
 		limiter:        nil,
+		wordlistCfg:    r.wordlistCfg,
 	}
 	return noLimit.RunWithStdin(ctx, manifest, vars, stdin)
 }
@@ -494,6 +542,9 @@ func (r *Runner) RunWithStdin(ctx context.Context, manifest *ToolManifest, vars 
 	if flags, ok := vars["flags"]; ok {
 		vars["flags"] = sanitizeFlags(manifest.Name, flags)
 	}
+
+	// Resolve wordlist paths and auto-populate {wordlist_flag} when needed.
+	r.resolveWordlists(manifest, vars)
 
 	// Validate variable values to prevent injection.
 	for key, val := range vars {

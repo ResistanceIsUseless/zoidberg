@@ -505,12 +505,27 @@ func (sa *SubAgent) Run() error {
 		parsed := sa.coordinator.parser.Extract(manifest, runResult)
 		findings := convertFindings(sa.sessionID, decision.Tool, parsed)
 
+		// Pattern scanner pre-filter (same as main agent).
+		var signals []Signal
+		if ps := GetPatternScanner(sa.coordinator.config.Tools.Dir); ps != nil && len(runResult.Stdout) > 0 {
+			patternSignals := ps.ScanOutput(runResult.Stdout, patternScanMaxBytes)
+			if len(patternSignals) > 0 {
+				signals = append(signals, patternSignals...)
+				log.Printf("[subagent:%s] %d pattern matches for %s", sa.id, len(patternSignals), decision.Tool)
+			}
+		}
+
 		// Layer 1: Analyze signals.
-		signals, sigErr := sa.analyzeOutputSignals(sa.ctx, manifest, runResult, findings)
+		llmSignals, sigErr := sa.analyzeOutputSignals(sa.ctx, manifest, runResult, findings)
 		if sigErr != nil {
 			log.Printf("[subagent:%s] Signal analysis failed: %v", sa.id, sigErr)
-		} else if len(signals) > 0 {
-			logSignals(fmt.Sprintf("subagent:%s/%s", sa.id, decision.Tool), signals)
+		} else if len(llmSignals) > 0 {
+			logSignals(fmt.Sprintf("subagent:%s/%s", sa.id, decision.Tool), llmSignals)
+			signals = append(signals, llmSignals...)
+		}
+
+		// Merge all signals (pattern + LLM) into findings and discovery.
+		if len(signals) > 0 {
 			sa.memory.Signals = append(sa.memory.Signals, signals...)
 			signalFindings := signalsToFindings(sa.sessionID, decision.Tool, signals)
 			findings = append(findings, signalFindings...)
@@ -529,6 +544,27 @@ func (sa *SubAgent) Run() error {
 		inserted, saveErr := sa.coordinator.store.SaveFindings(sa.sessionID, findings)
 		if saveErr != nil {
 			log.Printf("[subagent:%s] Failed to save findings: %v", sa.id, saveErr)
+		}
+
+		// Entity synthesis: derive tls_endpoint and backward-edge subdomain entities.
+		if len(findings) > 0 {
+			sessionTarget := sa.target
+			if sessionTarget == "" {
+				if sess, sessErr := sa.coordinator.store.GetSession(sa.sessionID); sessErr == nil {
+					sessionTarget = sess.Target
+				}
+			}
+			existingSubs, existingTLS := loadExistingEntitySetsFromStore(sa.coordinator.store, sa.sessionID)
+			synthetic := synthesizeEntities(sa.sessionID, decision.Tool, findings, existingSubs, existingTLS, sessionTarget)
+			if len(synthetic) > 0 {
+				synthInserted, synthErr := sa.coordinator.store.SaveFindings(sa.sessionID, synthetic)
+				if synthErr != nil {
+					log.Printf("[subagent:%s] Failed to save synthetic entities: %v", sa.id, synthErr)
+				} else {
+					inserted += synthInserted
+				}
+				findings = append(findings, synthetic...)
+			}
 		}
 
 		// Ingest findings into the recon tree (hierarchical overlay).

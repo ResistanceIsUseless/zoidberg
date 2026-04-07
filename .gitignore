@@ -54,3 +54,8 @@ tmp/
 
 # OpenCode / Claude
 .claude/
+
+# Large community wordlists (downloaded at build/setup time)
+tools/wordlists/assetnote-*.txt
+tools/wordlists/n0kovo-*.txt
+tools/wordlists/boom-fuzz.txt

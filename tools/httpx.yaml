@@ -39,6 +39,9 @@ presets:
   headers:
     flags: "-title -status-code -response-header -follow-redirects"
     description: "Include full response headers"
+  web_ports:
+    flags: "-title -status-code -tech-detect -follow-redirects -ports 80,443,999,1080,1880,1098,1099,2379,2443,3128,3443,3632,4001,4443,4848,5001,5002,5443,5800,5836,5985,5986,6002,6379,6782-6784,6739,6443,7001,7002,7071,7443,8000-8010,8080,8081,8118,8443,8444,8500,8888,9001,9060,9090,9093,9099,9100,9443,9901,9999,10000,10250,10255,10256,38801,53281"
+    description: "Probe a domain/IP across all curated HTTP ports. Discovers web services on non-standard ports (app servers, management UIs, API gateways, Kubernetes). Use when you have domains/IPs but don't know which ports serve HTTP."
 
 parsing:
   format: "jsonl"

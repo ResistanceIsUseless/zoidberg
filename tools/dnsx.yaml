@@ -2,7 +2,7 @@
 name: dnsx
 description: "DNS toolkit — resolves, brute-forces, and queries multiple record types for domains. Accepts domain list via stdin."
 install: "go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@latest"
-command: "dnsx -json -silent {flags}"
+command: "dnsx -json -silent {flags} {wordlist_flag}"
 timeout: 300
 
 timeout_tips:
@@ -34,8 +34,10 @@ presets:
     flags: "-a -aaaa -cname -mx -ns -txt -soa -resp"
     description: "Query all common record types"
   brute:
-    flags: "-w /usr/share/seclists/Discovery/DNS/subdomains-top1million-5000.txt -a -resp"
+    flags: "-a -resp"
     description: "Subdomain brute-force with resolution"
+    params:
+      wordlist: "dns:subdomains-5k"
   wildcard:
     flags: "-a -resp -wd"
     description: "Resolve with wildcard detection"

@@ -288,6 +288,9 @@ func main() {
 	}
 	runner.SetLimiter(ratelimit.NewToolLimiter(toolRLCfg))
 
+	// Wire wordlist config for path resolution (category names → absolute paths).
+	runner.SetWordlistConfig(&cfg.Tools.Wordlists)
+
 	parser := tools.NewParserEngine()
 
 	// Handle graceful shutdown (shared by all modes).

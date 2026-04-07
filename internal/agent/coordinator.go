@@ -325,6 +325,7 @@ func (c *Coordinator) buildMainAgentContext(
 	if err != nil {
 		return nil, nil, fmt.Errorf("build context: %w", err)
 	}
+	agentCtx.WordlistCatalog = buildWordlistCatalog(&c.config.Tools.Wordlists)
 
 	gap := IdentifyGap(agentCtx, c.registry)
 	return agentCtx, gap, nil
