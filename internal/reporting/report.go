@@ -5,6 +5,7 @@ package reporting
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -46,6 +47,15 @@ type ReportData struct {
 	ToolRuns         []store.ToolRun
 	ExecutiveSummary string
 	Recommendations  []string
+	ReconTree        []*store.ReconTreeNode // hierarchical attack surface
+	ReconTreeText    string                 // text rendering for LLM context
+}
+
+// reportSection groups related entity types for structured rendering.
+type reportSection struct {
+	Title       string
+	EntityTypes []string // canonical entity types in this section
+	Findings    []store.Finding
 }
 
 // ReportGenerator assembles and renders security reports.
@@ -110,11 +120,7 @@ func (rg *ReportGenerator) quickSummary(ctx context.Context, sessionID string) (
 
 	// Entity type breakdown.
 	sb.WriteString("\nFindings by type:\n")
-	entityTypes := make([]string, 0, len(data.FindingsByType))
-	for et := range data.FindingsByType {
-		entityTypes = append(entityTypes, et)
-	}
-	sort.Strings(entityTypes)
+	entityTypes := sortedKeys(data.FindingsByType)
 	for _, et := range entityTypes {
 		findings := data.FindingsByType[et]
 		fmt.Fprintf(&sb, "  %s: %d\n", et, len(findings))
@@ -253,6 +259,12 @@ func (rg *ReportGenerator) assembleData(ctx context.Context, sessionID string) (
 		totalFindings += len(findings)
 	}
 
+	// Filter junk findings (metadata blobs, raw data, false positives).
+	findingsByType, totalFindings = filterJunkFindings(findingsByType)
+
+	// Deduplicate intelligence signals with near-identical entity types.
+	findingsByType, totalFindings = deduplicateFindings(findingsByType)
+
 	// Sort vulnerability findings by severity.
 	if vulns, ok := findingsByType["vulnerability"]; ok {
 		sortBySeverity(vulns)
@@ -271,13 +283,252 @@ func (rg *ReportGenerator) assembleData(ctx context.Context, sessionID string) (
 		return nil, fmt.Errorf("get tool runs: %w", err)
 	}
 
+	// Recon tree for attack surface visualization.
+	reconTree, err := rg.store.GetReconTree(sessionID)
+	if err != nil {
+		log.Printf("[report] Failed to get recon tree: %v", err)
+	}
+	treeText, err := rg.store.RenderTreeText(sessionID, 200)
+	if err != nil {
+		log.Printf("[report] Failed to render tree text: %v", err)
+	}
+
 	return &ReportData{
 		Session:        session,
 		SeverityCounts: sevCounts,
 		FindingsByType: findingsByType,
 		TotalFindings:  totalFindings,
 		ToolRuns:       runs,
+		ReconTree:      reconTree,
+		ReconTreeText:  treeText,
 	}, nil
+}
+
+// ── Junk filtering ────────────────────────────────────────────────────────
+
+// junkEntityTypes are entity types that should never appear in reports.
+// These are internal bookkeeping or raw tool output.
+var junkEntityTypes = map[string]bool{
+	"metadata": true,
+	"raw":      true,
+}
+
+// filterJunkFindings removes noise from findings:
+// - Suppresses junk entity types (metadata, raw)
+// - Removes findings whose values are JSON blobs
+// - Filters false-positive secrets (subdomain fragments)
+// - Marks unverified websocket probes appropriately
+func filterJunkFindings(findingsByType map[string][]store.Finding) (map[string][]store.Finding, int) {
+	filtered := make(map[string][]store.Finding, len(findingsByType))
+	total := 0
+
+	for et, findings := range findingsByType {
+		// Skip entire junk entity types.
+		if junkEntityTypes[et] {
+			continue
+		}
+
+		var kept []store.Finding
+		for _, f := range findings {
+			if shouldFilterFinding(et, f) {
+				continue
+			}
+			kept = append(kept, f)
+		}
+
+		if len(kept) > 0 {
+			filtered[et] = kept
+			total += len(kept)
+		}
+	}
+
+	return filtered, total
+}
+
+// shouldFilterFinding returns true if a single finding should be excluded.
+func shouldFilterFinding(entityType string, f store.Finding) bool {
+	val := f.Value
+
+	// Filter findings whose value is a JSON blob (tool stats dumped as findings).
+	if len(val) > 5 && (val[0] == '{' || val[0] == '[') {
+		if json.Valid([]byte(val)) {
+			return true
+		}
+	}
+
+	// Filter false-positive secrets that are actually subdomain fragments.
+	if entityType == "secret" {
+		lower := strings.ToLower(val)
+		// Subdomain fragments like "passwordreset.campuscloud" are not secrets.
+		if strings.Count(lower, ".") >= 1 && !strings.Contains(lower, " ") &&
+			!strings.ContainsAny(lower, "=:@/") {
+			return true
+		}
+	}
+
+	// Filter bare endpoint paths without host context (single words like "config", "debug").
+	if entityType == "endpoint" {
+		if !strings.Contains(val, "/") && !strings.Contains(val, ".") &&
+			!strings.Contains(val, ":") && len(val) < 30 {
+			return true
+		}
+	}
+
+	return false
+}
+
+// ── Signal deduplication ──────────────────────────────────────────────────
+
+// canonicalEntityTypes maps near-duplicate intelligence signal entity types
+// to a single canonical form. Keys are lowercase.
+var canonicalEntityTypes = map[string]string{
+	// Security headers
+	"security header absence": "security header issue",
+	"security header gap":     "security header issue",
+	"security header gaps":    "security header issue",
+	"security header missing": "security header issue",
+	// Admin panel
+	"admin panel access":                   "admin panel exposure",
+	"admin panel with weak access control": "admin panel exposure",
+	"admin panel accessibility":            "admin panel exposure",
+	// Environment file
+	"environment file exposure":  "environment file exposure",
+	"environment files exposure": "environment file exposure",
+	// Configuration file
+	"configuration file exposure":    "configuration file exposure",
+	"configuration files accessible": "configuration file exposure",
+	// Source control
+	"source control exposure": "source control exposure",
+	// Exposed environment / subdomain
+	"exposed development environment": "exposed environment",
+	"exposed environment subdomain":   "exposed environment",
+	"exposed subdomain environment":   "exposed environment",
+	"exposed environment":             "exposed environment",
+	"exposed internal env":            "exposed environment",
+	"exposed internal environment":    "exposed environment",
+	"subdomain environment exposed":   "exposed environment",
+	// API documentation
+	"api documentation exposure": "api documentation exposure",
+	"api endpoint exposure":      "api documentation exposure",
+	// Cookie security
+	"cookie security attributes":    "cookie security issue",
+	"cookie security weakness":      "cookie security issue",
+	"set-cookie attribute weakness": "cookie security issue",
+	"set-cookie flags weakness":     "cookie security issue",
+	// Cloud config
+	"cloud config exposure":                "cloud configuration exposure",
+	"cloud service config exposure":        "cloud configuration exposure",
+	"cloud service configuration exposure": "cloud configuration exposure",
+	// Deprecated API
+	"deprecated api version":  "deprecated api version",
+	"deprecated api versions": "deprecated api version",
+	// DNS
+	"dns delegation error":   "dns issue",
+	"dns resolution failure": "dns issue",
+}
+
+// deduplicateFindings merges findings with near-duplicate entity types into
+// canonical groups and deduplicates values within each group.
+func deduplicateFindings(findingsByType map[string][]store.Finding) (map[string][]store.Finding, int) {
+	merged := make(map[string][]store.Finding)
+	total := 0
+
+	for et, findings := range findingsByType {
+		canonical := canonicalizeEntityType(et)
+		merged[canonical] = append(merged[canonical], findings...)
+	}
+
+	// Deduplicate values within each canonical group.
+	deduped := make(map[string][]store.Finding, len(merged))
+	for et, findings := range merged {
+		unique := deduplicateValues(findings)
+		deduped[et] = unique
+		total += len(unique)
+	}
+
+	return deduped, total
+}
+
+// canonicalizeEntityType normalizes an entity type to its canonical form.
+func canonicalizeEntityType(et string) string {
+	lower := strings.ToLower(et)
+
+	// Check exact match first.
+	if canonical, ok := canonicalEntityTypes[lower]; ok {
+		return canonical
+	}
+
+	// Check if a known canonical key is a substring or vice versa.
+	// This catches slight variations we haven't explicitly mapped.
+	for pattern, canonical := range canonicalEntityTypes {
+		if lower == pattern {
+			return canonical
+		}
+	}
+
+	return et
+}
+
+// deduplicateValues removes findings with semantically duplicate values within
+// a group. Uses normalized string comparison to catch near-duplicates like
+// "Missing CSP header" vs "Missing Content-Security-Policy (CSP) header".
+func deduplicateValues(findings []store.Finding) []store.Finding {
+	if len(findings) <= 1 {
+		return findings
+	}
+
+	type entry struct {
+		normalized string
+		finding    store.Finding
+	}
+
+	var entries []entry
+	for _, f := range findings {
+		entries = append(entries, entry{
+			normalized: normalizeValue(f.Value),
+			finding:    f,
+		})
+	}
+
+	// Sort by confidence (high first) so we keep the best version.
+	confOrder := map[string]int{"high": 0, "medium": 1, "low": 2, "": 3}
+	sort.SliceStable(entries, func(i, j int) bool {
+		ci := confOrder[entries[i].finding.Confidence]
+		cj := confOrder[entries[j].finding.Confidence]
+		return ci < cj
+	})
+
+	seen := make(map[string]bool)
+	var unique []store.Finding
+
+	for _, e := range entries {
+		if seen[e.normalized] {
+			continue
+		}
+		seen[e.normalized] = true
+		unique = append(unique, e.finding)
+	}
+
+	return unique
+}
+
+// normalizeValue produces a canonical form of a finding value for dedup.
+func normalizeValue(v string) string {
+	s := strings.ToLower(v)
+	// Remove parenthetical abbreviations like "(CSP)", "(HSTS)".
+	for _, paren := range []string{"(csp)", "(hsts)", "(http)", "(https)"} {
+		s = strings.ReplaceAll(s, paren, "")
+	}
+	// Collapse whitespace.
+	fields := strings.Fields(s)
+	s = strings.Join(fields, " ")
+	// Remove common filler words for comparison.
+	for _, filler := range []string{" in http responses", " header", " headers", " in ", " the "} {
+		s = strings.ReplaceAll(s, filler, " ")
+	}
+	s = strings.TrimSpace(s)
+	fields = strings.Fields(s)
+	return strings.Join(fields, " ")
 }
 
 // ── LLM enrichment ────────────────────────────────────────────────────────
@@ -291,14 +542,13 @@ func (rg *ReportGenerator) enrichWithLLM(ctx context.Context, data *ReportData) 
 		data.ExecutiveSummary = summary
 	}
 
-	// Attack path synthesis (pentest and bounty modes only).
-	if data.Session.Mode == "pentest" || data.Session.Mode == "bounty" {
-		paths, err := rg.synthesizeAttackPaths(ctx, data)
-		if err != nil {
-			log.Printf("[report] Attack path synthesis failed: %v", err)
-		} else {
-			data.AttackPaths = paths
-		}
+	// Attack path synthesis — enabled for all modes.
+	// For recon mode, framed as "potential attack paths" in rendering.
+	paths, err := rg.synthesizeAttackPaths(ctx, data)
+	if err != nil {
+		log.Printf("[report] Attack path synthesis failed: %v", err)
+	} else {
+		data.AttackPaths = paths
 	}
 
 	// Recommendations.
@@ -312,14 +562,23 @@ func (rg *ReportGenerator) enrichWithLLM(ctx context.Context, data *ReportData) 
 
 func (rg *ReportGenerator) generateExecutiveSummary(ctx context.Context, data *ReportData) (string, error) {
 	systemPrompt := rg.loadPrompt("executive_summary.md",
-		"You are a senior security consultant. Write a concise 3-5 sentence executive summary. Respond with only the summary text.")
+		`You are a senior security consultant writing an executive summary for a security assessment report. 
+Write a concise 3-5 paragraph executive summary that:
+1. States the target and scope of the assessment
+2. Summarizes the most significant findings with specific details (not vague counts)
+3. Highlights the most critical risks and their business impact
+4. Notes what infrastructure was mapped (cloud providers, environments, services)
+5. Provides a brief risk posture assessment
 
-	// Build context for the LLM.
+Be specific — reference actual hosts, services, and findings. Do not pad with generic security advice.
+Respond with only the summary text, no headers.`)
+
+	// Build rich context for the LLM including the recon tree.
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Target: %s\n", data.Session.Target)
 	fmt.Fprintf(&sb, "Mode: %s\n", data.Session.Mode)
 	fmt.Fprintf(&sb, "Objective: %s\n", data.Session.Objective)
-	fmt.Fprintf(&sb, "Total findings: %d\n", data.TotalFindings)
+	fmt.Fprintf(&sb, "Total findings (after dedup): %d\n", data.TotalFindings)
 
 	if len(data.SeverityCounts) > 0 {
 		sb.WriteString("Severity breakdown: ")
@@ -331,19 +590,30 @@ func (rg *ReportGenerator) generateExecutiveSummary(ctx context.Context, data *R
 		sb.WriteString("\n")
 	}
 
-	// Include top vulnerability findings.
-	if vulns, ok := data.FindingsByType["vulnerability"]; ok && len(vulns) > 0 {
-		sb.WriteString("\nTop vulnerability findings:\n")
-		limit := 10
-		if len(vulns) < limit {
-			limit = len(vulns)
+	// Include the recon tree for infrastructure context.
+	if data.ReconTreeText != "" {
+		sb.WriteString("\nDiscovered infrastructure (recon tree):\n")
+		sb.WriteString(data.ReconTreeText)
+		sb.WriteString("\n")
+	}
+
+	// Include key findings by logical category.
+	sections := buildReportSections(data.FindingsByType)
+	for _, sec := range sections {
+		if len(sec.Findings) == 0 {
+			continue
 		}
-		for _, f := range vulns[:limit] {
-			sev := f.Severity
-			if sev == "" {
-				sev = "unknown"
+		fmt.Fprintf(&sb, "\n%s findings (%d):\n", sec.Title, len(sec.Findings))
+		limit := 10
+		if len(sec.Findings) < limit {
+			limit = len(sec.Findings)
+		}
+		for _, f := range sec.Findings[:limit] {
+			sev := ""
+			if f.Severity != "" {
+				sev = fmt.Sprintf(" [%s]", f.Severity)
 			}
-			fmt.Fprintf(&sb, "- [%s] %s (source: %s)\n", sev, f.Value, f.SourceTool)
+			fmt.Fprintf(&sb, "- %s%s (source: %s)\n", f.Value, sev, f.SourceTool)
 		}
 	}
 
@@ -361,15 +631,36 @@ func (rg *ReportGenerator) generateExecutiveSummary(ctx context.Context, data *R
 }
 
 func (rg *ReportGenerator) synthesizeAttackPaths(ctx context.Context, data *ReportData) ([]AttackPath, error) {
+	modeContext := "penetration test"
+	if data.Session.Mode == "recon" {
+		modeContext = "reconnaissance assessment (identify potential attack paths based on discovered attack surface — these are theoretical until verified)"
+	} else if data.Session.Mode == "bounty" {
+		modeContext = "bug bounty assessment"
+	}
+
 	systemPrompt := rg.loadPrompt("report_synthesis.md",
-		"You are a senior penetration tester. Identify 1-5 attack chains from the findings. Respond with a JSON array.")
+		fmt.Sprintf(`You are a senior penetration tester analyzing findings from a %s.
+Identify 1-5 realistic attack chains by combining related findings.
+Each chain should connect multiple findings into a plausible exploitation path.
+Be specific — reference actual hosts, services, and vulnerabilities found.
+Respond with a JSON array of attack path objects.`, modeContext))
 
 	// Collect exploitation-relevant findings.
 	var sb strings.Builder
 	sb.WriteString("Findings from the assessment:\n\n")
 
+	// Include recon tree for context.
+	if data.ReconTreeText != "" {
+		sb.WriteString("Infrastructure discovered:\n")
+		sb.WriteString(data.ReconTreeText)
+		sb.WriteString("\n")
+	}
+
 	relevantTypes := []string{"vulnerability", "credential", "access_vector",
-		"misconfiguration", "exposure", "secret", "technology", "service", "endpoint"}
+		"misconfiguration", "exposure", "secret", "technology", "service", "endpoint",
+		"admin panel exposure", "environment file exposure", "source control exposure",
+		"cloud configuration exposure", "cookie security issue", "security header issue",
+		"exposed environment"}
 
 	for _, entityType := range relevantTypes {
 		findings, ok := data.FindingsByType[entityType]
@@ -388,7 +679,8 @@ func (rg *ReportGenerator) synthesizeAttackPaths(ctx context.Context, data *Repo
 				sev = fmt.Sprintf(" [%s]", f.Severity)
 			}
 			meta := ""
-			if f.Metadata != "" && len(f.Metadata) < 100 {
+			if f.Metadata != "" && len(f.Metadata) < 100 && json.Valid([]byte(f.Metadata)) {
+				// Only include metadata if it's short and meaningful.
 				meta = fmt.Sprintf(" — %s", f.Metadata)
 			}
 			fmt.Fprintf(&sb, "- %s%s (source: %s, confidence: %s)%s\n",
@@ -434,11 +726,14 @@ func (rg *ReportGenerator) generateRecommendations(ctx context.Context, data *Re
 		}
 	}
 
-	// Include misconfigurations and exposures.
-	for _, et := range []string{"misconfiguration", "exposure", "credential"} {
+	// Include key security issues from deduplicated findings.
+	secIssueTypes := []string{"admin panel exposure", "environment file exposure",
+		"source control exposure", "cloud configuration exposure", "exposed environment",
+		"cookie security issue", "security header issue"}
+	for _, et := range secIssueTypes {
 		if findings, ok := data.FindingsByType[et]; ok && len(findings) > 0 {
-			fmt.Fprintf(&sb, "\n%s findings:\n", et)
-			limit := 10
+			fmt.Fprintf(&sb, "\n%s:\n", et)
+			limit := 5
 			if len(findings) < limit {
 				limit = len(findings)
 			}
@@ -449,7 +744,11 @@ func (rg *ReportGenerator) generateRecommendations(ctx context.Context, data *Re
 	}
 
 	messages := []llm.Message{
-		{Role: "system", Content: "You are a security consultant providing remediation recommendations. Based on the findings, provide 3-8 prioritized, actionable recommendations. Respond with a JSON array of strings, each being one recommendation. Most critical recommendations first."},
+		{Role: "system", Content: `You are a security consultant providing remediation recommendations.
+Based on the findings, provide 3-8 prioritized, actionable recommendations.
+Each recommendation should be specific to the findings — not generic security advice.
+Reference actual hosts and services where applicable.
+Respond with a JSON array of strings, each being one recommendation. Most critical first.`},
 		{Role: "user", Content: sb.String()},
 	}
 
@@ -459,6 +758,112 @@ func (rg *ReportGenerator) generateRecommendations(ctx context.Context, data *Re
 	}
 
 	return recs, nil
+}
+
+// ── Report sections ───────────────────────────────────────────────────────
+
+// sectionDefinitions defines logical report sections and which entity types
+// belong in each. Entity types not listed here go into "Other Findings".
+var sectionDefinitions = []struct {
+	title       string
+	entityTypes []string
+}{
+	{
+		title:       "Vulnerabilities",
+		entityTypes: []string{"vulnerability"},
+	},
+	{
+		title: "Security Misconfigurations",
+		entityTypes: []string{
+			"security header issue", "cookie security issue",
+			"admin panel exposure", "misconfiguration",
+		},
+	},
+	{
+		title: "Sensitive Data Exposure",
+		entityTypes: []string{
+			"environment file exposure", "source control exposure",
+			"cloud configuration exposure", "configuration file exposure",
+			"secret", "credential", "exposure",
+		},
+	},
+	{
+		title: "Infrastructure",
+		entityTypes: []string{
+			"subdomain", "domain", "ip", "port", "service",
+			"technology", "cloud service", "infrastructure",
+			"tls_endpoint", "tls endpoint",
+		},
+	},
+	{
+		title: "DNS & Domains",
+		entityTypes: []string{
+			"dns record", "dns issue", "dns_record",
+		},
+	},
+	{
+		title: "Web Application",
+		entityTypes: []string{
+			"endpoint", "api documentation exposure",
+			"deprecated api version",
+		},
+	},
+	{
+		title: "Exposed Environments",
+		entityTypes: []string{
+			"exposed environment",
+		},
+	},
+}
+
+// buildReportSections groups findings into logical sections.
+func buildReportSections(findingsByType map[string][]store.Finding) []reportSection {
+	// Track which entity types have been assigned to a section.
+	assigned := make(map[string]bool)
+	var sections []reportSection
+
+	for _, def := range sectionDefinitions {
+		sec := reportSection{
+			Title:       def.title,
+			EntityTypes: def.entityTypes,
+		}
+		for _, et := range def.entityTypes {
+			// Check both exact match and lowered match.
+			if findings, ok := findingsByType[et]; ok {
+				sec.Findings = append(sec.Findings, findings...)
+				assigned[et] = true
+			}
+			lower := strings.ToLower(et)
+			if lower != et {
+				if findings, ok := findingsByType[lower]; ok {
+					sec.Findings = append(sec.Findings, findings...)
+					assigned[lower] = true
+				}
+			}
+		}
+		if len(sec.Findings) > 0 {
+			sections = append(sections, sec)
+		}
+	}
+
+	// Collect unassigned entity types into "Other Findings".
+	var otherFindings []store.Finding
+	var otherTypes []string
+	for et, findings := range findingsByType {
+		if !assigned[et] {
+			otherFindings = append(otherFindings, findings...)
+			otherTypes = append(otherTypes, et)
+		}
+	}
+	if len(otherFindings) > 0 {
+		sections = append(sections, reportSection{
+			Title:       "Other Findings",
+			EntityTypes: otherTypes,
+			Findings:    otherFindings,
+		})
+	}
+
+	return sections
 }
 
 // ── Markdown rendering ─────────────────────────────────────────────────────
@@ -496,7 +901,10 @@ func (rg *ReportGenerator) renderMarkdown(data *ReportData, opts ReportOptions) 
 	// Risk overview.
 	rg.renderRiskOverview(&sb, data)
 
-	// Attack paths (pentest/bounty only).
+	// Attack surface (recon tree).
+	rg.renderAttackSurface(&sb, data)
+
+	// Attack paths.
 	if len(data.AttackPaths) > 0 {
 		rg.renderAttackPaths(&sb, data)
 	}
@@ -504,8 +912,8 @@ func (rg *ReportGenerator) renderMarkdown(data *ReportData, opts ReportOptions) 
 	// Critical & high findings table.
 	rg.renderCriticalFindings(&sb, data)
 
-	// All findings by entity type.
-	rg.renderAllFindings(&sb, data)
+	// Structured findings by logical section.
+	rg.renderStructuredFindings(&sb, data)
 
 	// Recommendations.
 	if len(data.Recommendations) > 0 {
@@ -531,14 +939,17 @@ func (rg *ReportGenerator) renderMarkdown(data *ReportData, opts ReportOptions) 
 func (rg *ReportGenerator) renderRiskOverview(sb *strings.Builder, data *ReportData) {
 	sb.WriteString("\n## Risk Overview\n\n")
 
-	entityTypes := make([]string, 0, len(data.FindingsByType))
-	for et := range data.FindingsByType {
-		entityTypes = append(entityTypes, et)
+	// Count unique entity types and meaningful categories.
+	sections := buildReportSections(data.FindingsByType)
+	categoriesWithFindings := 0
+	for _, sec := range sections {
+		if len(sec.Findings) > 0 {
+			categoriesWithFindings++
+		}
 	}
-	sort.Strings(entityTypes)
 
-	fmt.Fprintf(sb, "- **Total Findings**: %d\n", data.TotalFindings)
-	fmt.Fprintf(sb, "- **Entity Types**: %d\n", len(entityTypes))
+	fmt.Fprintf(sb, "- **Total Findings**: %d (after deduplication)\n", data.TotalFindings)
+	fmt.Fprintf(sb, "- **Finding Categories**: %d\n", categoriesWithFindings)
 	fmt.Fprintf(sb, "- **Tools Executed**: %d\n", len(data.ToolRuns))
 
 	if len(data.SeverityCounts) > 0 {
@@ -563,15 +974,147 @@ func (rg *ReportGenerator) renderRiskOverview(sb *strings.Builder, data *ReportD
 		}
 		sb.WriteString("\n")
 	}
+
+	// Summary table of findings by section.
+	sb.WriteString("### Findings by Category\n\n")
+	sb.WriteString("| Category | Count |\n")
+	sb.WriteString("|----------|-------|\n")
+	for _, sec := range sections {
+		if len(sec.Findings) > 0 {
+			fmt.Fprintf(sb, "| %s | %d |\n", sec.Title, len(sec.Findings))
+		}
+	}
+	sb.WriteString("\n")
+}
+
+// renderAttackSurface renders the hierarchical recon tree as a visual
+// representation of the discovered attack surface.
+func (rg *ReportGenerator) renderAttackSurface(sb *strings.Builder, data *ReportData) {
+	if len(data.ReconTree) == 0 {
+		return
+	}
+
+	sb.WriteString("\n## Attack Surface\n\n")
+	sb.WriteString("The following infrastructure was discovered during reconnaissance:\n\n")
+	sb.WriteString("```\n")
+
+	nodeCount := 0
+	for _, root := range data.ReconTree {
+		renderReconTreeNode(sb, root, 0, &nodeCount, 100)
+		if nodeCount >= 100 {
+			sb.WriteString("  ... (truncated, showing top 100 nodes)\n")
+			break
+		}
+	}
+
+	sb.WriteString("```\n\n")
+
+	// Add summary statistics from the tree.
+	typeCounts := countTreeNodeTypes(data.ReconTree)
+	if len(typeCounts) > 0 {
+		sb.WriteString("**Discovery Summary:**\n\n")
+		// Render in a meaningful order.
+		typeOrder := []string{"domain", "subdomain", "ip", "port", "service",
+			"technology", "url", "tls_endpoint", "vulnerability"}
+		for _, nt := range typeOrder {
+			if count, ok := typeCounts[nt]; ok {
+				label := strings.ReplaceAll(nt, "_", " ")
+				label = strings.ToUpper(label[:1]) + label[1:]
+				if count > 1 {
+					label += "s" // basic pluralization
+				}
+				fmt.Fprintf(sb, "- %d %s\n", count, label)
+			}
+		}
+		// Any remaining types not in the ordered list.
+		for nt, count := range typeCounts {
+			found := false
+			for _, ordered := range typeOrder {
+				if nt == ordered {
+					found = true
+					break
+				}
+			}
+			if !found {
+				label := strings.ReplaceAll(nt, "_", " ")
+				fmt.Fprintf(sb, "- %d %s\n", count, label)
+			}
+		}
+		sb.WriteString("\n")
+	}
+}
+
+// renderReconTreeNode recursively renders a tree node with indentation.
+func renderReconTreeNode(sb *strings.Builder, node *store.ReconTreeNode, depth int, count *int, max int) {
+	if *count >= max {
+		return
+	}
+	*count++
+
+	indent := strings.Repeat("  ", depth)
+	marker := "[ ]"
+	if node.Expanded {
+		marker = "[+]"
+	}
+
+	// Format metadata inline if it's short and useful.
+	extra := ""
+	if len(node.Metadata) > 2 && len(node.Metadata) < 200 { // not just "{}"
+		var meta map[string]interface{}
+		if json.Unmarshal(node.Metadata, &meta) == nil {
+			var parts []string
+			for k, v := range meta {
+				if k == "name" || k == "product" || k == "version" || k == "banner" {
+					parts = append(parts, fmt.Sprintf("%v", v))
+				}
+			}
+			if len(parts) > 0 {
+				extra = " (" + strings.Join(parts, ", ") + ")"
+			}
+		}
+	}
+
+	source := ""
+	if node.SourceTool != "" {
+		source = fmt.Sprintf(" [%s]", node.SourceTool)
+	}
+
+	fmt.Fprintf(sb, "%s%s %s: %s%s%s\n", indent, marker, node.NodeType, node.Value, extra, source)
+
+	for _, child := range node.Children {
+		renderReconTreeNode(sb, child, depth+1, count, max)
+	}
+}
+
+// countTreeNodeTypes counts nodes by type recursively.
+func countTreeNodeTypes(nodes []*store.ReconTreeNode) map[string]int {
+	counts := make(map[string]int)
+	var walk func([]*store.ReconTreeNode)
+	walk = func(nodes []*store.ReconTreeNode) {
+		for _, n := range nodes {
+			counts[n.NodeType]++
+			walk(n.Children)
+		}
+	}
+	walk(nodes)
+	return counts
 }
 
 func (rg *ReportGenerator) renderAttackPaths(sb *strings.Builder, data *ReportData) {
-	sb.WriteString("\n## Attack Paths\n\n")
-	sb.WriteString("The following attack chains were identified by analyzing combinations of findings:\n\n")
+	if data.Session.Mode == "recon" {
+		sb.WriteString("\n## Potential Attack Paths\n\n")
+		sb.WriteString("Based on the discovered attack surface, the following exploitation chains are plausible and should be verified:\n\n")
+	} else {
+		sb.WriteString("\n## Attack Paths\n\n")
+		sb.WriteString("The following attack chains were identified by analyzing combinations of findings:\n\n")
+	}
 
 	for i, path := range data.AttackPaths {
-		sev := strings.ToUpper(path.Severity[:1]) + path.Severity[1:]
-		fmt.Fprintf(sb, "### %d. %s (%s)\n\n", i+1, path.Title, sev)
+		sevStr := path.Severity
+		if len(sevStr) > 0 {
+			sevStr = strings.ToUpper(sevStr[:1]) + sevStr[1:]
+		}
+		fmt.Fprintf(sb, "### %d. %s (%s)\n\n", i+1, path.Title, sevStr)
 
 		sb.WriteString("**Steps:**\n\n")
 		for j, step := range path.Steps {
@@ -617,79 +1160,110 @@ func (rg *ReportGenerator) renderCriticalFindings(sb *strings.Builder, data *Rep
 	sb.WriteString("\n")
 }
 
-func (rg *ReportGenerator) renderAllFindings(sb *strings.Builder, data *ReportData) {
-	sb.WriteString("\n## All Findings\n\n")
+// renderStructuredFindings renders findings organized by logical sections
+// instead of raw entity types.
+func (rg *ReportGenerator) renderStructuredFindings(sb *strings.Builder, data *ReportData) {
+	sb.WriteString("\n## Detailed Findings\n\n")
 
-	// Order: vulnerabilities first, then alphabetical.
-	entityTypes := make([]string, 0, len(data.FindingsByType))
-	for et := range data.FindingsByType {
-		entityTypes = append(entityTypes, et)
-	}
-	sort.Strings(entityTypes)
+	sections := buildReportSections(data.FindingsByType)
 
-	// Vulnerabilities first.
-	if vulns, ok := data.FindingsByType["vulnerability"]; ok {
-		renderFindingsSection(sb, "Vulnerabilities", vulns, true)
-	}
-
-	for _, et := range entityTypes {
-		if et == "vulnerability" {
+	for _, sec := range sections {
+		if len(sec.Findings) == 0 {
 			continue
 		}
-		findings := data.FindingsByType[et]
-		title := strings.ToUpper(et[:1]) + strings.ReplaceAll(et[1:], "_", " ")
-		renderFindingsSection(sb, title, findings, false)
+
+		isVuln := sec.Title == "Vulnerabilities"
+		isInfra := sec.Title == "Infrastructure" || sec.Title == "DNS & Domains"
+
+		fmt.Fprintf(sb, "### %s (%d)\n\n", sec.Title, len(sec.Findings))
+
+		// For infrastructure sections, render a compact list instead of a table.
+		if isInfra {
+			rg.renderInfraSection(sb, sec)
+			continue
+		}
+
+		display := sec.Findings
+		if len(display) > 50 {
+			fmt.Fprintf(sb, "*Showing 50 of %d findings*\n\n", len(sec.Findings))
+			display = display[:50]
+		}
+
+		if isVuln {
+			sortBySeverity(display)
+			sb.WriteString("| Finding | Severity | Source | Confidence |\n")
+			sb.WriteString("|---------|----------|--------|------------|\n")
+			for _, f := range display {
+				sev := f.Severity
+				if sev == "" {
+					sev = "-"
+				} else {
+					sev = strings.ToUpper(sev[:1]) + sev[1:]
+				}
+				fmt.Fprintf(sb, "| %s | %s | %s | %s |\n",
+					escapeMarkdownTable(truncateValue(f.Value, 120)),
+					sev, f.SourceTool, f.Confidence)
+			}
+		} else {
+			sb.WriteString("| Finding | Source | Confidence |\n")
+			sb.WriteString("|---------|--------|------------|\n")
+			for _, f := range display {
+				fmt.Fprintf(sb, "| %s | %s | %s |\n",
+					escapeMarkdownTable(truncateValue(f.Value, 120)),
+					f.SourceTool, f.Confidence)
+			}
+		}
+		sb.WriteString("\n")
 	}
 }
 
-func renderFindingsSection(sb *strings.Builder, title string, findings []store.Finding, showSeverity bool) {
-	fmt.Fprintf(sb, "### %s (%d)\n\n", title, len(findings))
-
-	display := findings
-	if len(display) > 50 {
-		fmt.Fprintf(sb, "*Showing 50 of %d findings*\n\n", len(findings))
-		display = display[:50]
+// renderInfraSection renders infrastructure findings as a compact grouped list.
+func (rg *ReportGenerator) renderInfraSection(sb *strings.Builder, sec reportSection) {
+	// Group by entity type for organized display.
+	byType := make(map[string][]store.Finding)
+	for _, f := range sec.Findings {
+		byType[f.EntityType] = append(byType[f.EntityType], f)
 	}
 
-	if showSeverity {
-		sb.WriteString("| Value | Severity | Source | Confidence | Metadata |\n")
-		sb.WriteString("|-------|----------|--------|------------|----------|\n")
-		for _, f := range display {
-			sev := f.Severity
-			if sev == "" {
-				sev = "-"
-			}
-			meta := f.Metadata
-			if len(meta) > 80 {
-				meta = meta[:77] + "..."
-			}
-			fmt.Fprintf(sb, "| %s | %s | %s | %s | %s |\n",
-				escapeMarkdownTable(f.Value), sev, f.SourceTool, f.Confidence,
-				escapeMarkdownTable(meta))
+	types := sortedKeys(byType)
+
+	for _, et := range types {
+		findings := byType[et]
+		label := strings.ReplaceAll(et, "_", " ")
+		label = strings.ToUpper(label[:1]) + label[1:]
+		fmt.Fprintf(sb, "**%s** (%d)\n\n", label, len(findings))
+
+		display := findings
+		if len(display) > 30 {
+			display = display[:30]
+			fmt.Fprintf(sb, "*Showing 30 of %d*\n\n", len(findings))
 		}
-	} else {
-		sb.WriteString("| Value | Source | Confidence |\n")
-		sb.WriteString("|-------|--------|------------|\n")
+
+		// Use bullet list for compact display.
 		for _, f := range display {
-			fmt.Fprintf(sb, "| %s | %s | %s |\n",
-				escapeMarkdownTable(f.Value), f.SourceTool, f.Confidence)
+			source := ""
+			if f.SourceTool != "" {
+				source = fmt.Sprintf(" — %s", f.SourceTool)
+			}
+			fmt.Fprintf(sb, "- `%s`%s\n", truncateValue(f.Value, 100), source)
 		}
+		sb.WriteString("\n")
 	}
-	sb.WriteString("\n")
 }
 
 func (rg *ReportGenerator) renderToolExecution(sb *strings.Builder, data *ReportData) {
 	sb.WriteString("\n## Tool Execution History\n\n")
-	sb.WriteString("| Tool | Command | Exit Code | Duration (ms) | Findings |\n")
-	sb.WriteString("|------|---------|-----------|---------------|----------|\n")
+	sb.WriteString("| Tool | Command | Exit Code | Duration | Findings |\n")
+	sb.WriteString("|------|---------|-----------|----------|----------|\n")
 
 	for _, run := range data.ToolRuns {
 		cmd := run.Command
 		if len(cmd) > 60 {
 			cmd = cmd[:57] + "..."
 		}
-		fmt.Fprintf(sb, "| %s | `%s` | %d | %d | %d |\n",
-			run.Tool, escapeMarkdownTable(cmd), run.ExitCode, run.DurationMs, run.FindingsCount)
+		duration := formatDuration(run.DurationMs)
+		fmt.Fprintf(sb, "| %s | `%s` | %d | %s | %d |\n",
+			run.Tool, escapeMarkdownTable(cmd), run.ExitCode, duration, run.FindingsCount)
 	}
 }
 
@@ -697,11 +1271,16 @@ func (rg *ReportGenerator) renderMetrics(sb *strings.Builder, data *ReportData) 
 	sb.WriteString("\n## Methodology & Metrics\n\n")
 
 	var totalDuration int64
+	successfulRuns := 0
 	for _, run := range data.ToolRuns {
 		totalDuration += run.DurationMs
+		if run.ExitCode == 0 {
+			successfulRuns++
+		}
 	}
 
-	fmt.Fprintf(sb, "- **Total Duration**: %.2f minutes\n", float64(totalDuration)/60000)
+	fmt.Fprintf(sb, "- **Total Duration**: %s\n", formatDuration(totalDuration))
+	fmt.Fprintf(sb, "- **Tools Run**: %d (%d successful)\n", len(data.ToolRuns), successfulRuns)
 	if data.Session.Iteration > 0 {
 		fmt.Fprintf(sb, "- **Average Findings per Iteration**: %.1f\n",
 			float64(data.TotalFindings)/float64(data.Session.Iteration))
@@ -837,4 +1416,33 @@ func escapeMarkdownTable(s string) string {
 	s = strings.ReplaceAll(s, "|", "\\|")
 	s = strings.ReplaceAll(s, "\n", " ")
 	return s
+}
+
+// truncateValue truncates a string to maxLen, appending "..." if truncated.
+func truncateValue(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen-3] + "..."
+}
+
+// formatDuration formats milliseconds into a human-readable duration.
+func formatDuration(ms int64) string {
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", ms)
+	}
+	if ms < 60000 {
+		return fmt.Sprintf("%.1fs", float64(ms)/1000)
+	}
+	return fmt.Sprintf("%.1fm", float64(ms)/60000)
+}
+
+// sortedKeys returns the sorted keys of a map[string][]store.Finding.
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

@@ -169,10 +169,49 @@ func NewRouter(cfg *config.Config) (*Router, error) {
 		})
 	}
 
+	// Build set of providers required by tiers (primaries). Providers that
+	// only appear in fallback chains are optional — init failures are
+	// non-fatal so the agent can still start on machines missing AWS
+	// credentials, Claude OAuth, etc.
+	requiredProviders := make(map[string]bool)
+	for _, tier := range cfg.LLM.Tiers {
+		requiredProviders[tier.Provider] = true
+	}
+
 	// Pre-initialize configured providers.
+	var removedProviders []string
 	for name := range cfg.LLM.Providers {
 		if _, err := r.getOrCreateClient(name); err != nil {
-			return nil, fmt.Errorf("init provider %s: %w", name, err)
+			if requiredProviders[name] {
+				return nil, fmt.Errorf("init provider %s: %w", name, err)
+			}
+			// Fallback-only — warn and skip.
+			log.Printf("[llm] Provider %q init failed (fallback-only, non-fatal): %v", name, err)
+			removedProviders = append(removedProviders, name)
+		}
+	}
+
+	// Prune fallback entries that reference failed providers.
+	if len(removedProviders) > 0 {
+		removed := make(map[string]bool, len(removedProviders))
+		for _, name := range removedProviders {
+			removed[name] = true
+			delete(r.clients, name)
+		}
+		for from, chain := range r.fallbacks {
+			if removed[from] {
+				delete(r.fallbacks, from)
+				continue
+			}
+			var pruned []config.FallbackEntry
+			for _, fb := range chain {
+				if removed[fb.Provider] {
+					log.Printf("[llm] Removing fallback %s → %s (provider init failed)", from, fb.Provider)
+					continue
+				}
+				pruned = append(pruned, fb)
+			}
+			r.fallbacks[from] = pruned
 		}
 	}
 

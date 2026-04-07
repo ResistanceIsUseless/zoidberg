@@ -699,7 +699,7 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 	b.WriteString("- The 'flags' arg passes raw CLI flags to the tool. Only use flags that the specific tool supports.\n")
 	b.WriteString("- Do NOT put nuclei flags (-tags, -severity, -type) on nmap, httpx, curl, or other tools.\n")
 	b.WriteString("- If unsure what flags a tool supports, use a preset instead.\n")
-	b.WriteString("- For tools that accept a 'wordlist' arg, set it to a category:name reference (e.g. 'content:quickhits', 'dns:subdomains-20k'). Use just the category name for its default list.\n")
+	b.WriteString("- WORDLISTS: When using a preset, the wordlist is already included — do NOT also set 'wordlist'. Only set the 'wordlist' arg (e.g. 'content:quickhits') when using custom flags WITHOUT a preset.\n")
 	b.WriteString("Respond ONLY as JSON:\n")
 	b.WriteString(`{"tool": "<name>", "args": {"target": "<value>", "preset": "<preset_name>"}, "reason": "<one sentence>"}`)
 	b.WriteString("\n")
@@ -876,7 +876,7 @@ func buildWordlistCatalog(wc *config.WordlistConfig) string {
 	}
 
 	var b strings.Builder
-	b.WriteString("AVAILABLE WORDLISTS (set the 'wordlist' arg to a category:name reference):\n")
+	b.WriteString("AVAILABLE WORDLISTS (these are NOT presets — only use with the 'wordlist' arg when NOT using a preset):\n")
 
 	// Sort categories for deterministic output.
 	catNames := make([]string, 0, len(wc.Categories))
@@ -896,8 +896,9 @@ func buildWordlistCatalog(wc *config.WordlistConfig) string {
 			fmt.Fprintf(&b, "    %s:%s — %s\n", catName, entry.Name, entry.Description)
 		}
 	}
-	b.WriteString("  Use \"category\" for the default list, or \"category:name\" for a specific one.\n")
-	b.WriteString("  Example: wordlist=content → common.txt, wordlist=dns:subdomains-20k → top 20k subdomains\n")
+	b.WriteString("  NOTE: Presets already include the right wordlist. Only set 'wordlist' arg when using custom flags.\n")
+	b.WriteString("  Example: {\"tool\": \"ffuf\", \"args\": {\"target\": \"...\", \"preset\": \"api\"}} — correct (preset handles wordlist)\n")
+	b.WriteString("  Example: {\"tool\": \"ffuf\", \"args\": {\"target\": \"...\", \"flags\": \"-mc 200\", \"wordlist\": \"content:quickhits\"}} — correct (custom flags + wordlist)\n")
 
 	return b.String()
 }

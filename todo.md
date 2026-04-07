@@ -552,6 +552,65 @@ Goal: Enhance all LLM intelligence profiles to be aware of the regex-based patte
 - `config.yaml` — All 6 Layer 1 output profiles enhanced (web_crawl, http_response, port_scan, vuln_scan, source_analysis, fuzz)
 - `internal/config/config.go` — All 5 Layer 2 analysis profiles enhanced (infrastructure, attack_surface, vulnerability, secrets, source_analysis)
 
+### Report Generator Rewrite — Complete
+
+Goal: Transform the flat data-dump report into a structured, analyst-quality security report with deduplication, host-centric views, and intelligent grouping.
+
+#### Problems Identified (from campuscloud.io report)
+
+- 74 entity types with massive duplication from LLM intelligence signals (e.g., "Security header absence" / "Security header gap" / "Security header gaps" — same finding 3x)
+- Admin panel findings duplicated 4 ways with slight label variation
+- Raw JSON metadata blobs dumped as finding values
+- Endpoints listed without host context (bare "config", "debug", "/")
+- False-positive secrets (subdomain fragments: "passwordreset.campuscloud")
+- 21 unverified WebSocket probe paths listed as vulnerabilities
+- DNS records as flat value dump (47 records, no grouping)
+- Recon tree (host→port→service hierarchy) available but unused
+- Attack paths only generated for pentest/bounty modes (recon excluded)
+- No logical grouping — flat alphabetical entity type tables
+
+#### Changes Implemented
+
+- [x] **Signal deduplication engine** — `canonicalEntityTypes` map normalizes 30+ intelligence signal variants to canonical forms (e.g., "Security header absence" + "Security header gap" + "Security header gaps" → "security header issue"). Within each canonical group, `deduplicateValues()` normalizes finding text (removes parenthetical abbreviations, filler words) and keeps highest-confidence version
+- [x] **Junk filtering** — `filterJunkFindings()` removes: `metadata` and `raw` entity types entirely, JSON-blob finding values, false-positive secrets (subdomain fragments without credential markers), bare endpoint words without host context
+- [x] **Recon tree attack surface section** — `renderAttackSurface()` renders `store.GetReconTree()` as visual hierarchy with `[+]`/`[ ]` expansion markers, inline metadata (product/version/banner), source tool annotations, discovery summary statistics by node type
+- [x] **Logical section grouping** — `sectionDefinitions` maps entity types into 7 report sections: Vulnerabilities, Security Misconfigurations, Sensitive Data Exposure, Infrastructure, DNS & Domains, Web Application, Exposed Environments. Unassigned types go to "Other Findings"
+- [x] **Infrastructure rendered as compact lists** — `renderInfraSection()` shows subdomains/IPs/ports as bullet lists grouped by entity type, not wide markdown tables with empty columns
+- [x] **Attack paths enabled for all modes** — removed pentest/bounty gate; recon mode framed as "Potential Attack Paths" with "theoretical until verified" caveat
+- [x] **Richer LLM context for executive summary** — feeds recon tree text + categorized findings to LLM; system prompt asks for specific hosts/services/findings (not vague counts)
+- [x] **Richer LLM context for attack paths** — includes recon tree + mode-aware system prompt
+- [x] **Richer LLM context for recommendations** — includes deduplicated security issues from canonical entity types
+- [x] **Findings by Category table** — risk overview includes per-section finding counts
+- [x] **Human-readable durations** — `formatDuration()` shows "32.5s" or "1.2m" instead of raw milliseconds
+- [x] **Value truncation** — `truncateValue()` prevents 2000-char JSON blobs from breaking table layout
+- [x] **Helper: `sortedKeys()` generic** — type-parameterized map key sorter
+
+#### ReportData Struct Changes
+
+- Added `ReconTree []*store.ReconTreeNode` — hierarchical attack surface from `store.GetReconTree()`
+- Added `ReconTreeText string` — text rendering from `store.RenderTreeText()` for LLM context
+
+#### New Report Structure
+
+1. Session Information
+2. Executive Summary (LLM — with recon tree + categorized findings context)
+3. Risk Overview (severity table + findings-by-category table)
+4. Attack Surface (recon tree visualization + discovery summary)
+5. Potential Attack Paths (LLM — all modes, mode-aware framing)
+6. Critical & High Severity Findings (table with OWASP mapping)
+7. Detailed Findings (by logical section, not raw entity type)
+8. Recommendations (LLM — with security issue context)
+9. Tool Execution History + Metrics (when IncludeStats=true)
+
+#### Verification
+
+- [x] Build clean (`go build -buildvcs=false ./cmd/zoidberg/`)
+- [x] All tests pass (`go test -buildvcs=false ./...`)
+- [x] Binary rebuilt (arm64 Mach-O)
+
+**Files modified:**
+- `internal/reporting/report.go` — Full rewrite (840 → ~900 lines)
+
 ### Deferred / Future Enhancements
 
 - [x] ~~Enhance LLM output profiles in config.yaml with regex-derived examples (so LLM catches variants regexes miss)~~ — DONE

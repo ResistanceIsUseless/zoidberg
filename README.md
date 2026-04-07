@@ -54,9 +54,30 @@ brew install trufflehog
 
 ### LLM Provider Setup
 
-Zoidberg uses Claude via OAuth (Claude Code credentials). No API key is required if you have Claude Code installed — tokens are read from macOS Keychain automatically.
+Zoidberg supports multiple LLM providers simultaneously with automatic failover. Configure providers in `config.yaml` under `llm:`, and store API keys in a `.env` file in the project root (auto-loaded on startup).
 
-For additional providers, create a `.env` file (auto-loaded on startup — no `direnv` or shell hooks needed):
+#### Supported Providers
+
+| Provider | Auth Method | Config Key | Notes |
+|----------|------------|------------|-------|
+| `anthropic` | API key | `api_key: "${ANTHROPIC_API_KEY}"` | Direct Anthropic API |
+| `claude` | OAuth | *(none — auto-detected)* | Claude Code credentials via macOS Keychain. No API key needed |
+| `bedrock` | AWS SDK | `region:`, `profile:` | Uses AWS credential chain (SSO, env vars, instance metadata) |
+| `copilot` | GitHub token | *(none — auto-detected)* | Reads from `GITHUB_TOKEN` env or `gh auth token` |
+| `azure_openai` | API key | `api_key:`, `base_url:`, `api_version:` | Azure OpenAI deployments |
+| `groq` | API key | `api_key: "${GROQ_API_KEY}"` | Fast inference (Llama, Mixtral) |
+| `gemini` | API key | `api_key: "${GEMINI_API_KEY}"` | Google Gemini models |
+| `openrouter` | API key | `api_key: "${OPENROUTER_API_KEY}"` | Multi-model proxy |
+| `nvidia` | API key | `api_key: "${NVIDIA_API_KEY}"` | NVIDIA NIM endpoints |
+| `mistral` | API key | `api_key: "${MISTRAL_API_KEY}"` | Mistral AI models |
+| `ollama` | None | `base_url: "http://localhost:11434/v1"` | Local models, OpenAI-compatible |
+| `lmstudio` | None | `base_url: "http://localhost:1234/v1"` | Local models, OpenAI-compatible |
+
+Any OpenAI-compatible endpoint works with the default client — just give it a unique name and set `base_url` + `api_key`.
+
+#### Quick Start
+
+Create a `.env` file in the project root:
 
 ```bash
 GROQ_API_KEY=gsk_...
@@ -64,13 +85,100 @@ GEMINI_API_KEY=AI...
 OPENROUTER_API_KEY=sk-or-...
 ```
 
-Run the setup wizard to configure providers interactively:
+Or run the setup wizard:
 
 ```bash
 ./zoidberg setup
 ```
 
-Or edit `config.yaml` directly. Fallback chains ensure resilience — when a provider fails, the next in the chain is tried automatically:
+#### Tiers
+
+Zoidberg routes LLM calls through four tiers based on the task:
+
+| Tier | Purpose | Recommended Model |
+|------|---------|-------------------|
+| `cheap` | Tool selection, signal analysis, quick decisions | Fast/cheap model (Haiku, Llama 3.3, Gemini Flash) |
+| `smart` | Strategic planning, complex analysis, discovery engine | Capable model (Sonnet, GPT-4o, Gemini Pro) |
+| `parse` | JSON extraction, structured output | Low-temperature model with good instruction following |
+| `chat` | User-facing responses (web UI, chat channels) | Balanced model |
+
+Configure tiers in `config.yaml`:
+
+```yaml
+llm:
+  tiers:
+    cheap:
+      provider: groq
+      model: "llama-3.3-70b-versatile"
+      max_tokens: 4096
+      temperature: 0.7
+    smart:
+      provider: anthropic
+      model: "claude-sonnet-4-5"
+      max_tokens: 4096
+      temperature: 0.7
+    parse:
+      provider: groq
+      model: "llama-3.3-70b-versatile"
+      max_tokens: 512
+      temperature: 0.1
+    chat:
+      provider: anthropic
+      model: "claude-sonnet-4-5"
+      max_tokens: 2048
+      temperature: 0.5
+```
+
+#### Fallback Chains
+
+When a provider fails (auth error, rate limit, downtime), Zoidberg walks a fallback chain. Define chains as ordered lists:
+
+```yaml
+llm:
+  fallbacks:
+    # Primary down → try these in order
+    - { from: anthropic, to: groq, model: "llama-3.3-70b-versatile" }
+    - { from: anthropic, to: gemini, model: "gemini-2.5-flash" }
+    - { from: anthropic, to: openrouter, model: "meta-llama/llama-3.3-70b-instruct" }
+    # Groq down → try Gemini, then OpenRouter
+    - { from: groq, to: gemini, model: "gemini-2.5-flash" }
+    - { from: groq, to: openrouter, model: "meta-llama/llama-3.3-70b-instruct" }
+```
+
+Each `{ from, to, model }` entry means: "when `from` fails, try `to` with `model`." Chains compose — if groq fails as a fallback for anthropic, the groq→gemini chain is also walked.
+
+**Resilience behavior:**
+- **Auth errors** (401, expired tokens) — provider disabled for 5 minutes with a user-facing instruction ("run `claude /login`" or "check API key in .env"), then auto-retried
+- **Rate limits** (429) — provider disabled for 45 seconds, then retried
+- **Transient errors** (5xx, timeouts) — provider disabled for 30 seconds, then retried
+- **Schema errors** (tool/function call mismatch) — provider disabled for the rest of the session
+- **Successful fallbacks are promoted** — subsequent calls skip the failing primary and go straight to the working fallback until the primary recovers
+
+#### Required vs Optional Providers
+
+Providers referenced by a tier (`llm.tiers.*.provider`) are **required** — if they can't initialize, Zoidberg exits with an error. This prevents starting a session with no working primary.
+
+Providers that only appear in fallback chains are **optional** — if they can't initialize (e.g., AWS credentials missing for bedrock, no GitHub token for copilot), they are silently removed from fallback chains and the agent starts normally.
+
+Similarly, API keys using `${ENV_VAR}` syntax that don't resolve are handled gracefully:
+- Required provider with missing key → fatal error
+- Fallback-only provider with missing key → warning + removed from pool
+
+#### Example: Minimal Config (Single Provider)
+
+```yaml
+llm:
+  providers:
+    groq:
+      api_key: "${GROQ_API_KEY}"
+  tiers:
+    cheap:  { provider: groq, model: "llama-3.3-70b-versatile", max_tokens: 4096, temperature: 0.7 }
+    smart:  { provider: groq, model: "llama-3.3-70b-versatile", max_tokens: 4096, temperature: 0.7 }
+    parse:  { provider: groq, model: "llama-3.3-70b-versatile", max_tokens: 512, temperature: 0.1 }
+    chat:   { provider: groq, model: "llama-3.3-70b-versatile", max_tokens: 2048, temperature: 0.5 }
+```
+
+#### Example: Multi-Provider with Fallbacks
 
 ```yaml
 llm:
@@ -81,21 +189,61 @@ llm:
       api_key: "${GROQ_API_KEY}"
     gemini:
       api_key: "${GEMINI_API_KEY}"
+    bedrock:
+      region: "us-east-1"
+      profile: "my-aws-profile"
 
   tiers:
-    cheap:
-      provider: claude
-      model: "claude-haiku-4-5"
-    smart:
-      provider: claude
-      model: "claude-sonnet-4-5"
+    cheap:  { provider: groq, model: "llama-3.3-70b-versatile", max_tokens: 4096, temperature: 0.7 }
+    smart:  { provider: claude, model: "claude-sonnet-4-5", max_tokens: 4096, temperature: 0.7 }
+    parse:  { provider: groq, model: "llama-3.3-70b-versatile", max_tokens: 512, temperature: 0.1 }
+    chat:   { provider: claude, model: "claude-sonnet-4-5", max_tokens: 2048, temperature: 0.5 }
 
   fallbacks:
+    - { from: claude, to: bedrock, model: "us.anthropic.claude-sonnet-4-20250514-v1:0" }
     - { from: claude, to: groq, model: "llama-3.3-70b-versatile" }
-    - { from: claude, to: gemini, model: "gemini-2.5-flash" }
+    - { from: groq, to: gemini, model: "gemini-2.5-flash" }
+    - { from: bedrock, to: groq, model: "llama-3.3-70b-versatile" }
 ```
 
-Providers only used in fallback chains are optional — missing API keys are silently removed at startup. Auth errors (expired OAuth tokens, invalid keys) auto-disable the provider for 5 minutes with a user-facing instruction, then retry.
+In this config, bedrock is fallback-only. On machines without AWS credentials, you'll see:
+```
+[llm] Provider "bedrock" init failed (fallback-only, non-fatal): ...
+```
+The agent starts normally and falls through to groq if claude fails.
+
+#### Azure OpenAI / Model Router
+
+```yaml
+llm:
+  providers:
+    azure_openai:
+      api_key: "${AZURE_OPENAI_API_KEY}"
+      base_url: "https://your-resource.openai.azure.com/openai/deployments/your-deployment"
+      api_version: "2025-04-01-preview"
+  tiers:
+    cheap:  { provider: azure_openai, model: "your-deployment", max_tokens: 4096, temperature: 0.7 }
+    smart:  { provider: azure_openai, model: "your-deployment", max_tokens: 4096, temperature: 0.7 }
+    parse:  { provider: azure_openai, model: "your-deployment", max_tokens: 512, temperature: 0.1 }
+    chat:   { provider: azure_openai, model: "your-deployment", max_tokens: 2048, temperature: 0.5 }
+```
+
+#### Local Models (Ollama / LM Studio)
+
+```yaml
+llm:
+  providers:
+    ollama:
+      base_url: "http://localhost:11434/v1"
+      supports_tool_use: false  # set true if your model supports function calling
+  tiers:
+    cheap:  { provider: ollama, model: "llama3.3:70b", max_tokens: 4096, temperature: 0.7 }
+    smart:  { provider: ollama, model: "llama3.3:70b", max_tokens: 4096, temperature: 0.7 }
+    parse:  { provider: ollama, model: "llama3.3:70b", max_tokens: 512, temperature: 0.1 }
+    chat:   { provider: ollama, model: "llama3.3:70b", max_tokens: 2048, temperature: 0.5 }
+```
+
+Set `supports_tool_use: false` if your model doesn't support function calling — Zoidberg will use JSON-based structured output as a fallback.
 
 ## Usage
 

@@ -6,7 +6,6 @@
 # Supports crawl mode (katana-powered JS discovery) and URL monitoring with change detection.
 name: jsrecon
 description: "JavaScript static analysis — extracts secrets, API endpoints, request parameters, HTTP call patterns, client behaviors, GraphQL operations, vulnerability patterns (DOM XSS, prototype pollution, open redirect, postMessage), and route definitions from JS source via AST parsing. Use 'crawl' preset for domain-wide JS discovery, 'url' preset for single JS file analysis."
-install: "npm install -g @nichetools/jsrecon"
 command: "{cmd:tools/scripts/jsrecon-analyze.sh} {mode:--url} {target} {flags}"
 timeout: 300
 
