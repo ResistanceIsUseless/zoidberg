@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"sync"
-	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -83,8 +82,12 @@ func (a *Agent) runConcurrent(
 	return results
 }
 
-// executeSingleTool runs one tool with retry logic and returns the result.
-// Returns nil if the tool could not be loaded.
+// executeSingleTool runs one tool through the full iteration pipeline and
+// returns the result. Uses executeToolWithRetry (shared with the main agent
+// loop) and runs all intelligence layers: pattern scanner, Layer 1 signal
+// analysis, Layer 2 discovery engine, entity synthesis, and recon tree ingestion.
+//
+// Returns nil if the tool could not be loaded or execution failed.
 func (a *Agent) executeSingleTool(
 	ctx context.Context,
 	sessionID string,
@@ -109,71 +112,117 @@ func (a *Agent) executeSingleTool(
 		decision.Args["target"] = agentCtx.Target
 	}
 
-	// Run with retry (with delay between attempts).
-	var result *tools.RunResult
-	maxAttempts := a.failTracker.MaxRetries() + 1
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		result = a.runTool(ctx, sessionID, manifest, decision.Args)
-		if result.Error == nil || ctx.Err() != nil {
-			break
-		}
-		if attempt < maxAttempts {
-			log.Printf("[agent] Tool %s failed (attempt %d/%d): %v — retrying in 2s",
-				decision.Tool, attempt, maxAttempts, result.Error)
-			select {
-			case <-time.After(2 * time.Second):
-			case <-ctx.Done():
-				return nil
-			}
-		}
-	}
+	// Smart target resolution (same as main iteration path).
+	a.resolveTargetForTool(sessionID, manifest, decision.Args)
+
+	// ── Execute tool with shared retry logic (includes timeout skip) ──
+	runResult := a.executeToolWithRetry(ctx, sessionID, manifest, decision)
 
 	a.emit("tool_complete", EventToolComplete{
 		Tool:       decision.Tool,
-		DurationMs: result.Duration.Milliseconds(),
-		ExitCode:   result.ExitCode,
+		DurationMs: runResult.Duration.Milliseconds(),
+		ExitCode:   runResult.ExitCode,
 	})
 
-	if result.Error != nil {
-		a.failTracker.RecordFailure(decision.Tool, result.Error.Error())
-		// Yield tracking for failures — treat as zero-yield for the current gap.
+	if runResult.Error != nil {
+		a.failTracker.RecordFailure(decision.Tool, runResult.Error.Error())
+		// Yield tracking for failures.
 		if a.currentGap != "" {
 			a.yieldTracker.RecordZeroYield(decision.Tool, a.currentGap)
 		}
-		a.emit("error", EventError{
-			Tool:    decision.Tool,
-			Message: result.Error.Error(),
-		})
-		log.Printf("[agent] Tool %s failed: %v", decision.Tool, result.Error)
-		a.saveToolRun(sessionID, decision, result, 0)
+
+		if isTimeout(runResult) {
+			a.emit("tool_timeout", EventToolTimeout{
+				Tool:        decision.Tool,
+				Args:        decision.Args,
+				TimeoutSec:  int(runResult.Duration.Seconds()),
+				Manifest:    manifest.Name,
+				TimeoutTips: manifest.TimeoutTips,
+			})
+		} else {
+			a.emit("error", EventError{
+				Tool:    decision.Tool,
+				Message: runResult.Error.Error(),
+			})
+		}
+
+		log.Printf("[agent] Tool %s failed: %v", decision.Tool, runResult.Error)
+		a.saveToolRun(sessionID, decision, runResult, 0)
 		return nil
 	}
 
 	a.failTracker.RecordSuccess(decision.Tool)
 
-	// Parse output.
-	parsed := a.parser.Extract(manifest, result)
+	// ── Parse output ─────────────────────────────────────────────────
+	parsed := a.parser.Extract(manifest, runResult)
 	findings := convertFindings(sessionID, decision.Tool, parsed)
 
-	// Optional LLM raw review.
-	if manifest.Parsing.LLMReview != nil && manifest.Parsing.LLMReview.Enabled {
-		if a.shouldReviewRaw(manifest, agentCtx) {
-			extras, err := a.reviewRaw(ctx, manifest, result)
-			if err != nil {
-				log.Printf("[agent] Raw review failed for %s: %v", decision.Tool, err)
-			} else {
-				findings = append(findings, extras...)
+	// ── Pattern scanner (Layer 0) — fast deterministic regex pre-filter ──
+	var signals []Signal
+	if a.patternScanner != nil && len(runResult.Stdout) > 0 {
+		patternSignals := a.patternScanner.ScanOutput(runResult.Stdout, patternScanMaxBytes)
+		if len(patternSignals) > 0 {
+			signals = append(signals, patternSignals...)
+			log.Printf("[patterns] concurrent/%s: %d pattern matches", decision.Tool, len(patternSignals))
+		}
+	}
+
+	// ── Layer 1: Intelligence signal analysis (cheap tier) ───────────
+	llmSignals, sigErr := a.analyzeOutputSignals(ctx, manifest, runResult, findings)
+	if sigErr != nil {
+		log.Printf("[intelligence] concurrent signal analysis failed for %s: %v", decision.Tool, sigErr)
+	} else if len(llmSignals) > 0 {
+		logSignals(decision.Tool, llmSignals)
+		signals = append(signals, llmSignals...)
+	}
+
+	// Emit combined signals and convert to findings.
+	if len(signals) > 0 {
+		signalFindings := signalsToFindings(sessionID, decision.Tool, signals)
+		findings = append(findings, signalFindings...)
+
+		a.emit("signals_detected", EventSignalsDetected{
+			Tool:    decision.Tool,
+			Count:   len(signals),
+			Signals: signals,
+		})
+	}
+
+	// ── Layer 2: Discovery engine — objective-focused follow-up ──────
+	if len(signals) > 0 {
+		actions, discErr := a.evaluateDiscovery(ctx, signals, agentCtx)
+		if discErr != nil {
+			log.Printf("[discovery] concurrent discovery failed for %s: %v", decision.Tool, discErr)
+		} else if len(actions) > 0 {
+			a.actionQueue.Push(actions...)
+			a.emit("discovery_actions", EventDiscoveryActions{
+				Count:   len(actions),
+				Actions: actions,
+			})
+		}
+	}
+
+	// Legacy LLM raw review — only when intelligence layers are disabled.
+	if !a.config.Intelligence.Enabled || !a.config.Intelligence.OutputProfiles {
+		if manifest.Parsing.LLMReview != nil && manifest.Parsing.LLMReview.Enabled {
+			if a.shouldReviewRaw(manifest, agentCtx) {
+				extras, err := a.reviewRaw(ctx, manifest, runResult)
+				if err != nil {
+					log.Printf("[agent] Raw review failed for %s: %v", decision.Tool, err)
+				} else {
+					findings = append(findings, extras...)
+				}
 			}
 		}
 	}
 
-	// Store tool run and raw output.
+	// ── Store findings ───────────────────────────────────────────────
 	inserted, err := a.store.SaveFindings(sessionID, findings)
 	if err != nil {
 		log.Printf("[agent] Failed to save findings for %s: %v", decision.Tool, err)
 	}
 
-	// Entity synthesis: derive tls_endpoint and backward-edge subdomain entities.
+	// ── Entity synthesis ─────────────────────────────────────────────
 	if len(findings) > 0 {
 		existingSubs, existingTLS := a.loadExistingEntitySets(sessionID)
 		synthetic := synthesizeEntities(sessionID, decision.Tool, findings, existingSubs, existingTLS, agentCtx.Target)
@@ -188,15 +237,23 @@ func (a *Agent) executeSingleTool(
 		}
 	}
 
-	runID := a.saveToolRun(sessionID, decision, result, inserted)
-	if err := a.store.SaveRawOutput(runID, result.Stdout, result.Stderr); err != nil {
+	// ── Recon tree ingestion ─────────────────────────────────────────
+	if len(findings) > 0 {
+		if treeErr := a.store.IngestFindingsToTree(sessionID, findings, decision.Tool); treeErr != nil {
+			log.Printf("[agent] Failed to ingest concurrent findings to recon tree: %v", treeErr)
+		}
+	}
+
+	// ── Save tool run + raw output ───────────────────────────────────
+	runID := a.saveToolRun(sessionID, decision, runResult, inserted)
+	if err := a.store.SaveRawOutput(runID, runResult.Stdout, runResult.Stderr); err != nil {
 		log.Printf("[agent] Failed to save raw output for %s: %v", decision.Tool, err)
 	}
 
 	return &concurrentResult{
 		decision: decision,
 		manifest: manifest,
-		result:   result,
+		result:   runResult,
 		findings: findings,
 		inserted: inserted,
 	}

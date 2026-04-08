@@ -689,42 +689,14 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 					}
 				}
 
-				// LLM backoff handling (same as gap-based path).
-				if iterResult.Skipped && strings.Contains(iterResult.SkipReason, "all providers failed") {
-					a.consecutiveLLMFailures++
-					backoff := time.Duration(1<<min(a.consecutiveLLMFailures, 6)) * time.Second
-					log.Printf("[agent] LLM unavailable (%d consecutive failures) — backing off %s", a.consecutiveLLMFailures, backoff)
-					a.emit("error", EventError{
-						Message: fmt.Sprintf("All LLM providers failed (%d consecutive). Retrying in %s.", a.consecutiveLLMFailures, backoff),
-					})
-					if a.consecutiveLLMFailures >= 5 {
-						reason := fmt.Sprintf("all LLM providers failed %d consecutive times — pausing session", a.consecutiveLLMFailures)
-						a.emit("done", EventDone{Reason: reason, Iterations: session.Iteration})
-						a.store.UpdateSessionStatus(sessionID, "stopped")
-						return fmt.Errorf("%s", reason)
-					}
-					select {
-					case <-time.After(backoff):
-					case <-ctx.Done():
-						a.store.UpdateSessionStatus(sessionID, "stopped")
-						return ctx.Err()
-					}
-					a.persistSessionCost(sessionID)
+				// LLM backoff handling.
+				if action, err := a.handleLLMFailure(ctx, sessionID, session.Iteration, iterResult); action == llmActionAbort {
+					return err
+				} else if action == llmActionContinue {
 					continue
 				}
-				if !iterResult.Skipped {
-					a.consecutiveLLMFailures = 0
-				}
 
-				// Cost update.
-				costs := a.router.GetCostSession()
-				a.emit("cost_update", EventCostUpdate{
-					SessionTotal: costs.TotalCost,
-					Tokens:       costs.TotalTokens,
-				})
-
-				a.store.IncrementIteration(sessionID)
-				a.persistSessionCost(sessionID)
+				a.emitCostAndPersist(sessionID)
 				continue // Skip the gap-based path below.
 			}
 		}
@@ -895,39 +867,14 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 						}
 					}
 
-					// LLM failure backoff (same pattern as other paths).
-					if iterResult.Skipped && strings.Contains(iterResult.SkipReason, "all providers failed") {
-						a.consecutiveLLMFailures++
-						backoff := time.Duration(1<<min(a.consecutiveLLMFailures, 6)) * time.Second
-						log.Printf("[enrichment] LLM unavailable (%d consecutive) — backing off %s", a.consecutiveLLMFailures, backoff)
-						if a.consecutiveLLMFailures >= 5 {
-							reason := fmt.Sprintf("all LLM providers failed %d consecutive times", a.consecutiveLLMFailures)
-							a.emit("done", EventDone{Reason: reason, Iterations: session.Iteration})
-							a.store.UpdateSessionStatus(sessionID, "stopped")
-							return fmt.Errorf("%s", reason)
-						}
-						select {
-						case <-time.After(backoff):
-						case <-ctx.Done():
-							a.store.UpdateSessionStatus(sessionID, "stopped")
-							return ctx.Err()
-						}
-						a.persistSessionCost(sessionID)
+					// LLM failure backoff.
+					if action, err := a.handleLLMFailure(ctx, sessionID, session.Iteration, iterResult); action == llmActionAbort {
+						return err
+					} else if action == llmActionContinue {
 						continue
 					}
-					if !iterResult.Skipped {
-						a.consecutiveLLMFailures = 0
-					}
 
-					// Cost update.
-					costs := a.router.GetCostSession()
-					a.emit("cost_update", EventCostUpdate{
-						SessionTotal: costs.TotalCost,
-						Tokens:       costs.TotalTokens,
-					})
-
-					a.store.IncrementIteration(sessionID)
-					a.persistSessionCost(sessionID)
+					a.emitCostAndPersist(sessionID)
 
 					// Periodically re-evaluate enrichment strategy (every 10 enrichment iterations).
 					if session.Iteration > 0 && session.Iteration%10 == 0 && a.enrichmentStrategy != nil {
@@ -1142,50 +1089,13 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 		iterResult := a.executeIteration(ctx, sessionID, agentCtx, gap)
 
 		// ── 5b. LLM failure backoff ──────────────────────────────────
-		// If the iteration was skipped because the LLM is unavailable (all providers
-		// failed), add exponential backoff and eventually pause the session.
-		if iterResult.Skipped && strings.Contains(iterResult.SkipReason, "all providers failed") {
-			a.consecutiveLLMFailures++
-			backoff := time.Duration(1<<min(a.consecutiveLLMFailures, 6)) * time.Second // 2s, 4s, 8s, 16s, 32s, 64s cap
-			log.Printf("[agent] LLM unavailable (%d consecutive failures) — backing off %s", a.consecutiveLLMFailures, backoff)
-			a.emit("error", EventError{
-				Message: fmt.Sprintf("All LLM providers failed (%d consecutive). Retrying in %s. Check API keys and provider status.", a.consecutiveLLMFailures, backoff),
-			})
-
-			if a.consecutiveLLMFailures >= 5 {
-				reason := fmt.Sprintf("all LLM providers failed %d consecutive times — pausing session", a.consecutiveLLMFailures)
-				a.emit("error", EventError{Message: reason})
-				a.emit("done", EventDone{Reason: reason, Iterations: session.Iteration})
-				a.store.UpdateSessionStatus(sessionID, "stopped")
-				log.Printf("[agent] %s", reason)
-				return fmt.Errorf("%s", reason)
-			}
-
-			select {
-			case <-time.After(backoff):
-			case <-ctx.Done():
-				a.store.UpdateSessionStatus(sessionID, "stopped")
-				return ctx.Err()
-			}
-			// Don't increment iteration — the LLM failure isn't a real attempt.
-			a.persistSessionCost(sessionID)
+		if action, err := a.handleLLMFailure(ctx, sessionID, session.Iteration, iterResult); action == llmActionAbort {
+			return err
+		} else if action == llmActionContinue {
 			continue
 		}
 
-		// LLM succeeded (or skip was for a non-LLM reason) — reset counter.
-		if !iterResult.Skipped {
-			a.consecutiveLLMFailures = 0
-		}
-
-		// Cost update.
-		costs := a.router.GetCostSession()
-		a.emit("cost_update", EventCostUpdate{
-			SessionTotal: costs.TotalCost,
-			Tokens:       costs.TotalTokens,
-		})
-
-		a.store.IncrementIteration(sessionID)
-		a.persistSessionCost(sessionID)
+		a.emitCostAndPersist(sessionID)
 	}
 }
 
@@ -1499,6 +1409,80 @@ func (a *Agent) shouldReviewRaw(manifest *tools.ToolManifest, agentCtx *AgentCon
 	default:
 		return false
 	}
+}
+
+// ── Iteration epilogue helpers ─────────────────────────────────────────────
+
+// llmFailureAction tells the caller what to do after handleLLMFailure.
+type llmFailureAction int
+
+const (
+	llmActionNone     llmFailureAction = iota // not an LLM failure — proceed normally
+	llmActionContinue                         // backoff applied, continue loop
+	llmActionAbort                            // circuit breaker tripped, return error
+)
+
+// handleLLMFailure checks whether an iteration was skipped due to LLM
+// unavailability and applies exponential backoff with a circuit breaker.
+// Replaces the triplicated backoff blocks that were copy-pasted across the
+// plan-guided, enrichment, and gap-heuristic execution paths.
+//
+// Returns llmActionAbort with a non-nil error if the circuit breaker trips
+// (5 consecutive failures). Returns llmActionContinue if backoff was applied
+// and the caller should continue the loop. Returns llmActionNone if this
+// was not an LLM failure and no action is needed.
+func (a *Agent) handleLLMFailure(
+	ctx context.Context,
+	sessionID string,
+	iteration int,
+	iterResult *IterationResult,
+) (llmFailureAction, error) {
+	if !iterResult.Skipped || !strings.Contains(iterResult.SkipReason, "all providers failed") {
+		// Not an LLM failure — reset counter on successful iterations.
+		if !iterResult.Skipped {
+			a.consecutiveLLMFailures = 0
+		}
+		return llmActionNone, nil
+	}
+
+	a.consecutiveLLMFailures++
+	backoff := time.Duration(1<<min(a.consecutiveLLMFailures, 6)) * time.Second
+	log.Printf("[agent] LLM unavailable (%d consecutive failures) — backing off %s",
+		a.consecutiveLLMFailures, backoff)
+	a.emit("error", EventError{
+		Message: fmt.Sprintf("All LLM providers failed (%d consecutive). Retrying in %s.",
+			a.consecutiveLLMFailures, backoff),
+	})
+
+	if a.consecutiveLLMFailures >= 5 {
+		reason := fmt.Sprintf("all LLM providers failed %d consecutive times — pausing session",
+			a.consecutiveLLMFailures)
+		a.emit("done", EventDone{Reason: reason, Iterations: iteration})
+		a.store.UpdateSessionStatus(sessionID, "stopped")
+		return llmActionAbort, fmt.Errorf("%s", reason)
+	}
+
+	select {
+	case <-time.After(backoff):
+	case <-ctx.Done():
+		a.store.UpdateSessionStatus(sessionID, "stopped")
+		return llmActionAbort, ctx.Err()
+	}
+
+	a.persistSessionCost(sessionID)
+	return llmActionContinue, nil
+}
+
+// emitCostAndPersist emits a cost_update event and persists session state.
+// This is the common epilogue that runs at the end of every iteration path.
+func (a *Agent) emitCostAndPersist(sessionID string) {
+	costs := a.router.GetCostSession()
+	a.emit("cost_update", EventCostUpdate{
+		SessionTotal: costs.TotalCost,
+		Tokens:       costs.TotalTokens,
+	})
+	a.store.IncrementIteration(sessionID)
+	a.persistSessionCost(sessionID)
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────

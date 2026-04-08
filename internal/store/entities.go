@@ -411,33 +411,18 @@ func (s *Store) UpdateEntityStatus(entityID int64, status EntityStatus) error {
 }
 
 // UpdateEntityMetadata merges new metadata into an entity's existing metadata.
+// Uses SQLite's json_patch() for an atomic single-statement merge, avoiding the
+// read-then-write race condition where concurrent sub-agents could stomp each
+// other's metadata updates.
 func (s *Store) UpdateEntityMetadata(entityID int64, newMeta map[string]interface{}) error {
-	// Read current metadata.
-	var current string
-	err := s.db.QueryRow(
-		`SELECT COALESCE(metadata, '{}') FROM entities WHERE id = ?`, entityID,
-	).Scan(&current)
+	patch, err := json.Marshal(newMeta)
 	if err != nil {
-		return fmt.Errorf("read entity metadata: %w", err)
-	}
-
-	// Merge.
-	var merged map[string]interface{}
-	if err := json.Unmarshal([]byte(current), &merged); err != nil {
-		merged = make(map[string]interface{})
-	}
-	for k, v := range newMeta {
-		merged[k] = v
-	}
-
-	data, err := json.Marshal(merged)
-	if err != nil {
-		return fmt.Errorf("marshal metadata: %w", err)
+		return fmt.Errorf("marshal metadata patch: %w", err)
 	}
 
 	_, err = s.db.Exec(
-		`UPDATE entities SET metadata = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-		string(data), entityID,
+		`UPDATE entities SET metadata = json_patch(COALESCE(metadata, '{}'), ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		string(patch), entityID,
 	)
 	return err
 }

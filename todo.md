@@ -706,3 +706,56 @@ NEO4J_URI=bolt://localhost:7687 go test ./internal/store/ -run TestNeo4j -v -tim
 - [x] Constructed graph DB display string from `cfg.GraphStore` in `main.go` — shows `sqlite (embedded)` or `neo4j (bolt://...)` based on config
 - [x] Enabled neo4j backend in `config.yaml` (`graph_store.backend: neo4j`)
 - [x] Build clean
+
+### Full Codebase Review (Apr 2026)
+
+#### CRITICAL — Must fix
+
+- [ ] **C1: Template injection** — `runner.go:727`: preset `Params` bypass `sanitizeVarValue` shell metachar filter. Fix: run sanitizer on all values in `expandTemplate`, not just user-supplied ones
+- [ ] **C2: Install command injection** — `runner.go:672`: `install()` uses `sh -c` with raw manifest string. Fix: document trust boundary or parse+exec like `Run()` does
+- [ ] **C3: ClaudeAuth race** — `claude_auth.go:128`: `inner` fields mutated under lock, then `Complete()` called after unlock. Fix: hold lock for entire Complete, or clone inner per call
+- [ ] **C4: Metadata stomp** — `entities.go:414`: `UpdateEntityMetadata` read-then-write without transaction. Fix: wrap in tx or use `json_set()` SQL
+- [ ] **C5: pipeEvents goroutine leak** — `coordinator.go:638`: `mainAgent.Events` never closed, goroutine blocks forever. Fix: close channel or use dedicated cancel context
+- [ ] **C6: Neo4j IngestEntities swallows errors** — `graph_neo4j.go:1311`: `continue` on MERGE error. Fix: accumulate errors or return on first failure
+- [ ] **C7: JSON injection in synthesis** — `synthesis.go:64,106,124`: `fmt.Sprintf` with unescaped `%s` in JSON. Fix: use `json.Marshal`
+
+#### HIGH — Should fix soon
+
+- [ ] **H1: Fallback reason wrong tool** — `agent.go:1336`, `subagent.go:725`, `agent.go:1291`: capture original tool name before reassignment
+- [ ] **H2: Session status stuck "running"** — `coordinator.go:243-311`: add `UpdateSessionStatus("done")` on normal exit, `"stopped"` on budget
+- [ ] **H3: Stale session in coordinator** — `coordinator.go:238`: re-fetch session inside loop like Agent.Run does
+- [ ] **H4: Anthropic system msg loss** — `anthropic.go:93`: concatenate system messages instead of overwriting
+- [ ] **H5: Structured output retries on ctx cancel** — `structured.go:83`: check `ctx.Err()` before JSON fallback
+- [ ] **H6: Unclassified errors bypass disable** — `client.go:316`: classify 403, malformed responses as transient
+- [ ] **H7: Cost uses req.Model not resp.Model** — `anthropic.go:241`, `openai.go:196`: use response model for costing
+- [ ] **H8: Taxonomy gaps** — `taxonomy.go:15-42`: add `tls_endpoint`, `url`, `host` to canonical types
+- [ ] **H9: N+1 UpsertEntities** — `graph_sqlite.go:176`: batch with prepared statements in transaction
+- [ ] **H10: Dual-write defaults mismatch** — `store.go:509` vs `entities.go:202`: unify parent_id/status defaults
+- [ ] **H11: RunWithStdin skips GOPATH/bin** — `runner.go:601`: extract shared binary resolution helper
+- [ ] **H12: safeEnvKeys append mutation** — `runner.go:121`: force copy with `append([]string{}, safeEnvKeys...)`
+- [ ] **H13: Unsynchronized AI review tokens** — `intelligence.go:453`: add mutex or use atomic
+- [ ] **H14: validate before defaults** — `config.go:542`: swap order or make validate tolerate zeroes
+- [ ] **H15: ANSI padding** — `ui.go:1706`: strip ANSI before measuring length
+- [ ] **H16: UTF-8 truncation** — `ui.go:728`: use `[]rune` for slicing
+
+#### MEDIUM — Refactoring opportunities
+
+- [ ] Extract 3 execution paths from `Agent.Run()` (870+ lines) into separate methods
+- [ ] Extract triplicated LLM backoff into `handleLLMFailure()` helper
+- [ ] Make `concurrent.go:executeSingleTool` use `executeToolWithRetry` and run intelligence layers
+- [ ] Close event channels after `Run()` returns
+- [ ] Fix `looksLikeIP` to use `net.ParseIP` — `agent.go:2057`
+- [ ] Cache `PatternScanner` in SubAgent struct instead of re-calling `GetPatternScanner` each turn
+- [ ] Add token budget enforcement to prompt construction in `context.go`
+- [ ] Batch Neo4j `RecallRelatedEntities` and `FindEnrichmentGaps` (N+1 → UNWIND)
+- [ ] Fix `recontree.go:455` JSON injection (use `json.Marshal`)
+- [ ] Remove dead code: `toolsForHostAgent`, `lobsterFrames`, `isAuthError`
+- [ ] Deduplicate `Run()`/`RunWithStdin()` (~170 lines shared) into `runInternal()`
+
+#### Tests — Highest-value additions
+
+- [ ] `runner_test.go` — template substitution, env filtering, command construction (prevents malformed commands)
+- [ ] `client_test.go` — Router.Complete() fallback chain with mock HTTP (prevents silent LLM failures)
+- [ ] `agent_test.go` — Run() loop with mock LLM + runner (requires DI refactor)
+- [ ] `guardrails_test.go` — scope enforcement (critical for security tool)
+- [ ] Fix existing: `neo4jTestCounter` non-atomic, `os.Setenv` → `t.Setenv`, `time.Sleep` → clock interface

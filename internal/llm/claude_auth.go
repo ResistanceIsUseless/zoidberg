@@ -125,15 +125,22 @@ func (c *ClaudeAuthClient) Complete(ctx context.Context, req CompletionRequest) 
 	// Set the OAuth token as the apiKey — the wrapped AnthropicClient sends
 	// this as x-api-key, but Anthropic also accepts it via Bearer auth.
 	// Swap the http.Client transport to inject the correct header.
+	//
+	// SAFETY: We hold the lock through the entire inner.Complete() call to
+	// prevent a race where two goroutines interleave: goroutine A sets token A
+	// then unlocks, goroutine B sets token B then unlocks, goroutine A calls
+	// Complete() but inner now has token B. Serialization is acceptable here
+	// because token resolution is cached and the HTTP call is the real bottleneck.
 	c.mu.Lock()
 	c.inner.apiKey = token
 	c.inner.http = &http.Client{
 		Timeout:   120 * time.Second,
 		Transport: &bearerTransport{token: token},
 	}
+	resp, err := c.inner.Complete(ctx, req)
 	c.mu.Unlock()
 
-	return c.inner.Complete(ctx, req)
+	return resp, err
 }
 
 // bearerTransport is an http.RoundTripper that replaces x-api-key with
