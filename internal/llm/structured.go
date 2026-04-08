@@ -439,6 +439,12 @@ func schemaFromStruct(t reflect.Type) Schema {
 			fieldSchema.Description = desc
 		}
 
+		// Add enum constraint from an "enum" struct tag if present.
+		// Format: enum:"value1,value2,value3"
+		if enumTag := field.Tag.Get("enum"); enumTag != "" {
+			fieldSchema.Enum = strings.Split(enumTag, ",")
+		}
+
 		props[name] = fieldSchema
 
 		// Field is required unless it has omitempty or is a pointer type.

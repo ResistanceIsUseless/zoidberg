@@ -24,12 +24,14 @@ import (
 
 // Signal is a classified finding from intelligence analysis.
 // Signals represent what was *discovered*, not what tool should follow up.
+// SignalType MUST be one of the canonical store.EntityTypes — the LLM is
+// constrained via JSON schema enum, and signalsToFindings normalizes any drift.
 type Signal struct {
-	SignalType string `json:"signal_type"` // e.g. "source_exposure", "db_exposed"
-	Value      string `json:"value"`       // the actual finding (URL, port, etc.)
-	Confidence string `json:"confidence"`  // high | medium | low
-	Priority   int    `json:"priority"`    // 1=critical, 2=high, 3=medium, 4=low
-	Context    string `json:"context"`     // why this matters
+	SignalType string `json:"signal_type" enum:"subdomain,domain,ip,port,service,endpoint,technology,vulnerability,secret,misconfiguration,info_disclosure,infrastructure,config_leak,fingerprint,source_file,dependency,other" description:"Category of this finding. Must be one of the allowed values."`
+	Value      string `json:"value"       description:"The specific finding: a URL, IP:port, header name, config path, etc."`
+	Confidence string `json:"confidence"  enum:"high,medium,low" description:"Confidence level of this finding."`
+	Priority   int    `json:"priority"    description:"1=critical, 2=high, 3=medium, 4=low"`
+	Context    string `json:"context"     description:"Brief explanation of why this matters for security."`
 }
 
 // outputTypeRules defines how manifest metadata maps to output types.
@@ -153,14 +155,13 @@ func (a *Agent) analyzeOutputSignals(
 }
 
 // signalsToFindings converts intelligence signals to store.Finding records.
-// Signals are stored as enriched findings in the existing findings table —
-// entity_type is freeform TEXT, metadata is freeform JSON. No schema changes.
+// Entity types are normalized to the canonical taxonomy before storage.
 func signalsToFindings(sessionID string, toolName string, signals []Signal) []store.Finding {
 	findings := make([]store.Finding, 0, len(signals))
 	for _, sig := range signals {
 		findings = append(findings, store.Finding{
 			SessionID:  sessionID,
-			EntityType: sig.SignalType,
+			EntityType: store.NormalizeEntityType(sig.SignalType),
 			Value:      sig.Value,
 			SourceTool: toolName + "/intelligence",
 			Confidence: sig.Confidence,
@@ -192,10 +193,11 @@ type AIReviewResult struct {
 
 // AIReviewSignal is a single finding from the AI review.
 type AIReviewSignal struct {
-	Finding     string              `json:"finding"`
-	Severity    string              `json:"severity"` // critical, high, medium, low, info
-	Evidence    string              `json:"evidence"`
-	Action      string              `json:"action"`
+	SignalType  string              `json:"signal_type" enum:"subdomain,domain,ip,port,service,endpoint,technology,vulnerability,secret,misconfiguration,info_disclosure,infrastructure,config_leak,fingerprint,source_file,dependency,other" description:"Category of this finding. Must be one of the allowed values."`
+	Finding     string              `json:"finding"     description:"The specific finding description."`
+	Severity    string              `json:"severity"    enum:"critical,high,medium,low,info" description:"Severity level."`
+	Evidence    string              `json:"evidence"    description:"Evidence supporting this finding."`
+	Action      string              `json:"action"      description:"Recommended follow-up action."`
 	NewEntities []AIReviewNewEntity `json:"new_entities,omitempty"`
 }
 
@@ -380,17 +382,34 @@ const defaultIntelligenceReviewSystem = `You are an expert penetration tester re
 Analyze ALL context — entity history, new data, and sibling entities — to find
 patterns, correlations, and attack chains that structural parsers cannot detect.
 Focus on the 3-5 most significant findings that should change what the agent does next.
-Respond as JSON with signals, focus_recommendation, and token_worthy fields.`
+Respond as JSON with signals, focus_recommendation, and token_worthy fields.
+
+IMPORTANT: Each signal's signal_type MUST be one of these exact values:
+subdomain, domain, ip, port, service, endpoint, technology,
+vulnerability, secret, misconfiguration, info_disclosure,
+infrastructure, config_leak, fingerprint, source_file, dependency, other
+
+Do NOT invent new signal types. Use "misconfiguration" for missing headers, weak cookies, etc.
+Use "info_disclosure" for exposed files, data leaks, etc. Use "other" only as a last resort.
+
+Each signal's "finding" field must be specific and concrete — include the actual URL, IP:port,
+header name, file path, or config value. Do NOT repeat the same finding with different wording.
+
+CRITICAL: For web-related findings (exposed files, endpoints, admin panels, config leaks, etc.),
+the "finding" MUST include the full URL with scheme and host — e.g. "https://target.example.com/.env",
+NOT just ".env" or "/.env". The entity under review contains the target host; use it to construct full URLs.`
 
 // aiReviewSignalsToFindings converts AI review signals to store.Finding records.
+// Entity types are normalized to the canonical taxonomy before storage.
 func aiReviewSignalsToFindings(sessionID, toolName, technique string, signals []AIReviewSignal) []store.Finding {
 	findings := make([]store.Finding, 0, len(signals))
 	for _, sig := range signals {
+		entityType := store.NormalizeEntityType(sig.SignalType)
 		findings = append(findings, store.Finding{
 			SessionID:  sessionID,
-			EntityType: "ai_review",
+			EntityType: entityType,
 			Value:      sig.Finding,
-			SourceTool: fmt.Sprintf("%s/ai_review/%s", toolName, technique),
+			SourceTool: fmt.Sprintf("%s/llm_review/%s", toolName, technique),
 			Confidence: severityToConfidence(sig.Severity),
 			Metadata:   fmt.Sprintf(`{"severity":%q,"evidence":%q,"action":%q,"source":"layer2"}`, sig.Severity, sig.Evidence, sig.Action),
 		})

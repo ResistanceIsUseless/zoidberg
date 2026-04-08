@@ -374,67 +374,29 @@ func shouldFilterFinding(entityType string, f store.Finding) bool {
 		}
 	}
 
+	// Filter unverified WebSocket probe candidates from webscope.
+	// These are probe URLs like wss://host/ws that webscope generates as
+	// candidates to test, not confirmed vulnerabilities.
+	if entityType == "vulnerability" && f.SourceTool == "webscope" {
+		if strings.HasPrefix(val, "wss://") || strings.HasPrefix(val, "ws://") {
+			return true
+		}
+	}
+
 	return false
 }
 
 // ── Signal deduplication ──────────────────────────────────────────────────
 
-// canonicalEntityTypes maps near-duplicate intelligence signal entity types
-// to a single canonical form. Keys are lowercase.
-var canonicalEntityTypes = map[string]string{
-	// Security headers
-	"security header absence": "security header issue",
-	"security header gap":     "security header issue",
-	"security header gaps":    "security header issue",
-	"security header missing": "security header issue",
-	// Admin panel
-	"admin panel access":                   "admin panel exposure",
-	"admin panel with weak access control": "admin panel exposure",
-	"admin panel accessibility":            "admin panel exposure",
-	// Environment file
-	"environment file exposure":  "environment file exposure",
-	"environment files exposure": "environment file exposure",
-	// Configuration file
-	"configuration file exposure":    "configuration file exposure",
-	"configuration files accessible": "configuration file exposure",
-	// Source control
-	"source control exposure": "source control exposure",
-	// Exposed environment / subdomain
-	"exposed development environment": "exposed environment",
-	"exposed environment subdomain":   "exposed environment",
-	"exposed subdomain environment":   "exposed environment",
-	"exposed environment":             "exposed environment",
-	"exposed internal env":            "exposed environment",
-	"exposed internal environment":    "exposed environment",
-	"subdomain environment exposed":   "exposed environment",
-	// API documentation
-	"api documentation exposure": "api documentation exposure",
-	"api endpoint exposure":      "api documentation exposure",
-	// Cookie security
-	"cookie security attributes":    "cookie security issue",
-	"cookie security weakness":      "cookie security issue",
-	"set-cookie attribute weakness": "cookie security issue",
-	"set-cookie flags weakness":     "cookie security issue",
-	// Cloud config
-	"cloud config exposure":                "cloud configuration exposure",
-	"cloud service config exposure":        "cloud configuration exposure",
-	"cloud service configuration exposure": "cloud configuration exposure",
-	// Deprecated API
-	"deprecated api version":  "deprecated api version",
-	"deprecated api versions": "deprecated api version",
-	// DNS
-	"dns delegation error":   "dns issue",
-	"dns resolution failure": "dns issue",
-}
-
-// deduplicateFindings merges findings with near-duplicate entity types into
-// canonical groups and deduplicates values within each group.
+// deduplicateFindings normalizes entity types to the canonical taxonomy and
+// deduplicates values within each group. Uses store.NormalizeEntityType()
+// as the single source of truth for type canonicalization.
 func deduplicateFindings(findingsByType map[string][]store.Finding) (map[string][]store.Finding, int) {
 	merged := make(map[string][]store.Finding)
 	total := 0
 
 	for et, findings := range findingsByType {
-		canonical := canonicalizeEntityType(et)
+		canonical := store.NormalizeEntityType(et)
 		merged[canonical] = append(merged[canonical], findings...)
 	}
 
@@ -449,86 +411,46 @@ func deduplicateFindings(findingsByType map[string][]store.Finding) (map[string]
 	return deduped, total
 }
 
-// canonicalizeEntityType normalizes an entity type to its canonical form.
-func canonicalizeEntityType(et string) string {
-	lower := strings.ToLower(et)
-
-	// Check exact match first.
-	if canonical, ok := canonicalEntityTypes[lower]; ok {
-		return canonical
-	}
-
-	// Check if a known canonical key is a substring or vice versa.
-	// This catches slight variations we haven't explicitly mapped.
-	for pattern, canonical := range canonicalEntityTypes {
-		if lower == pattern {
-			return canonical
-		}
-	}
-
-	return et
-}
-
-// deduplicateValues removes findings with semantically duplicate values within
-// a group. Uses normalized string comparison to catch near-duplicates like
-// "Missing CSP header" vs "Missing Content-Security-Policy (CSP) header".
+// deduplicateValues removes findings with duplicate values within a group.
+// Prefers tool-confirmed findings over AI-inferred, and higher confidence
+// over lower. Since the upstream taxonomy fix constrains LLM output,
+// exact-value dedup is sufficient — aggressive normalization is no longer needed.
 func deduplicateValues(findings []store.Finding) []store.Finding {
 	if len(findings) <= 1 {
 		return findings
 	}
 
-	type entry struct {
-		normalized string
-		finding    store.Finding
-	}
-
-	var entries []entry
-	for _, f := range findings {
-		entries = append(entries, entry{
-			normalized: normalizeValue(f.Value),
-			finding:    f,
-		})
-	}
-
-	// Sort by confidence (high first) so we keep the best version.
+	// Sort by: tool-confirmed first (no "/intelligence" or "/llm_review" suffix),
+	// then by confidence (high first), then by value length (longer = more specific).
 	confOrder := map[string]int{"high": 0, "medium": 1, "low": 2, "": 3}
-	sort.SliceStable(entries, func(i, j int) bool {
-		ci := confOrder[entries[i].finding.Confidence]
-		cj := confOrder[entries[j].finding.Confidence]
-		return ci < cj
+	sort.SliceStable(findings, func(i, j int) bool {
+		// Prefer tool-confirmed over AI-inferred.
+		iConfirmed := !strings.Contains(findings[i].SourceTool, "/")
+		jConfirmed := !strings.Contains(findings[j].SourceTool, "/")
+		if iConfirmed != jConfirmed {
+			return iConfirmed
+		}
+		ci := confOrder[findings[i].Confidence]
+		cj := confOrder[findings[j].Confidence]
+		if ci != cj {
+			return ci < cj
+		}
+		// Prefer longer (more specific) values.
+		return len(findings[i].Value) > len(findings[j].Value)
 	})
 
 	seen := make(map[string]bool)
 	var unique []store.Finding
-
-	for _, e := range entries {
-		if seen[e.normalized] {
+	for _, f := range findings {
+		key := strings.ToLower(strings.TrimSpace(f.Value))
+		if seen[key] {
 			continue
 		}
-		seen[e.normalized] = true
-		unique = append(unique, e.finding)
+		seen[key] = true
+		unique = append(unique, f)
 	}
 
 	return unique
-}
-
-// normalizeValue produces a canonical form of a finding value for dedup.
-func normalizeValue(v string) string {
-	s := strings.ToLower(v)
-	// Remove parenthetical abbreviations like "(CSP)", "(HSTS)".
-	for _, paren := range []string{"(csp)", "(hsts)", "(http)", "(https)"} {
-		s = strings.ReplaceAll(s, paren, "")
-	}
-	// Collapse whitespace.
-	fields := strings.Fields(s)
-	s = strings.Join(fields, " ")
-	// Remove common filler words for comparison.
-	for _, filler := range []string{" in http responses", " header", " headers", " in ", " the "} {
-		s = strings.ReplaceAll(s, filler, " ")
-	}
-	s = strings.TrimSpace(s)
-	fields = strings.Fields(s)
-	return strings.Join(fields, " ")
 }
 
 // ── LLM enrichment ────────────────────────────────────────────────────────
@@ -656,11 +578,9 @@ Respond with a JSON array of attack path objects.`, modeContext))
 		sb.WriteString("\n")
 	}
 
-	relevantTypes := []string{"vulnerability", "credential", "access_vector",
-		"misconfiguration", "exposure", "secret", "technology", "service", "endpoint",
-		"admin panel exposure", "environment file exposure", "source control exposure",
-		"cloud configuration exposure", "cookie security issue", "security header issue",
-		"exposed environment"}
+	relevantTypes := []string{"vulnerability", "misconfiguration", "secret",
+		"info_disclosure", "config_leak", "technology", "service", "endpoint",
+		"infrastructure"}
 
 	for _, entityType := range relevantTypes {
 		findings, ok := data.FindingsByType[entityType]
@@ -727,9 +647,8 @@ func (rg *ReportGenerator) generateRecommendations(ctx context.Context, data *Re
 	}
 
 	// Include key security issues from deduplicated findings.
-	secIssueTypes := []string{"admin panel exposure", "environment file exposure",
-		"source control exposure", "cloud configuration exposure", "exposed environment",
-		"cookie security issue", "security header issue"}
+	secIssueTypes := []string{"misconfiguration", "info_disclosure", "config_leak",
+		"infrastructure", "fingerprint"}
 	for _, et := range secIssueTypes {
 		if findings, ok := data.FindingsByType[et]; ok && len(findings) > 0 {
 			fmt.Fprintf(&sb, "\n%s:\n", et)
@@ -762,83 +681,22 @@ Respond with a JSON array of strings, each being one recommendation. Most critic
 
 // ── Report sections ───────────────────────────────────────────────────────
 
-// sectionDefinitions defines logical report sections and which entity types
-// belong in each. Entity types not listed here go into "Other Findings".
-var sectionDefinitions = []struct {
-	title       string
-	entityTypes []string
-}{
-	{
-		title:       "Vulnerabilities",
-		entityTypes: []string{"vulnerability"},
-	},
-	{
-		title: "Security Misconfigurations",
-		entityTypes: []string{
-			"security header issue", "cookie security issue",
-			"admin panel exposure", "misconfiguration",
-		},
-	},
-	{
-		title: "Sensitive Data Exposure",
-		entityTypes: []string{
-			"environment file exposure", "source control exposure",
-			"cloud configuration exposure", "configuration file exposure",
-			"secret", "credential", "exposure",
-		},
-	},
-	{
-		title: "Infrastructure",
-		entityTypes: []string{
-			"subdomain", "domain", "ip", "port", "service",
-			"technology", "cloud service", "infrastructure",
-			"tls_endpoint", "tls endpoint",
-		},
-	},
-	{
-		title: "DNS & Domains",
-		entityTypes: []string{
-			"dns record", "dns issue", "dns_record",
-		},
-	},
-	{
-		title: "Web Application",
-		entityTypes: []string{
-			"endpoint", "api documentation exposure",
-			"deprecated api version",
-		},
-	},
-	{
-		title: "Exposed Environments",
-		entityTypes: []string{
-			"exposed environment",
-		},
-	},
-}
-
-// buildReportSections groups findings into logical sections.
+// buildReportSections groups findings into logical sections using the
+// canonical taxonomy from store.EntityTypeSections (single source of truth).
 func buildReportSections(findingsByType map[string][]store.Finding) []reportSection {
 	// Track which entity types have been assigned to a section.
 	assigned := make(map[string]bool)
 	var sections []reportSection
 
-	for _, def := range sectionDefinitions {
+	for _, def := range store.EntityTypeSections {
 		sec := reportSection{
-			Title:       def.title,
-			EntityTypes: def.entityTypes,
+			Title:       def.Title,
+			EntityTypes: def.EntityTypes,
 		}
-		for _, et := range def.entityTypes {
-			// Check both exact match and lowered match.
+		for _, et := range def.EntityTypes {
 			if findings, ok := findingsByType[et]; ok {
 				sec.Findings = append(sec.Findings, findings...)
 				assigned[et] = true
-			}
-			lower := strings.ToLower(et)
-			if lower != et {
-				if findings, ok := findingsByType[lower]; ok {
-					sec.Findings = append(sec.Findings, findings...)
-					assigned[lower] = true
-				}
 			}
 		}
 		if len(sec.Findings) > 0 {
@@ -1020,9 +878,7 @@ func (rg *ReportGenerator) renderAttackSurface(sb *strings.Builder, data *Report
 			if count, ok := typeCounts[nt]; ok {
 				label := strings.ReplaceAll(nt, "_", " ")
 				label = strings.ToUpper(label[:1]) + label[1:]
-				if count > 1 {
-					label += "s" // basic pluralization
-				}
+				label = pluralize(label, count)
 				fmt.Fprintf(sb, "- %d %s\n", count, label)
 			}
 		}
@@ -1037,6 +893,8 @@ func (rg *ReportGenerator) renderAttackSurface(sb *strings.Builder, data *Report
 			}
 			if !found {
 				label := strings.ReplaceAll(nt, "_", " ")
+				label = strings.ToUpper(label[:1]) + label[1:]
+				label = pluralize(label, count)
 				fmt.Fprintf(sb, "- %d %s\n", count, label)
 			}
 		}
@@ -1145,17 +1003,22 @@ func (rg *ReportGenerator) renderCriticalFindings(sb *strings.Builder, data *Rep
 	}
 
 	sb.WriteString("\n## Critical & High Severity Findings\n\n")
-	sb.WriteString("| Finding | Severity | OWASP Category | Source | Confidence |\n")
-	sb.WriteString("|---------|----------|----------------|--------|------------|\n")
+	sb.WriteString("| Finding | Severity | Location | OWASP Category | Source | Validated |\n")
+	sb.WriteString("|---------|----------|----------|----------------|--------|----------|\n")
 
 	for _, f := range critical {
 		owasp := mapToOWASP(f)
-		fmt.Fprintf(sb, "| %s | %s | %s | %s | %s |\n",
-			escapeMarkdownTable(f.Value),
+		loc := extractLocation(f)
+		if loc == "" {
+			loc = "-"
+		}
+		fmt.Fprintf(sb, "| %s | %s | %s | %s | %s | %s |\n",
+			escapeMarkdownTable(truncateValue(f.Value, 80)),
 			strings.ToUpper(f.Severity[:1])+f.Severity[1:],
+			escapeMarkdownTable(truncateValue(loc, 50)),
 			owasp,
-			f.SourceTool,
-			f.Confidence)
+			baseToolName(f.SourceTool),
+			validationLabel(f))
 	}
 	sb.WriteString("\n")
 }
@@ -1173,7 +1036,7 @@ func (rg *ReportGenerator) renderStructuredFindings(sb *strings.Builder, data *R
 		}
 
 		isVuln := sec.Title == "Vulnerabilities"
-		isInfra := sec.Title == "Infrastructure" || sec.Title == "DNS & Domains"
+		isInfra := sec.Title == "Infrastructure"
 
 		fmt.Fprintf(sb, "### %s (%d)\n\n", sec.Title, len(sec.Findings))
 
@@ -1191,8 +1054,8 @@ func (rg *ReportGenerator) renderStructuredFindings(sb *strings.Builder, data *R
 
 		if isVuln {
 			sortBySeverity(display)
-			sb.WriteString("| Finding | Severity | Source | Confidence |\n")
-			sb.WriteString("|---------|----------|--------|------------|\n")
+			sb.WriteString("| Finding | Severity | Location | Source | Validated |\n")
+			sb.WriteString("|---------|----------|----------|--------|----------|\n")
 			for _, f := range display {
 				sev := f.Severity
 				if sev == "" {
@@ -1200,17 +1063,30 @@ func (rg *ReportGenerator) renderStructuredFindings(sb *strings.Builder, data *R
 				} else {
 					sev = strings.ToUpper(sev[:1]) + sev[1:]
 				}
-				fmt.Fprintf(sb, "| %s | %s | %s | %s |\n",
-					escapeMarkdownTable(truncateValue(f.Value, 120)),
-					sev, f.SourceTool, f.Confidence)
+				loc := extractLocation(f)
+				if loc == "" {
+					loc = "-"
+				}
+				fmt.Fprintf(sb, "| %s | %s | %s | %s | %s |\n",
+					escapeMarkdownTable(truncateValue(f.Value, 100)),
+					sev,
+					escapeMarkdownTable(truncateValue(loc, 60)),
+					baseToolName(f.SourceTool),
+					validationLabel(f))
 			}
 		} else {
-			sb.WriteString("| Finding | Source | Confidence |\n")
-			sb.WriteString("|---------|--------|------------|\n")
+			sb.WriteString("| Finding | Location | Source | Validated |\n")
+			sb.WriteString("|---------|----------|--------|----------|\n")
 			for _, f := range display {
-				fmt.Fprintf(sb, "| %s | %s | %s |\n",
-					escapeMarkdownTable(truncateValue(f.Value, 120)),
-					f.SourceTool, f.Confidence)
+				loc := extractLocation(f)
+				if loc == "" {
+					loc = "-"
+				}
+				fmt.Fprintf(sb, "| %s | %s | %s | %s |\n",
+					escapeMarkdownTable(truncateValue(f.Value, 100)),
+					escapeMarkdownTable(truncateValue(loc, 60)),
+					baseToolName(f.SourceTool),
+					validationLabel(f))
 			}
 		}
 		sb.WriteString("\n")
@@ -1361,6 +1237,142 @@ func mapToOWASP(f store.Finding) string {
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
+
+// extractLocation extracts the host:port or URL context from a finding.
+// Checks metadata JSON first (for context, evidence keys), then looks at
+// the finding value itself for URLs/hosts, then falls back to SourceTool.
+func extractLocation(f store.Finding) string {
+	// 1. If the value itself is a URL or host:port, that IS the location.
+	val := f.Value
+	if strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://") ||
+		strings.HasPrefix(val, "wss://") || strings.HasPrefix(val, "ws://") {
+		return "" // value already contains the location
+	}
+
+	// 2. Try extracting from metadata JSON.
+	if f.Metadata != "" && len(f.Metadata) > 2 {
+		var meta map[string]interface{}
+		if json.Unmarshal([]byte(f.Metadata), &meta) == nil {
+			// Intelligence layer 1 stores context with host info.
+			if ctx, ok := meta["context"].(string); ok {
+				// Extract hosts/URLs from context string.
+				host := extractHostFromContext(ctx)
+				if host != "" {
+					return host
+				}
+			}
+			// Intelligence layer 2 stores evidence.
+			if ev, ok := meta["evidence"].(string); ok {
+				host := extractHostFromContext(ev)
+				if host != "" {
+					return host
+				}
+			}
+		}
+	}
+
+	return ""
+}
+
+// extractHostFromContext extracts a hostname or URL from a context/evidence string.
+func extractHostFromContext(ctx string) string {
+	// Look for URLs first.
+	for _, prefix := range []string{"https://", "http://"} {
+		if idx := strings.Index(ctx, prefix); idx >= 0 {
+			end := idx + len(prefix)
+			for end < len(ctx) && ctx[end] != ' ' && ctx[end] != ',' && ctx[end] != ')' && ctx[end] != '\'' && ctx[end] != '"' {
+				end++
+			}
+			url := ctx[idx:end]
+			// Strip trailing punctuation.
+			url = strings.TrimRight(url, ".,;:)")
+			return url
+		}
+	}
+	// Look for hostnames (word.word.word pattern with common TLDs).
+	words := strings.Fields(ctx)
+	for _, w := range words {
+		w = strings.Trim(w, "',\"()[]")
+		if strings.Count(w, ".") >= 2 && !strings.Contains(w, " ") &&
+			len(w) > 5 && len(w) < 100 &&
+			!strings.HasPrefix(w, ".") {
+			// Accept anything that looks like a FQDN (ends with a common TLD
+			// or contains known cloud provider patterns).
+			lower := strings.ToLower(w)
+			if strings.HasSuffix(lower, ".io") || strings.HasSuffix(lower, ".com") ||
+				strings.HasSuffix(lower, ".net") || strings.HasSuffix(lower, ".org") ||
+				strings.HasSuffix(lower, ".dev") || strings.HasSuffix(lower, ".app") ||
+				strings.HasSuffix(lower, ".co") || strings.HasSuffix(lower, ".edu") ||
+				strings.HasSuffix(lower, ".gov") || strings.HasSuffix(lower, ".info") ||
+				strings.Contains(lower, "azure") || strings.Contains(lower, "cloudfront") ||
+				strings.Contains(lower, "amazonaws") || strings.Contains(lower, "cloudflare") ||
+				strings.Contains(lower, "akamai") || strings.Contains(lower, "fastly") {
+				return w
+			}
+		}
+	}
+	return ""
+}
+
+// validationLabel returns a human-readable label for how a finding was validated.
+// Tool-direct findings are "Tool-confirmed", intelligence layer findings are
+// "AI-inferred", and LLM review findings are "AI-reviewed".
+func validationLabel(f store.Finding) string {
+	src := f.SourceTool
+	if strings.Contains(src, "/intelligence") {
+		return "AI-inferred"
+	}
+	if strings.Contains(src, "/llm_review") {
+		return "AI-reviewed"
+	}
+	return "Tool-confirmed"
+}
+
+// baseToolName returns the tool name without /intelligence or /llm_review suffix.
+func baseToolName(source string) string {
+	if idx := strings.Index(source, "/"); idx >= 0 {
+		return source[:idx]
+	}
+	return source
+}
+
+// pluralize returns the proper English plural of a word.
+func pluralize(word string, count int) string {
+	if count == 1 {
+		return word
+	}
+	lower := strings.ToLower(word)
+	// Irregular plurals.
+	irregulars := map[string]string{
+		"technology":    "technologies",
+		"vulnerability": "vulnerabilities",
+		"address":       "addresses",
+		"process":       "processes",
+		"index":         "indices",
+		"entry":         "entries",
+	}
+	if plural, ok := irregulars[lower]; ok {
+		// Preserve original casing of first letter.
+		if word[0] >= 'A' && word[0] <= 'Z' {
+			return strings.ToUpper(plural[:1]) + plural[1:]
+		}
+		return plural
+	}
+	// Words ending in s, sh, ch, x, z → add "es".
+	if strings.HasSuffix(lower, "s") || strings.HasSuffix(lower, "sh") ||
+		strings.HasSuffix(lower, "ch") || strings.HasSuffix(lower, "x") ||
+		strings.HasSuffix(lower, "z") {
+		return word + "es"
+	}
+	// Words ending in y (consonant + y) → change y to ies.
+	if strings.HasSuffix(lower, "y") && len(lower) > 1 {
+		prev := lower[len(lower)-2]
+		if prev != 'a' && prev != 'e' && prev != 'i' && prev != 'o' && prev != 'u' {
+			return word[:len(word)-1] + "ies"
+		}
+	}
+	return word + "s"
+}
 
 func (rg *ReportGenerator) loadPrompt(filename, fallback string) string {
 	if rg.promptsDir == "" {

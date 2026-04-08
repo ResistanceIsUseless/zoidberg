@@ -685,7 +685,22 @@ func (c *Config) validate() error {
 // ── Default intelligence prompts ───────────────────────────────────────────
 // These are used when config.yaml doesn't provide overrides.
 
-const defaultSignalAnalysisSystem = `You are a security signal analyst. Identify significant findings in tool output that automated parsers missed. Be precise and avoid false positives. Return only a JSON array of signals.`
+const defaultSignalAnalysisSystem = `You are a security signal analyst. Identify significant findings in tool output that automated parsers missed. Be precise and avoid false positives. Return only a JSON array of signals.
+
+IMPORTANT: signal_type MUST be one of these exact values:
+subdomain, domain, ip, port, service, endpoint, technology,
+vulnerability, secret, misconfiguration, info_disclosure,
+infrastructure, config_leak, fingerprint, source_file, dependency, other
+
+Do NOT invent new signal types. Use "misconfiguration" for missing headers, weak cookies, etc.
+Use "info_disclosure" for exposed files, data leaks, etc. Use "other" only as a last resort.
+
+Each finding's "value" field must be specific and concrete — include the actual URL, IP:port,
+header name, file path, or config key. Do NOT use vague descriptions as values.
+
+CRITICAL: For web-related findings (exposed files, endpoints, admin panels, config leaks, etc.),
+the "value" MUST include the full URL with scheme and host — e.g. "https://target.example.com/.git/HEAD",
+NOT just ".git/HEAD" or "/.git/HEAD". The raw output contains the target host; use it to build full URLs.`
 
 const defaultSignalAnalysis = `Output type: %s (tool: %s)
 
@@ -705,9 +720,11 @@ RAW OUTPUT SAMPLE:
 %s
 
 Return a JSON array of signals. Each signal:
-{"signal_type": "...", "value": "...", "confidence": "high|medium|low",
- "priority": 1-4, "context": "why this matters"}
-Only report genuinely novel signals not already captured by parsers.`
+{"signal_type": "<must be from allowed list>", "value": "<specific: full URL like https://host/path, IP:port, header name>",
+ "confidence": "high|medium|low", "priority": 1-4, "context": "why this matters"}
+Only report genuinely novel signals not already captured by parsers.
+Do NOT report the same finding multiple times with different wording.
+Web findings MUST use full URLs (https://host/path), not bare paths.`
 
 const defaultDiscoveryEngineSystem = `You are a security operations expert. Given detected signals from reconnaissance, recommend specific follow-up objectives. Be precise about what needs to happen next. Describe objectives, not specific tools — the agent will select the best available tool for each objective. Only recommend objectives achievable with the available tools.`
 
