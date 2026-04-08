@@ -118,7 +118,10 @@ func (r *Runner) resolveWordlists(manifest *ToolManifest, vars map[string]string
 // security tools (httpx, nuclei, etc.) take priority over system shims.
 func (r *Runner) buildSafeEnv() []string {
 	var env []string
-	allKeys := append(safeEnvKeys, r.envPassthrough...)
+	// Force copy to avoid mutating the package-level safeEnvKeys slice.
+	allKeys := make([]string, 0, len(safeEnvKeys)+len(r.envPassthrough))
+	allKeys = append(allKeys, safeEnvKeys...)
+	allKeys = append(allKeys, r.envPassthrough...)
 
 	for _, kv := range os.Environ() {
 		eqIdx := strings.IndexByte(kv, '=')
@@ -396,22 +399,7 @@ func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[strin
 	binary := extractBinary(cmdStr)
 
 	// Prefer GOPATH/bin for security tools over system shims.
-	// Resolve the full path using the safe env PATH (which prepends GOPATH/bin).
-	safeEnv := r.buildSafeEnv()
-	var resolvedBinary string
-	for _, kv := range safeEnv {
-		if strings.HasPrefix(kv, "PATH=") {
-			pathVal := kv[5:]
-			for _, dir := range strings.Split(pathVal, string(os.PathListSeparator)) {
-				candidate := filepath.Join(dir, binary)
-				if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-					resolvedBinary = candidate
-					break
-				}
-			}
-			break
-		}
-	}
+	resolvedBinary := r.resolveBinary(binary)
 	if resolvedBinary != "" {
 		// Replace bare binary name with full path in the command string.
 		cmdStr = resolvedBinary + cmdStr[len(binary):]
@@ -599,22 +587,34 @@ func (r *Runner) RunWithStdin(ctx context.Context, manifest *ToolManifest, vars 
 	}
 
 	binary := extractBinary(cmdStr)
-	if _, err := exec.LookPath(binary); err != nil {
-		if !r.autoInstall || manifest.Install == "" {
-			result.Error = fmt.Errorf("tool %q not found in PATH", binary)
-			result.Duration = time.Since(start)
-			return result
-		}
-		if err := r.install(ctx, manifest.Install); err != nil {
-			result.Error = fmt.Errorf("auto-install failed for %s: %w", binary, err)
-			result.Duration = time.Since(start)
-			return result
-		}
-		// Verify install worked (was missing in original).
+
+	// Prefer GOPATH/bin for security tools over system shims (mirrors Run()).
+	resolvedBinary := r.resolveBinary(binary)
+	if resolvedBinary != "" {
+		cmdStr = resolvedBinary + cmdStr[len(binary):]
+	}
+
+	// Check if binary exists in PATH; install if needed.
+	if resolvedBinary == "" {
 		if _, err := exec.LookPath(binary); err != nil {
-			result.Error = fmt.Errorf("tool %q still not found after install", binary)
-			result.Duration = time.Since(start)
-			return result
+			if !r.autoInstall || manifest.Install == "" {
+				result.Error = fmt.Errorf("tool %q not found in PATH (install: %s)", binary, manifest.Install)
+				result.Duration = time.Since(start)
+				return result
+			}
+			log.Printf("[runner] %s not found, installing: %s", binary, manifest.Install)
+			if err := r.install(ctx, manifest.Install); err != nil {
+				result.Error = fmt.Errorf("auto-install failed for %s: %w", binary, err)
+				result.Duration = time.Since(start)
+				return result
+			}
+			// Verify install worked.
+			if _, err := exec.LookPath(binary); err != nil {
+				result.Error = fmt.Errorf("tool %q still not found after install", binary)
+				result.Duration = time.Since(start)
+				return result
+			}
+			log.Printf("[runner] %s installed successfully", binary)
 		}
 	}
 
@@ -801,4 +801,24 @@ func shellSplit(s string) []string {
 		return []string{""}
 	}
 	return args
+}
+
+// resolveBinary looks up a binary name in the safe env PATH (which prepends
+// GOPATH/bin). Returns the full path if found, or empty string if not.
+// This ensures Go-installed security tools take priority over system shims.
+func (r *Runner) resolveBinary(binary string) string {
+	safeEnv := r.buildSafeEnv()
+	for _, kv := range safeEnv {
+		if strings.HasPrefix(kv, "PATH=") {
+			pathVal := kv[5:]
+			for _, dir := range strings.Split(pathVal, string(os.PathListSeparator)) {
+				candidate := filepath.Join(dir, binary)
+				if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+					return candidate
+				}
+			}
+			break
+		}
+	}
+	return ""
 }

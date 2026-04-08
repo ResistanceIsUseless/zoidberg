@@ -95,7 +95,11 @@ func (c *AnthropicClient) Complete(ctx context.Context, req CompletionRequest) (
 
 	for _, m := range req.Messages {
 		if m.Role == "system" {
-			systemMsg = m.Content
+			if systemMsg != "" {
+				systemMsg += "\n\n" + m.Content
+			} else {
+				systemMsg = m.Content
+			}
 			continue
 		}
 
@@ -238,7 +242,13 @@ func (c *AnthropicClient) Complete(ctx context.Context, req CompletionRequest) (
 			}
 		}
 
-		cost := estimateCost(req.Model, antResp.Usage.InputTokens, antResp.Usage.OutputTokens)
+		// Use response model (not request model) for costing — the API may route
+		// to a different model version than requested.
+		costModel := antResp.Model
+		if costModel == "" {
+			costModel = req.Model // fallback if response doesn't include model
+		}
+		cost := estimateCost(costModel, antResp.Usage.InputTokens, antResp.Usage.OutputTokens)
 
 		return &CompletionResponse{
 			Content:      contentText,

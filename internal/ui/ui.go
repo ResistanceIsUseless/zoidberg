@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/term"
 )
 
@@ -725,14 +726,16 @@ func termWidth() int {
 }
 
 // truncToWidth truncates a plain string to fit within maxLen visible characters.
+// Uses []rune slicing for correct UTF-8 handling.
 func truncToWidth(s string, maxLen int) string {
 	if maxLen <= 3 {
 		return s
 	}
-	if len(s) <= maxLen {
+	runes := []rune(s)
+	if len(runes) <= maxLen {
 		return s
 	}
-	return s[:maxLen-3] + "..."
+	return string(runes[:maxLen-3]) + "..."
 }
 
 // ── Host resolution & grouping ─────────────────────────────────────────────
@@ -1014,8 +1017,7 @@ func SessionSummaryWithTree(iterations int, status string, cost float64, tokens 
 				sep = ""
 			}
 			candidate := line + sep + part
-			// Rough visible length (strip ANSI would be ideal, but estimate).
-			if len(line) > 0 && len(candidate) > innerWidth+20 { // +20 for ANSI codes
+			if len(line) > 0 && ansi.StringWidth(candidate) > innerWidth {
 				b.WriteString(line + "\n")
 				line = part
 			} else {
@@ -1463,14 +1465,15 @@ type StatusBar struct {
 	running bool
 
 	// Current state (protected by mu).
-	tool       string
-	timeoutSec int
-	startedAt  time.Time
-	active     bool // true when a tool is running
-	iteration  int
-	cost       float64
-	findings   int
-	lastLine   string // last rendered line, for clearing
+	tool          string
+	timeoutSec    int
+	startedAt     time.Time
+	active        bool // true when a tool is running
+	iteration     int
+	cost          float64
+	findings      int
+	lastLine      string // last rendered line, for clearing
+	lastLineWidth int    // visible width of lastLine (ANSI-stripped)
 
 	// Sub-agent tracking.
 	subAgentsActive int // currently running sub-agents
@@ -1699,22 +1702,25 @@ func (sb *StatusBar) render(frame int) {
 	}
 
 	line := StatusBarStyle.Render(content)
+	lineWidth := ansi.StringWidth(line)
 
 	// Overwrite the current line.
 	fmt.Fprintf(sb.w, "\r%s", line)
 	// Pad with spaces to clear any leftover characters from a longer previous render.
-	if len(line) < len(sb.lastLine) {
-		fmt.Fprintf(sb.w, "%s", strings.Repeat(" ", len(sb.lastLine)-len(line)))
+	if lineWidth < sb.lastLineWidth {
+		fmt.Fprintf(sb.w, "%s", strings.Repeat(" ", sb.lastLineWidth-lineWidth))
 	}
 	sb.lastLine = line
+	sb.lastLineWidth = lineWidth
 }
 
 // clearLine wipes the status bar. Caller must hold sb.mu.
 func (sb *StatusBar) clearLine() {
 	if sb.lastLine != "" {
 		// Overwrite with spaces and return to start of line.
-		fmt.Fprintf(sb.w, "\r%s\r", strings.Repeat(" ", len(sb.lastLine)+4))
+		fmt.Fprintf(sb.w, "\r%s\r", strings.Repeat(" ", sb.lastLineWidth+4))
 		sb.lastLine = ""
+		sb.lastLineWidth = 0
 	}
 }
 

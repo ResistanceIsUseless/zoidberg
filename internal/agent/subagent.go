@@ -721,8 +721,9 @@ func (sa *SubAgent) llmSelectTool(prompt string, available []tools.ToolSummary) 
 		if len(available) > 0 {
 			fallback := available[0].Name
 			log.Printf("[subagent:%s] LLM selected unavailable tool %q — falling back to %q", sa.id, decision.Tool, fallback)
+			origTool := decision.Tool
 			decision.Tool = fallback
-			decision.Reason = fmt.Sprintf("(fallback from %q) %s", decision.Tool, decision.Reason)
+			decision.Reason = fmt.Sprintf("(fallback from %q) %s", origTool, decision.Reason)
 			return &decision, nil
 		}
 		return nil, fmt.Errorf("LLM selected unavailable tool %q", decision.Tool)

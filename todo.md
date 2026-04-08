@@ -721,22 +721,22 @@ NEO4J_URI=bolt://localhost:7687 go test ./internal/store/ -run TestNeo4j -v -tim
 
 #### HIGH — Should fix soon
 
-- [ ] **H1: Fallback reason wrong tool** — `agent.go:1336`, `subagent.go:725`, `agent.go:1291`: capture original tool name before reassignment
-- [ ] **H2: Session status stuck "running"** — `coordinator.go:243-311`: add `UpdateSessionStatus("done")` on normal exit, `"stopped"` on budget
-- [ ] **H3: Stale session in coordinator** — `coordinator.go:238`: re-fetch session inside loop like Agent.Run does
-- [ ] **H4: Anthropic system msg loss** — `anthropic.go:93`: concatenate system messages instead of overwriting
-- [ ] **H5: Structured output retries on ctx cancel** — `structured.go:83`: check `ctx.Err()` before JSON fallback
-- [ ] **H6: Unclassified errors bypass disable** — `client.go:316`: classify 403, malformed responses as transient
-- [ ] **H7: Cost uses req.Model not resp.Model** — `anthropic.go:241`, `openai.go:196`: use response model for costing
-- [ ] **H8: Taxonomy gaps** — `taxonomy.go:15-42`: add `tls_endpoint`, `url`, `host` to canonical types
-- [ ] **H9: N+1 UpsertEntities** — `graph_sqlite.go:176`: batch with prepared statements in transaction
-- [ ] **H10: Dual-write defaults mismatch** — `store.go:509` vs `entities.go:202`: unify parent_id/status defaults
-- [ ] **H11: RunWithStdin skips GOPATH/bin** — `runner.go:601`: extract shared binary resolution helper
-- [ ] **H12: safeEnvKeys append mutation** — `runner.go:121`: force copy with `append([]string{}, safeEnvKeys...)`
-- [ ] **H13: Unsynchronized AI review tokens** — `intelligence.go:453`: add mutex or use atomic
-- [ ] **H14: validate before defaults** — `config.go:542`: swap order or make validate tolerate zeroes
-- [ ] **H15: ANSI padding** — `ui.go:1706`: strip ANSI before measuring length
-- [ ] **H16: UTF-8 truncation** — `ui.go:728`: use `[]rune` for slicing
+- [x] **H1: Fallback reason wrong tool** — `agent.go:1336`, `subagent.go:725`, `agent.go:1291`: capture original tool name before reassignment
+- [x] **H2: Session status stuck "running"** — `coordinator.go:243-311`: add `UpdateSessionStatus("done")` on normal exit, `"stopped"` on budget
+- [x] **H3: Stale session in coordinator** — `coordinator.go:238`: re-fetch session inside loop like Agent.Run does
+- [x] **H4: Anthropic system msg loss** — `anthropic.go:93`: concatenate system messages instead of overwriting
+- [x] **H5: Structured output retries on ctx cancel** — `structured.go:83`: check `ctx.Err()` before JSON fallback
+- [x] **H6: Unclassified errors bypass disable** — `client.go:316`: classify 403/Forbidden as auth, TLS/EOF as transient, catch-all 4xx (excl 400/401/403/429) as transient
+- [x] **H7: Cost uses req.Model not resp.Model** — `anthropic.go:241`, `openai.go:196`: use response model for costing
+- [x] **H8: Taxonomy gaps** — `taxonomy.go:15-42`: add `tls_endpoint` to canonical EntityTypes and EntityTypeSections
+- [ ] **H9: N+1 UpsertEntities** — `graph_sqlite.go:176`: batch with prepared statements in transaction (deferred — larger refactor)
+- [x] ~~**H10: Dual-write defaults mismatch**~~ — NOT A BUG: `SaveFindings` and `CreateEntity` are different entry points with intentionally different defaults
+- [x] **H11: RunWithStdin skips GOPATH/bin** — `runner.go:601`: now uses `resolveBinary()` matching `Run()` pattern
+- [x] **H12: safeEnvKeys append mutation** — `runner.go:121`: force copy with `append([]string{}, safeEnvKeys...)`
+- [x] ~~**H13: Unsynchronized AI review tokens**~~ — FALSE POSITIVE: fields only accessed from sequential agent loop, never concurrent
+- [x] **H14: validate before defaults** — `config.go:542`: swapped `applyDefaults()` before `validate()`
+- [x] **H15: ANSI padding** — `ui.go:1706`: use `ansi.StringWidth()` for visible-width comparison; `lastLineWidth` field tracks ANSI-stripped width
+- [x] **H16: UTF-8 truncation** — `ui.go:728`: use `[]rune` for slicing
 
 #### MEDIUM — Refactoring opportunities
 

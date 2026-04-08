@@ -193,7 +193,12 @@ func (c *OpenAIClient) Complete(ctx context.Context, req CompletionRequest) (*Co
 		}
 
 		choice := oaiResp.Choices[0]
-		cost := estimateCost(req.Model, oaiResp.Usage.PromptTokens, oaiResp.Usage.CompletionTokens)
+		// Use response model for costing — the API may route to a different version.
+		costModel := oaiResp.Model
+		if costModel == "" {
+			costModel = req.Model
+		}
+		cost := estimateCost(costModel, oaiResp.Usage.PromptTokens, oaiResp.Usage.CompletionTokens)
 
 		// Log when the API returns a different model than requested (model routing).
 		if oaiResp.Model != "" && oaiResp.Model != req.Model {

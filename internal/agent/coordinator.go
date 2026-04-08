@@ -239,15 +239,12 @@ func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
 	}
 
 	// ── Subagent-enabled mode: iterate manually with reactive gap checks ──
-	session, err := c.store.GetSession(sessionID)
-	if err != nil {
-		return fmt.Errorf("get session: %w", err)
-	}
 
 	for iter := 0; iter < c.config.Agent.MaxIterations; iter++ {
 		select {
 		case <-ctx.Done():
 			c.taskRegistry.TaskStop(mainTaskID, StopCancelled)
+			c.store.UpdateSessionStatus(sessionID, "stopped")
 			c.cancelAllSubAgents()
 			c.waitForSubAgents()
 			return ctx.Err()
@@ -258,7 +255,17 @@ func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
 			log.Printf("[coordinator] Budget exhausted")
 			c.emitEvent("budget_exhausted", nil)
 			c.taskRegistry.TaskStop(mainTaskID, StopBudget)
+			c.store.UpdateSessionStatus(sessionID, "stopped")
 			c.cancelAllSubAgents()
+			break
+		}
+
+		// Re-fetch session each iteration to pick up updated iteration count,
+		// findings counts, etc. — mirrors Agent.Run() behavior.
+		session, err := c.store.GetSession(sessionID)
+		if err != nil {
+			log.Printf("[coordinator] Failed to get session: %v", err)
+			c.store.UpdateSessionStatus(sessionID, "failed")
 			break
 		}
 
@@ -266,6 +273,7 @@ func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
 		agentCtx, gap, err := c.buildMainAgentContext(sessionID, session, iter)
 		if err != nil {
 			log.Printf("[coordinator] Failed to build context: %v", err)
+			c.store.UpdateSessionStatus(sessionID, "failed")
 			break
 		}
 
@@ -311,6 +319,7 @@ func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
 	}
 
 	c.taskRegistry.TaskStop(mainTaskID, StopCompleted)
+	c.store.UpdateSessionStatus(sessionID, "done")
 	c.waitForSubAgents()
 	return nil
 }

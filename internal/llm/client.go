@@ -281,10 +281,12 @@ func classifyError(err error) FailureKind {
 
 	// Auth errors — credentials are wrong, won't self-heal.
 	if strings.Contains(msg, "status 401") ||
+		strings.Contains(msg, "status 403") ||
 		strings.Contains(msg, "authentication_error") ||
 		strings.Contains(msg, "token has expired") ||
 		strings.Contains(msg, "invalid_api_key") ||
-		strings.Contains(msg, "Unauthorized") {
+		strings.Contains(msg, "Unauthorized") ||
+		strings.Contains(msg, "Forbidden") {
 		return FailureAuth
 	}
 
@@ -313,7 +315,20 @@ func classifyError(err error) FailureKind {
 	if strings.Contains(msg, "status 5") ||
 		strings.Contains(msg, "context deadline exceeded") ||
 		strings.Contains(msg, "connection refused") ||
-		strings.Contains(msg, "no such host") {
+		strings.Contains(msg, "no such host") ||
+		strings.Contains(msg, "TLS handshake") ||
+		strings.Contains(msg, "EOF") {
+		return FailureTransient
+	}
+
+	// Any other HTTP 4xx error (except 400/401/403/429 handled above) — treat as transient
+	// so the provider gets a cooldown instead of silently retrying forever.
+	// Matches 402, 408, 409, 422, etc.
+	if strings.Contains(msg, "status 4") &&
+		!strings.Contains(msg, "status 400") &&
+		!strings.Contains(msg, "status 401") &&
+		!strings.Contains(msg, "status 403") &&
+		!strings.Contains(msg, "status 429") {
 		return FailureTransient
 	}
 

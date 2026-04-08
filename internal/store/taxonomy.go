@@ -20,6 +20,7 @@ var EntityTypes = []string{
 	"port",
 	"service",
 	"endpoint",
+	"tls_endpoint",
 	"technology",
 
 	// Security findings.
@@ -185,7 +186,7 @@ var EntityTypeSections = []struct {
 	},
 	{
 		Title:       "Infrastructure",
-		EntityTypes: []string{"subdomain", "domain", "ip", "port", "service", "technology", "infrastructure", "fingerprint"},
+		EntityTypes: []string{"subdomain", "domain", "ip", "port", "service", "tls_endpoint", "technology", "infrastructure", "fingerprint"},
 	},
 	{
 		Title:       "Web Application",

@@ -1199,8 +1199,9 @@ func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *Gap
 					for _, gapTool := range gap.Available {
 						if strings.EqualFold(ts.Name, gapTool) {
 							log.Printf("[agent] Discovery: LLM selected unavailable tool %q — falling back to gap tool %q", decision.Tool, ts.Name)
+							origTool := decision.Tool
 							decision.Tool = ts.Name
-							decision.Reason = fmt.Sprintf("(fallback from %q, objective: %s) %s", decision.Tool, action.Objective, decision.Reason)
+							decision.Reason = fmt.Sprintf("(fallback from %q, objective: %s) %s", origTool, action.Objective, decision.Reason)
 							return &decision, nil
 						}
 					}
@@ -1244,8 +1245,9 @@ func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *Gap
 			for _, gapTool := range gap.Available {
 				if strings.EqualFold(ts.Name, gapTool) {
 					log.Printf("[agent] LLM selected unavailable tool %q — falling back to gap tool %q", decision.Tool, ts.Name)
+					origTool := decision.Tool
 					decision.Tool = ts.Name
-					decision.Reason = fmt.Sprintf("(fallback from %q) %s", decision.Tool, decision.Reason)
+					decision.Reason = fmt.Sprintf("(fallback from %q) %s", origTool, decision.Reason)
 					goto validated
 				}
 			}

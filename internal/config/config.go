@@ -539,11 +539,15 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 
+	// Apply defaults before validation so that zero-valued fields get
+	// populated before being checked. Previously validation ran first,
+	// which could reject valid configs that rely on defaults.
+	cfg.applyDefaults()
+
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("validate config: %w", err)
 	}
 
-	cfg.applyDefaults()
 	return &cfg, nil
 }
 

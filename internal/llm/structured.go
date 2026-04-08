@@ -82,6 +82,10 @@ func completeViaFunctionCall[T any](ctx context.Context, router *Router, tc conf
 	// Route through Router.CompleteRaw() for fallback chain support.
 	resp, _, err := router.CompleteRaw(ctx, tier, req)
 	if err != nil {
+		// Don't retry if context is cancelled/timed out — no point making more calls.
+		if ctx.Err() != nil {
+			return zero, fmt.Errorf("structured output cancelled: %w", ctx.Err())
+		}
 		// If function calling fails entirely (e.g., all providers down),
 		// fall back to JSON-in-prompt approach which doesn't send tool definitions.
 		return completeViaJSONFallback[T](ctx, router, tc, tier, messages, validators...)
