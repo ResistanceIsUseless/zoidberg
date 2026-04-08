@@ -315,6 +315,9 @@ func main() {
 	writer := store.NewWriter(db, graphStore)
 	defer writer.Close()
 
+	// Wire per-tool graph emitters so raw tool output gets richer Neo4j writes.
+	writer.SetEmitterRegistry(assetgraph.DefaultRegistry())
+
 	// Handle graceful shutdown (shared by all modes).
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -552,6 +555,16 @@ func main() {
 				if agentImpl, ok := ag.(*agent.Agent); ok {
 					agentImpl.SetPipelineEngine(engine)
 					log.Printf("[startup] Pipeline engine active: %d stages, spec=%s", len(pipeSpec.StageOrder()), specPath)
+
+					// Wire cyclical callback: emitters signal back-edges → pipeline resets pass.
+					pipeEngine := engine // capture for closure
+					writer.SetCyclicalCallback(func(triggers []assetgraph.CyclicalTrigger) {
+						for _, t := range triggers {
+							log.Printf("[pipeline] Cyclical trigger: %s → %s (%s, %d assets)",
+								t.FromStage, t.ToStage, t.Trigger, len(t.Assets))
+						}
+						pipeEngine.ResetPass()
+					})
 				} else {
 					log.Printf("[startup] Pipeline engine not compatible with coordinator mode (using gap heuristic)")
 				}

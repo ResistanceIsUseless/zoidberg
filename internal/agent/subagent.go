@@ -540,8 +540,15 @@ func (sa *SubAgent) Run() error {
 			}
 		}
 
-		// Save findings.
-		inserted, saveErr := sa.coordinator.writer.SaveFindings(sa.sessionID, findings)
+		// Save findings — use tool-specific emitter for richer graph writes.
+		emitterRan := sa.coordinator.writer.EmitRawToGraph(sa.sessionID, decision.Tool, runResult.Stdout)
+		var inserted int
+		var saveErr error
+		if emitterRan {
+			inserted, saveErr = sa.coordinator.writer.SaveFindingsSkipGraph(sa.sessionID, findings)
+		} else {
+			inserted, saveErr = sa.coordinator.writer.SaveFindings(sa.sessionID, findings)
+		}
 		if saveErr != nil {
 			log.Printf("[subagent:%s] Failed to save findings: %v", sa.id, saveErr)
 		}

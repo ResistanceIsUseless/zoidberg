@@ -320,7 +320,19 @@ func (a *Agent) executeWithDecision(
 		}
 	}
 
-	inserted, err := a.writer.SaveFindings(sessionID, findings)
+	// ── 5. Graph emission (tool-specific emitter) ───────────────────
+	// If a tool-specific emitter exists, emit raw output directly to the
+	// graph. This produces richer data (cyclical triggers, unique headers,
+	// proper stage assignment) than the generic mapper. When an emitter
+	// runs, we skip the generic mapper in SaveFindings to avoid duplication.
+	emitterRan := a.writer.EmitRawToGraph(sessionID, decision.Tool, runResult.Stdout)
+
+	var inserted int
+	if emitterRan {
+		inserted, err = a.writer.SaveFindingsSkipGraph(sessionID, findings)
+	} else {
+		inserted, err = a.writer.SaveFindings(sessionID, findings)
+	}
 	if err != nil {
 		log.Printf("[agent] Failed to save findings: %v", err)
 	}

@@ -217,7 +217,15 @@ func (a *Agent) executeSingleTool(
 	}
 
 	// ── Store findings ───────────────────────────────────────────────
-	inserted, err := a.writer.SaveFindings(sessionID, findings)
+	// Try tool-specific graph emitter first (richer Neo4j writes); fall
+	// back to generic mapper when no emitter is registered.
+	emitterRan := a.writer.EmitRawToGraph(sessionID, decision.Tool, runResult.Stdout)
+	var inserted int
+	if emitterRan {
+		inserted, err = a.writer.SaveFindingsSkipGraph(sessionID, findings)
+	} else {
+		inserted, err = a.writer.SaveFindings(sessionID, findings)
+	}
 	if err != nil {
 		log.Printf("[agent] Failed to save findings for %s: %v", decision.Tool, err)
 	}
