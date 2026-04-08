@@ -102,17 +102,17 @@ type PortInfo struct {
 
 // DNSRecord represents a single DNS record for a host.
 type DNSRecord struct {
-	Type  string // A, AAAA, CNAME, PTR, SOA, etc.
-	Value string // the record value
+	Type  string `json:"type"`  // A, AAAA, CNAME, PTR, SOA, etc.
+	Value string `json:"value"` // the record value
 }
 
 // URLPath represents a discovered URL path with response details.
 type URLPath struct {
-	Path       string // e.g., "/owa/auth/logon.aspx"
-	Port       string // e.g., "443" — which port this was found on
-	StatusCode string // e.g., "200", "301"
-	Title      string // page title or notes
-	Notable    string // "★ banner leak", etc.
+	Path       string `json:"path"`              // e.g., "/owa/auth/logon.aspx"
+	Port       string `json:"port"`              // e.g., "443" — which port this was found on
+	StatusCode string `json:"status_code"`       // e.g., "200", "301"
+	Title      string `json:"title,omitempty"`   // page title or notes
+	Notable    string `json:"notable,omitempty"` // "star banner leak", etc.
 }
 
 // reportSection groups related entity types for structured rendering.
@@ -284,9 +284,14 @@ func (rg *ReportGenerator) Generate(ctx context.Context, sessionID string, opts 
 		reportContent = rg.renderMarkdown(data, opts)
 		reportPath = filepath.Join(opts.OutputDir, fmt.Sprintf("zoidberg_report_%s.md", sessionID[:8]))
 	case "json":
-		return "", fmt.Errorf("json format not implemented yet")
+		reportContent, err = rg.renderJSON(data)
+		if err != nil {
+			return "", fmt.Errorf("render json: %w", err)
+		}
+		reportPath = filepath.Join(opts.OutputDir, fmt.Sprintf("zoidberg_report_%s.json", sessionID[:8]))
 	case "html":
-		return "", fmt.Errorf("html format not implemented yet")
+		reportContent = rg.renderHTML(data, opts)
+		reportPath = filepath.Join(opts.OutputDir, fmt.Sprintf("zoidberg_report_%s.html", sessionID[:8]))
 	default:
 		return "", fmt.Errorf("unknown report format: %s", opts.Format)
 	}
@@ -3115,6 +3120,533 @@ func formatDuration(ms int64) string {
 		return fmt.Sprintf("%.1fs", float64(ms)/1000)
 	}
 	return fmt.Sprintf("%.1fm", float64(ms)/60000)
+}
+
+// ── JSON rendering ────────────────────────────────────────────────────────
+
+// jsonReport is the top-level JSON export structure. It maps closely to
+// ReportData but uses json-friendly field names and omits internal state.
+type jsonReport struct {
+	Session          jsonSession              `json:"session"`
+	Summary          jsonSummary              `json:"summary"`
+	SeverityCounts   map[string]int           `json:"severity_counts"`
+	ExecutiveSummary string                   `json:"executive_summary,omitempty"`
+	AttackPaths      []AttackPath             `json:"attack_paths,omitempty"`
+	Recommendations  []string                 `json:"recommendations,omitempty"`
+	Apexes           []jsonApex               `json:"apexes"`
+	Unattributed     []jsonFinding            `json:"unattributed_findings,omitempty"`
+	ToolRuns         []jsonToolRun            `json:"tool_runs"`
+	ScanBreakdown    jsonScanBreakdown        `json:"scan_breakdown"`
+	FindingsByType   map[string][]jsonFinding `json:"findings_by_type"`
+}
+
+type jsonSession struct {
+	ID        string `json:"id"`
+	Target    string `json:"target"`
+	Mode      string `json:"mode"`
+	Objective string `json:"objective,omitempty"`
+	Status    string `json:"status"`
+	Iteration int    `json:"iteration"`
+	StartedAt string `json:"started_at"`
+}
+
+type jsonSummary struct {
+	TotalFindings    int `json:"total_findings"`
+	TotalHosts       int `json:"total_hosts"`
+	TotalApexDomains int `json:"total_apex_domains"`
+	TotalToolRuns    int `json:"total_tool_runs"`
+}
+
+type jsonApex struct {
+	Domain string     `json:"domain"`
+	Hosts  []jsonHost `json:"hosts"`
+}
+
+type jsonHost struct {
+	Hostname     string        `json:"hostname"`
+	Aliases      []string      `json:"aliases,omitempty"`
+	IPs          []string      `json:"ips,omitempty"`
+	ASN          string        `json:"asn,omitempty"`
+	Ports        []jsonPort    `json:"ports,omitempty"`
+	Technologies []string      `json:"technologies,omitempty"`
+	URLs         []string      `json:"urls,omitempty"`
+	DNSRecords   []DNSRecord   `json:"dns_records,omitempty"`
+	URLPaths     []URLPath     `json:"url_paths,omitempty"`
+	Hosting      string        `json:"hosting,omitempty"`
+	Tags         []string      `json:"tags,omitempty"`
+	Findings     []jsonFinding `json:"findings,omitempty"`
+	FirstSeen    string        `json:"first_seen,omitempty"`
+	LastSeen     string        `json:"last_seen,omitempty"`
+}
+
+type jsonPort struct {
+	Port      string `json:"port"`
+	Service   string `json:"service,omitempty"`
+	Product   string `json:"product,omitempty"`
+	Version   string `json:"version,omitempty"`
+	TLS       bool   `json:"tls,omitempty"`
+	State     string `json:"state,omitempty"`
+	ExtraInfo string `json:"extra_info,omitempty"`
+}
+
+type jsonFinding struct {
+	ID         int64  `json:"id"`
+	EntityType string `json:"entity_type"`
+	Value      string `json:"value"`
+	SourceTool string `json:"source_tool"`
+	Confidence string `json:"confidence,omitempty"`
+	Severity   string `json:"severity,omitempty"`
+	CreatedAt  string `json:"created_at"`
+}
+
+type jsonToolRun struct {
+	Tool          string `json:"tool"`
+	Command       string `json:"command"`
+	ExitCode      int    `json:"exit_code"`
+	DurationMs    int64  `json:"duration_ms"`
+	FindingsCount int    `json:"findings_count"`
+	CreatedAt     string `json:"created_at"`
+}
+
+type jsonScanBreakdown struct {
+	TotalDuration  string   `json:"total_duration"`
+	SuccessfulRuns int      `json:"successful_runs"`
+	FailedRuns     int      `json:"failed_runs"`
+	Iterations     int      `json:"iterations"`
+	LLMCost        float64  `json:"llm_cost,omitempty"`
+	LLMTokens      int      `json:"llm_tokens,omitempty"`
+	ToolsNotRun    []string `json:"tools_not_run,omitempty"`
+}
+
+func (rg *ReportGenerator) renderJSON(data *ReportData) (string, error) {
+	report := jsonReport{
+		Session: jsonSession{
+			ID:        data.Session.ID,
+			Target:    data.Session.Target,
+			Mode:      data.Session.Mode,
+			Objective: data.Session.Objective,
+			Status:    data.Session.Status,
+			Iteration: data.Session.Iteration,
+			StartedAt: data.Session.CreatedAt.Format(time.RFC3339),
+		},
+		Summary: jsonSummary{
+			TotalFindings:    data.TotalFindings,
+			TotalHosts:       countHosts(data),
+			TotalApexDomains: len(data.Apexes),
+			TotalToolRuns:    len(data.ToolRuns),
+		},
+		SeverityCounts:   data.SeverityCounts,
+		ExecutiveSummary: data.ExecutiveSummary,
+		AttackPaths:      data.AttackPaths,
+		Recommendations:  data.Recommendations,
+	}
+
+	// Apexes -> hosts.
+	for _, apex := range data.Apexes {
+		ja := jsonApex{Domain: apex.Apex}
+		for _, h := range apex.Subdomains {
+			ja.Hosts = append(ja.Hosts, convertHost(h))
+		}
+		report.Apexes = append(report.Apexes, ja)
+	}
+
+	// Unattributed findings.
+	for _, f := range data.Unattributed {
+		report.Unattributed = append(report.Unattributed, convertFinding(f))
+	}
+
+	// Tool runs.
+	for _, r := range data.ToolRuns {
+		report.ToolRuns = append(report.ToolRuns, jsonToolRun{
+			Tool:          r.Tool,
+			Command:       r.Command,
+			ExitCode:      r.ExitCode,
+			DurationMs:    r.DurationMs,
+			FindingsCount: r.FindingsCount,
+			CreatedAt:     r.CreatedAt.Format(time.RFC3339),
+		})
+	}
+
+	// Scan breakdown.
+	var totalDuration int64
+	successfulRuns := 0
+	for _, run := range data.ToolRuns {
+		totalDuration += run.DurationMs
+		if run.ExitCode == 0 {
+			successfulRuns++
+		}
+	}
+	ranTools := make(map[string]bool)
+	for _, run := range data.ToolRuns {
+		ranTools[run.Tool] = true
+	}
+	var notRun []string
+	for _, tool := range allKnownTools {
+		if !ranTools[tool] {
+			notRun = append(notRun, tool)
+		}
+	}
+	report.ScanBreakdown = jsonScanBreakdown{
+		TotalDuration:  formatDuration(totalDuration),
+		SuccessfulRuns: successfulRuns,
+		FailedRuns:     len(data.ToolRuns) - successfulRuns,
+		Iterations:     data.Session.Iteration,
+		LLMCost:        data.Session.TotalCost,
+		LLMTokens:      data.Session.TotalTokens,
+		ToolsNotRun:    notRun,
+	}
+
+	// Findings by type.
+	report.FindingsByType = make(map[string][]jsonFinding)
+	for typ, findings := range data.FindingsByType {
+		for _, f := range findings {
+			report.FindingsByType[typ] = append(report.FindingsByType[typ], convertFinding(f))
+		}
+	}
+
+	out, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func countHosts(data *ReportData) int {
+	n := 0
+	for _, apex := range data.Apexes {
+		n += len(apex.Subdomains)
+	}
+	return n
+}
+
+func convertHost(h *HostReport) jsonHost {
+	jh := jsonHost{
+		Hostname:     h.Hostname,
+		Aliases:      h.Aliases,
+		IPs:          h.IPs,
+		ASN:          h.ASN,
+		Technologies: h.Technologies,
+		URLs:         h.URLs,
+		DNSRecords:   h.DNSRecords,
+		URLPaths:     h.URLPaths,
+		Hosting:      h.Hosting,
+		Tags:         h.Tags,
+	}
+	if !h.FirstSeen.IsZero() {
+		jh.FirstSeen = h.FirstSeen.Format(time.RFC3339)
+	}
+	if !h.LastSeen.IsZero() {
+		jh.LastSeen = h.LastSeen.Format(time.RFC3339)
+	}
+	for _, p := range h.Ports {
+		jh.Ports = append(jh.Ports, jsonPort{
+			Port:      p.Port,
+			Service:   p.Service,
+			Product:   p.Product,
+			Version:   p.Version,
+			TLS:       p.TLS,
+			State:     p.State,
+			ExtraInfo: p.ExtraInfo,
+		})
+	}
+	for _, f := range h.Findings {
+		jh.Findings = append(jh.Findings, convertFinding(f))
+	}
+	return jh
+}
+
+func convertFinding(f store.Finding) jsonFinding {
+	return jsonFinding{
+		ID:         f.ID,
+		EntityType: f.EntityType,
+		Value:      f.Value,
+		SourceTool: f.SourceTool,
+		Confidence: f.Confidence,
+		Severity:   f.Severity,
+		CreatedAt:  f.CreatedAt.Format(time.RFC3339),
+	}
+}
+
+// ── HTML rendering ────────────────────────────────────────────────────────
+
+func (rg *ReportGenerator) renderHTML(data *ReportData, opts ReportOptions) string {
+	// Render markdown first, then wrap in a self-contained HTML document
+	// with basic styling. This avoids duplicating all the section rendering
+	// logic and produces a reasonable output that can be opened in a browser.
+	md := rg.renderMarkdown(data, opts)
+
+	var sb strings.Builder
+	sb.WriteString(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Zoidberg Security Report</title>
+<style>
+  :root { --bg: #0d1117; --fg: #c9d1d9; --accent: #58a6ff; --border: #30363d; --code-bg: #161b22; --table-hover: #161b22; --sev-critical: #f85149; --sev-high: #f0883e; --sev-medium: #d29922; --sev-low: #3fb950; --sev-info: #58a6ff; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; line-height: 1.6; max-width: 1100px; margin: 0 auto; padding: 2rem; background: var(--bg); color: var(--fg); }
+  h1 { border-bottom: 2px solid var(--accent); padding-bottom: 0.5rem; color: #f0f6fc; }
+  h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.3rem; margin-top: 2rem; color: #f0f6fc; }
+  h3, h4 { color: #f0f6fc; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+  th, td { border: 1px solid var(--border); padding: 0.5rem 0.75rem; text-align: left; }
+  th { background: var(--code-bg); font-weight: 600; color: #f0f6fc; }
+  tr:hover { background: var(--table-hover); }
+  code { background: var(--code-bg); padding: 0.15rem 0.4rem; border-radius: 4px; font-size: 0.9em; }
+  pre { background: var(--code-bg); padding: 1rem; border-radius: 6px; overflow-x: auto; border: 1px solid var(--border); }
+  pre code { padding: 0; background: none; }
+  blockquote { border-left: 3px solid var(--accent); padding-left: 1rem; margin-left: 0; color: #8b949e; }
+  .severity-critical { color: var(--sev-critical); font-weight: bold; }
+  .severity-high { color: var(--sev-high); font-weight: bold; }
+  .severity-medium { color: var(--sev-medium); }
+  .severity-low { color: var(--sev-low); }
+  .severity-info { color: var(--sev-info); }
+  strong { color: #f0f6fc; }
+  hr { border: none; border-top: 1px solid var(--border); margin: 2rem 0; }
+  ul, ol { padding-left: 1.5rem; }
+  li { margin: 0.25rem 0; }
+</style>
+</head>
+<body>
+<div class="markdown-body">
+`)
+
+	// Convert markdown to basic HTML.
+	sb.WriteString(markdownToHTML(md))
+
+	sb.WriteString(`
+</div>
+</body>
+</html>`)
+
+	return sb.String()
+}
+
+// markdownToHTML performs a lightweight markdown-to-HTML conversion. It handles
+// the subset of markdown emitted by the report renderer: headings, tables,
+// code blocks, lists, bold, inline code, and horizontal rules.
+func markdownToHTML(md string) string {
+	var sb strings.Builder
+	lines := strings.Split(md, "\n")
+	inCodeBlock := false
+	inTable := false
+	inList := false
+	listOrdered := false
+
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+
+		// Code blocks.
+		if strings.HasPrefix(line, "```") {
+			if inCodeBlock {
+				sb.WriteString("</code></pre>\n")
+				inCodeBlock = false
+			} else {
+				lang := strings.TrimPrefix(line, "```")
+				lang = strings.TrimSpace(lang)
+				if lang != "" {
+					sb.WriteString(fmt.Sprintf("<pre><code class=\"language-%s\">", htmlEsc(lang)))
+				} else {
+					sb.WriteString("<pre><code>")
+				}
+				inCodeBlock = true
+			}
+			continue
+		}
+		if inCodeBlock {
+			sb.WriteString(htmlEsc(line))
+			sb.WriteString("\n")
+			continue
+		}
+
+		// Close table if we're in one and hit a non-table line.
+		if inTable && !strings.HasPrefix(strings.TrimSpace(line), "|") {
+			sb.WriteString("</tbody></table>\n")
+			inTable = false
+		}
+
+		// Close list if we're in one and hit a non-list line.
+		trimmed := strings.TrimSpace(line)
+		isBullet := strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ")
+		isOrdered := len(trimmed) > 2 && trimmed[0] >= '0' && trimmed[0] <= '9' && strings.Contains(trimmed[:minInt(4, len(trimmed))], ". ")
+		if inList && !isBullet && !isOrdered && trimmed != "" {
+			if listOrdered {
+				sb.WriteString("</ol>\n")
+			} else {
+				sb.WriteString("</ul>\n")
+			}
+			inList = false
+		}
+
+		// Empty line.
+		if trimmed == "" {
+			if inList {
+				continue
+			}
+			sb.WriteString("<br>\n")
+			continue
+		}
+
+		// Headings (check longer prefixes first).
+		if strings.HasPrefix(line, "#### ") {
+			sb.WriteString("<h4>" + inlineMarkdown(strings.TrimPrefix(line, "#### ")) + "</h4>\n")
+			continue
+		}
+		if strings.HasPrefix(line, "### ") {
+			sb.WriteString("<h3>" + inlineMarkdown(strings.TrimPrefix(line, "### ")) + "</h3>\n")
+			continue
+		}
+		if strings.HasPrefix(line, "## ") {
+			sb.WriteString("<h2>" + inlineMarkdown(strings.TrimPrefix(line, "## ")) + "</h2>\n")
+			continue
+		}
+		if strings.HasPrefix(line, "# ") {
+			sb.WriteString("<h1>" + inlineMarkdown(strings.TrimPrefix(line, "# ")) + "</h1>\n")
+			continue
+		}
+
+		// Horizontal rule.
+		if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+			sb.WriteString("<hr>\n")
+			continue
+		}
+
+		// Tables.
+		if strings.HasPrefix(trimmed, "|") {
+			if !inTable {
+				sb.WriteString("<table><thead><tr>")
+				cells := splitTableRow(line)
+				for _, cell := range cells {
+					sb.WriteString("<th>" + inlineMarkdown(strings.TrimSpace(cell)) + "</th>")
+				}
+				sb.WriteString("</tr></thead>\n")
+				if i+1 < len(lines) && strings.Contains(lines[i+1], "---") {
+					i++
+				}
+				sb.WriteString("<tbody>\n")
+				inTable = true
+			} else {
+				sb.WriteString("<tr>")
+				cells := splitTableRow(line)
+				for _, cell := range cells {
+					sb.WriteString("<td>" + inlineMarkdown(strings.TrimSpace(cell)) + "</td>")
+				}
+				sb.WriteString("</tr>\n")
+			}
+			continue
+		}
+
+		// Unordered list.
+		if isBullet {
+			if !inList {
+				sb.WriteString("<ul>\n")
+				inList = true
+				listOrdered = false
+			}
+			content := strings.TrimPrefix(trimmed, "- ")
+			content = strings.TrimPrefix(content, "* ")
+			sb.WriteString("<li>" + inlineMarkdown(content) + "</li>\n")
+			continue
+		}
+
+		// Ordered list.
+		if isOrdered {
+			if !inList {
+				sb.WriteString("<ol>\n")
+				inList = true
+				listOrdered = true
+			}
+			dotIdx := strings.Index(trimmed, ". ")
+			if dotIdx >= 0 {
+				content := trimmed[dotIdx+2:]
+				sb.WriteString("<li>" + inlineMarkdown(content) + "</li>\n")
+			}
+			continue
+		}
+
+		// Paragraph.
+		sb.WriteString("<p>" + inlineMarkdown(line) + "</p>\n")
+	}
+
+	// Close any open constructs.
+	if inCodeBlock {
+		sb.WriteString("</code></pre>\n")
+	}
+	if inTable {
+		sb.WriteString("</tbody></table>\n")
+	}
+	if inList {
+		if listOrdered {
+			sb.WriteString("</ol>\n")
+		} else {
+			sb.WriteString("</ul>\n")
+		}
+	}
+
+	return sb.String()
+}
+
+// inlineMarkdown converts inline markdown (bold, code) to HTML.
+func inlineMarkdown(s string) string {
+	s = htmlEsc(s)
+
+	// Inline code: `code`.
+	for {
+		start := strings.Index(s, "`")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(s[start+1:], "`")
+		if end < 0 {
+			break
+		}
+		end += start + 1
+		code := s[start+1 : end]
+		s = s[:start] + "<code>" + code + "</code>" + s[end+1:]
+	}
+
+	// Bold: **text**.
+	for {
+		start := strings.Index(s, "**")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(s[start+2:], "**")
+		if end < 0 {
+			break
+		}
+		end += start + 2
+		bold := s[start+2 : end]
+		s = s[:start] + "<strong>" + bold + "</strong>" + s[end+2:]
+	}
+
+	return s
+}
+
+// splitTableRow splits a markdown table row by pipes.
+func splitTableRow(line string) []string {
+	line = strings.TrimSpace(line)
+	line = strings.Trim(line, "|")
+	return strings.Split(line, "|")
+}
+
+// htmlEsc escapes HTML special characters.
+func htmlEsc(s string) string {
+	s = strings.ReplaceAll(s, "&", "&amp;")
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	s = strings.ReplaceAll(s, ">", "&gt;")
+	s = strings.ReplaceAll(s, "\"", "&quot;")
+	return s
+}
+
+// minInt returns the smaller of two ints.
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // sortedKeys returns the sorted keys of a map[string][]store.Finding.

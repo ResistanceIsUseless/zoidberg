@@ -100,6 +100,27 @@ func main() {
 				log.Fatalf("Status failed: %v", err)
 			}
 			os.Exit(0)
+		case "coverage":
+			covFlags := flag.NewFlagSet("coverage", flag.ExitOnError)
+			covDB := covFlags.String("db", "", "SQLite database path (default: zoidberg.db)")
+			covConfig := covFlags.String("config", "config.yaml", "Path to config.yaml")
+			covFlags.Parse(os.Args[2:])
+			sessionID := "latest"
+			if covFlags.NArg() > 0 {
+				sessionID = covFlags.Arg(0)
+			}
+			if err := runCoverage(sessionID, *covDB, *covConfig); err != nil {
+				log.Fatalf("Coverage failed: %v", err)
+			}
+			os.Exit(0)
+		case "validate":
+			valFlags := flag.NewFlagSet("validate", flag.ExitOnError)
+			valConfig := valFlags.String("config", "config.yaml", "Path to config.yaml")
+			valFlags.Parse(os.Args[2:])
+			if err := runValidate(*valConfig); err != nil {
+				log.Fatalf("Validate failed: %v", err)
+			}
+			os.Exit(0)
 		}
 	}
 
@@ -148,7 +169,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  zoidberg setup [config.yaml]               Run the setup wizard\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg report [session-id] [--db path] [--out dir]  Generate a report\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg eval [--provider X] [--quick]     Benchmark models and pick the best\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg status [session-id|latest]        Show session status, LLM stats, errors\n\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg status [session-id|latest]        Show session status, LLM stats, errors\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg coverage [session-id] [--config path]  Show pipeline stage coverage\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg validate [--config path]          Validate pipeline spec vs tool manifests\n\n")
 		fmt.Fprintf(os.Stderr, "Examples:\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"do recon on example.com and find vulnerabilities on related endpoints\"\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"See how far you can get on the Natas CTF at https://overthewire.org/wargames/natas/\"\n")
