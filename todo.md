@@ -752,6 +752,13 @@ NEO4J_URI=bolt://localhost:7687 go test ./internal/store/ -run TestNeo4j -v -tim
 - [ ] Remove dead code: `toolsForHostAgent`, `lobsterFrames`, `isAuthError`
 - [ ] Deduplicate `Run()`/`RunWithStdin()` (~170 lines shared) into `runInternal()`
 
+### Nuclei Not Running — Fixed (Apr 2026)
+
+Two bugs prevented nuclei (and potentially other tools) from being selected:
+
+- [x] **ToolSummary.Installed never populated** — `registry.go:loadSummary()` never set the `Installed` field, so it was always `false`. The planner (`planning.go:248`) filtered out all tools with `!t.Installed`. Fix: check `exec.LookPath(binary)` at scan time, or treat as installed if the tool has an auto-install command.
+- [x] **Validator rejects `requires: [endpoint]`** — `ClassifyTarget()` never returns `"endpoint"` as an entity type (only `domain`, `url`, `ip`, etc.). When nuclei was selected with a domain target like `campuscloud.io`, `ValidateToolInput()` saw `"endpoint" != "domain"` and rejected it as an input type mismatch. Fix: add compatibility mapping — `"endpoint"` accepts both `domain` and `url` target types.
+
 #### Tests — Highest-value additions
 
 - [ ] `runner_test.go` — template substitution, env filtering, command construction (prevents malformed commands)

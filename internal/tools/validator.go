@@ -105,6 +105,12 @@ func ValidateToolInput(manifest *ToolManifest, target string) error {
 		if EntityType(req) == EntityURL && targetType == EntityDomain {
 			return nil
 		}
+		// "endpoint" is a logical type meaning "web-accessible target" —
+		// accept domains and URLs since both are valid inputs for tools
+		// like nuclei that scan web endpoints.
+		if req == "endpoint" && (targetType == EntityDomain || targetType == EntityURL) {
+			return nil
+		}
 		// Allow CIDR targets for tools that require IPs (CIDR expands to IPs).
 		if EntityType(req) == EntityIP && targetType == EntityCIDR {
 			return nil

@@ -3,6 +3,7 @@ package tools
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -243,6 +244,7 @@ func (r *Registry) loadSummary(path string) error {
 		Name        string                 `yaml:"name"`
 		Description string                 `yaml:"description"`
 		Command     string                 `yaml:"command"`
+		Install     string                 `yaml:"install"`
 		Produces    []string               `yaml:"produces"`
 		Requires    []string               `yaml:"requires"`
 		Replaces    []string               `yaml:"replaces"`
@@ -255,6 +257,19 @@ func (r *Registry) loadSummary(path string) error {
 		return fmt.Errorf("manifest %s missing 'name' field", path)
 	}
 
+	// Check if the tool binary is available in PATH or has an install command
+	// (the runner handles auto-installation for tools with install commands).
+	installed := false
+	binary := extractBinary(header.Command)
+	if binary != "" {
+		if _, err := exec.LookPath(binary); err == nil {
+			installed = true
+		} else if header.Install != "" {
+			// Tool has an auto-install command — treat as available.
+			installed = true
+		}
+	}
+
 	summary := &ToolSummary{
 		Name:        header.Name,
 		Description: header.Description,
@@ -262,6 +277,7 @@ func (r *Registry) loadSummary(path string) error {
 		Requires:    header.Requires,
 		Replaces:    header.Replaces,
 		IsCompound:  len(header.Replaces) > 0,
+		Installed:   installed,
 	}
 	if len(header.Presets) > 0 {
 		presetNames := make([]string, 0, len(header.Presets))
