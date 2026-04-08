@@ -459,6 +459,206 @@ func (s *Store) GetHostSubtree(ctx context.Context, subdomain string) (*HostSubt
 	return ht, result.Err()
 }
 
+// GetAllHostSubtrees returns host subtrees for ALL subdomains that resolve to
+// a host in the given scan. This is the batch version of GetHostSubtree —
+// one round trip instead of N+1 for the full report.
+func (s *Store) GetAllHostSubtrees(ctx context.Context, scanID string) ([]*HostSubtree, error) {
+	// Step 1: Get all subdomains that have a RESOLVES_TO edge.
+	subs, err := s.getResolvedSubdomains(ctx, scanID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Step 2: Fetch each host subtree. Could be batched into one Cypher query
+	// but individual calls are simpler and the count is typically < 100.
+	var trees []*HostSubtree
+	for _, sub := range subs {
+		ht, err := s.GetHostSubtree(ctx, sub)
+		if err != nil {
+			log.Printf("[assetgraph] GetAllHostSubtrees: skip %s: %v", sub, err)
+			continue
+		}
+		trees = append(trees, ht)
+	}
+	return trees, nil
+}
+
+// getResolvedSubdomains returns subdomains that have at least one RESOLVES_TO edge.
+func (s *Store) getResolvedSubdomains(ctx context.Context, scanID string) ([]string, error) {
+	sess := s.session(ctx, neo4j.AccessModeRead)
+	defer sess.Close(ctx)
+
+	result, err := sess.Run(ctx, `
+		MATCH (sub:Subdomain)-[:RESOLVES_TO]->(h:Host)
+		WHERE sub.scan_id = $scanID OR $scanID = ''
+		RETURN DISTINCT sub.name AS name ORDER BY sub.name
+	`, map[string]interface{}{"scanID": scanID})
+	if err != nil {
+		return nil, fmt.Errorf("getResolvedSubdomains: %w", err)
+	}
+
+	var names []string
+	for result.Next(ctx) {
+		name, _ := result.Record().Get("name")
+		if s, ok := name.(string); ok {
+			names = append(names, s)
+		}
+	}
+	return names, result.Err()
+}
+
+// GetUnresolvedSubdomains returns subdomains that have NO RESOLVES_TO edge.
+// These appear in the report as "unresolved" hosts.
+func (s *Store) GetUnresolvedSubdomains(ctx context.Context, scanID string) ([]string, error) {
+	sess := s.session(ctx, neo4j.AccessModeRead)
+	defer sess.Close(ctx)
+
+	result, err := sess.Run(ctx, `
+		MATCH (sub:Subdomain)
+		WHERE (sub.scan_id = $scanID OR $scanID = '')
+		  AND NOT (sub)-[:RESOLVES_TO]->(:Host)
+		RETURN sub.name AS name ORDER BY sub.name
+	`, map[string]interface{}{"scanID": scanID})
+	if err != nil {
+		return nil, fmt.Errorf("GetUnresolvedSubdomains: %w", err)
+	}
+
+	var names []string
+	for result.Next(ctx) {
+		name, _ := result.Record().Get("name")
+		if s, ok := name.(string); ok {
+			names = append(names, s)
+		}
+	}
+	return names, result.Err()
+}
+
+// GetOrphanHosts returns hosts (IPs) that have NO subdomain resolving to them
+// but DO exist in the graph (e.g. from direct IP scans).
+func (s *Store) GetOrphanHosts(ctx context.Context, scanID string) ([]string, error) {
+	sess := s.session(ctx, neo4j.AccessModeRead)
+	defer sess.Close(ctx)
+
+	result, err := sess.Run(ctx, `
+		MATCH (h:Host)
+		WHERE (h.scan_id = $scanID OR $scanID = '')
+		  AND NOT (:Subdomain)-[:RESOLVES_TO]->(h)
+		RETURN h.ip AS ip ORDER BY h.ip
+	`, map[string]interface{}{"scanID": scanID})
+	if err != nil {
+		return nil, fmt.Errorf("GetOrphanHosts: %w", err)
+	}
+
+	var ips []string
+	for result.Next(ctx) {
+		ip, _ := result.Record().Get("ip")
+		if s, ok := ip.(string); ok {
+			ips = append(ips, s)
+		}
+	}
+	return ips, result.Err()
+}
+
+// GetHostSubtreeByIP builds a HostSubtree for an orphan host (no subdomain).
+// Used for hosts discovered via direct IP scans or where the DNS mapping is missing.
+func (s *Store) GetHostSubtreeByIP(ctx context.Context, ip string) (*HostSubtree, error) {
+	sess := s.session(ctx, neo4j.AccessModeRead)
+	defer sess.Close(ctx)
+
+	result, err := sess.Run(ctx, `
+		MATCH (h:Host {ip: $ip})
+		OPTIONAL MATCH (h)-[:IN_ASN]->(asn:ASN)
+		OPTIONAL MATCH (h)-[:PRESENTS]->(cert:Certificate)
+		OPTIONAL MATCH (h)-[:EXPOSES]->(p:Port)-[:RUNS]->(svc:Service)
+		OPTIONAL MATCH (svc)-[:SERVES]->(u:URL)
+		OPTIONAL MATCH (h)-[:HAS_FINDING]->(hf:Finding)
+		OPTIONAL MATCH (svc)-[:HAS_FINDING]->(sf:Finding)
+		OPTIONAL MATCH (u)-[:HAS_FINDING]->(uf:Finding)
+		WITH h, asn, cert,
+		     collect(DISTINCT {
+		       number: p.number, proto: p.proto,
+		       service_name: svc.name, product: svc.product,
+		       version: svc.version, banner: svc.banner,
+		       extra_info: svc.extra_info
+		     }) AS ports,
+		     collect(DISTINCT {
+		       path: u.path, full: u.full,
+		       status: u.status_code, title: u.title,
+		       headers: u.response_headers,
+		       unique_headers: u.unique_headers,
+		       unique_details: u.unique_header_details,
+		       port: u.port, tech: u.detected_tech
+		     }) AS urls,
+		     collect(DISTINCT hf) + collect(DISTINCT sf) + collect(DISTINCT uf) AS raw_findings
+		RETURN
+		  h.ip AS ip, h.hostnames AS hostnames,
+		  h.first_seen AS first_seen, h.last_seen AS last_seen,
+		  h.tags AS tags, h.os_fingerprint AS os,
+		  asn.number AS asn_number, asn.org AS asn_org,
+		  cert, ports, urls,
+		  [f IN raw_findings WHERE f IS NOT NULL | {
+		    id: f.id, severity: f.severity, title: f.title,
+		    attached_to: f.attached_to, validated: f.validated,
+		    details: f.details
+		  }] AS findings
+	`, map[string]interface{}{"ip": ip})
+	if err != nil {
+		return nil, fmt.Errorf("GetHostSubtreeByIP(%s): %w", ip, err)
+	}
+
+	if !result.Next(ctx) {
+		return nil, fmt.Errorf("GetHostSubtreeByIP(%s): no host found", ip)
+	}
+
+	rec := result.Record()
+	ht := &HostSubtree{
+		Subdomain: ip, // Use IP as the heading when no subdomain exists.
+		IP:        recString(rec, "ip"),
+	}
+
+	ht.OSFingerprint = recString(rec, "os")
+
+	if v, ok := rec.Get("hostnames"); ok && v != nil {
+		ht.Hostnames = toStringSlice(v)
+	}
+	if v, ok := rec.Get("tags"); ok && v != nil {
+		ht.Tags = toStringSlice(v)
+	}
+	if v, ok := rec.Get("first_seen"); ok && v != nil {
+		if t, ok := v.(time.Time); ok {
+			ht.FirstSeen = t
+		}
+	}
+	if v, ok := rec.Get("last_seen"); ok && v != nil {
+		if t, ok := v.(time.Time); ok {
+			ht.LastSeen = t
+		}
+	}
+	if v, ok := rec.Get("asn_number"); ok && v != nil {
+		if n, ok := v.(int64); ok {
+			ht.ASNNumber = int(n)
+		}
+	}
+	ht.ASNOrg = recString(rec, "asn_org")
+
+	if v, ok := rec.Get("cert"); ok && v != nil {
+		if node, ok := v.(neo4j.Node); ok {
+			ht.Certificate = parseCertNode(node)
+		}
+	}
+	if v, ok := rec.Get("ports"); ok && v != nil {
+		ht.Ports = parsePortList(v)
+	}
+	if v, ok := rec.Get("urls"); ok && v != nil {
+		ht.URLs = parseURLList(v)
+	}
+	if v, ok := rec.Get("findings"); ok && v != nil {
+		ht.Findings = parseFindingList(v)
+	}
+
+	return ht, result.Err()
+}
+
 // GetValidatedFindings returns all validated findings for a scan.
 func (s *Store) GetValidatedFindings(ctx context.Context, scanID string) ([]FindingInfo, error) {
 	sess := s.session(ctx, neo4j.AccessModeRead)

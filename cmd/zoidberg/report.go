@@ -9,12 +9,16 @@ import (
 	"github.com/ResistanceIsUseless/zoidberg/internal/llm"
 	"github.com/ResistanceIsUseless/zoidberg/internal/reporting"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
+	"github.com/ResistanceIsUseless/zoidberg/internal/store/assetgraph"
 )
 
 // runReportGenerator creates a report for a session.
-// It attempts to initialize the LLM router for AI-powered sections
-// (executive summary, attack paths, recommendations). If the router
-// cannot be initialized, it falls back to a report without AI sections.
+//
+// Strategy:
+//  1. If Neo4j is configured and reachable, use GraphReportGenerator
+//     (exchange-alpha format from the asset graph).
+//  2. Otherwise, fall back to the existing SQLite-based ReportGenerator,
+//     optionally with LLM-powered sections if the router is available.
 func runReportGenerator(sessionID, outputDir, dbPath string) error {
 	// Open the database.
 	if dbPath == "" {
@@ -47,12 +51,31 @@ func runReportGenerator(sessionID, outputDir, dbPath string) error {
 		IncludeRaw:   false,
 	}
 
-	// Try to initialize the LLM router for AI-powered report sections.
-	// If config or router setup fails, fall back gracefully to a report
-	// without AI sections (executive summary, attack paths, etc. are skipped).
+	cfg, cfgErr := config.Load("config.yaml")
+
+	// ── Try graph-backed report (exchange-alpha format) ──────────────
+	if cfgErr == nil && cfg.GraphStore.Backend == "neo4j" && cfg.GraphStore.Neo4j.URI != "" {
+		graphStore, graphErr := assetgraph.New(cfg.GraphStore.Neo4j)
+		if graphErr == nil {
+			defer graphStore.Close()
+			log.Printf("Neo4j connected — generating exchange-alpha format report")
+
+			gen := reporting.NewGraphReportGenerator(db, graphStore)
+			reportPath, err := gen.Generate(context.Background(), sessionID, opts)
+			if err != nil {
+				log.Printf("Graph report failed (%v) — falling back to SQLite report", err)
+			} else {
+				log.Printf("Report written to %s", reportPath)
+				return nil
+			}
+		} else {
+			log.Printf("Neo4j unavailable (%v) — falling back to SQLite report", graphErr)
+		}
+	}
+
+	// ── Fallback: SQLite-based report ────────────────────────────────
 	var reportPath string
 
-	cfg, cfgErr := config.Load("config.yaml")
 	if cfgErr == nil {
 		router, routerErr := llm.NewRouter(cfg)
 		if routerErr == nil {
