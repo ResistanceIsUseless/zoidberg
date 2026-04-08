@@ -29,6 +29,19 @@ type Config struct {
 	Intelligence IntelligenceConfig `yaml:"intelligence"`
 	SubAgent     SubAgentConfig     `yaml:"subagent"`
 	GraphStore   GraphStoreConfig   `yaml:"graph_store"`
+	Pipeline     PipelineConfig     `yaml:"pipeline"`
+}
+
+// PipelineConfig controls the stage-driven pipeline execution engine (Phase 2).
+type PipelineConfig struct {
+	// Enabled activates the pipeline engine. When false, the agent uses the
+	// legacy gap-heuristic for tool selection.
+	Enabled bool `yaml:"enabled"`
+	// SpecPath is the path to the pipeline YAML spec (default: docs/pipeline.yaml).
+	SpecPath string `yaml:"spec_path"`
+	// ObjectivePath is the path to an objective YAML file (default: objectives/recon.yaml).
+	// Set to empty string to use the built-in default objective.
+	ObjectivePath string `yaml:"objective_path"`
 }
 
 // GraphStoreConfig controls the entity graph backend.

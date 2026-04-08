@@ -849,6 +849,70 @@ func (s *Store) MarkStageComplete(ctx context.Context, label, key, value, stageI
 	return err
 }
 
+// NodesWithoutStage returns nodes of a given label that haven't completed
+// a given pipeline stage. Returns AssetRef-compatible tuples (label, key, value).
+// This is the generic version of HostsWithoutStage for arbitrary node types.
+func (s *Store) NodesWithoutStage(ctx context.Context, label, key, stageID, scanID string) ([]NodeRef, error) {
+	sess := s.session(ctx, neo4j.AccessModeRead)
+	defer sess.Close(ctx)
+
+	cypher := fmt.Sprintf(`
+		MATCH (n:%s)
+		WHERE (n.scan_id = $scanID OR $scanID = '')
+		  AND NOT $stageID IN coalesce(n.completed_stages, [])
+		RETURN n.%s AS val
+	`, label, key)
+
+	result, err := sess.Run(ctx, cypher, map[string]interface{}{
+		"stageID": stageID,
+		"scanID":  scanID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("NodesWithoutStage %s/%s: %w", label, stageID, err)
+	}
+
+	var refs []NodeRef
+	for result.Next(ctx) {
+		v, _ := result.Record().Get("val")
+		if s, ok := v.(string); ok && s != "" {
+			refs = append(refs, NodeRef{Label: label, Key: key, Value: s})
+		}
+	}
+	return refs, result.Err()
+}
+
+// CountStageCoverage returns (total, completed) counts for nodes of a given
+// label and a specific pipeline stage. Used by the stage tracker to compute
+// coverage percentages.
+func (s *Store) CountStageCoverage(ctx context.Context, label, key, stageID, scanID string) (int, int, error) {
+	sess := s.session(ctx, neo4j.AccessModeRead)
+	defer sess.Close(ctx)
+
+	cypher := fmt.Sprintf(`
+		MATCH (n:%s)
+		WHERE (n.scan_id = $scanID OR $scanID = '')
+		WITH count(n) AS total,
+		     sum(CASE WHEN $stageID IN coalesce(n.completed_stages, []) THEN 1 ELSE 0 END) AS completed
+		RETURN total, completed
+	`, label)
+
+	result, err := sess.Run(ctx, cypher, map[string]interface{}{
+		"stageID": stageID,
+		"scanID":  scanID,
+	})
+	if err != nil {
+		return 0, 0, fmt.Errorf("CountStageCoverage %s/%s: %w", label, stageID, err)
+	}
+
+	if result.Next(ctx) {
+		rec := result.Record()
+		total, _ := rec.Get("total")
+		completed, _ := rec.Get("completed")
+		return int(total.(int64)), int(completed.(int64)), nil
+	}
+	return 0, 0, result.Err()
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────
 
 func recString(rec *neo4j.Record, key string) string {

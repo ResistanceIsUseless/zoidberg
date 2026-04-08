@@ -14,6 +14,7 @@ import (
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 	"github.com/ResistanceIsUseless/zoidberg/internal/llm"
+	"github.com/ResistanceIsUseless/zoidberg/internal/pipeline"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
 	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
 )
@@ -263,6 +264,11 @@ type Agent struct {
 	// Pattern scanner — compiled regex pre-filter for deterministic signal detection.
 	// Initialized once at agent creation; nil if loading fails (non-fatal).
 	patternScanner *PatternScanner
+
+	// Pipeline engine — stage-driven execution controller (Phase 2).
+	// When non-nil, replaces the gap heuristic with coverage-first pipeline
+	// walk. Set via SetPipelineEngine() after agent creation.
+	pipelineEngine *pipeline.Engine
 }
 
 // NewAgent creates an agent with all dependencies wired.
@@ -299,6 +305,13 @@ func NewAgent(
 
 // EventsChan returns the agent's event channel (satisfies Runner interface).
 func (a *Agent) EventsChan() chan Event { return a.Events }
+
+// SetPipelineEngine attaches a pipeline engine to the agent. When set,
+// the agent's Run() loop uses stage-driven execution (coverage-first)
+// instead of the gap heuristic fallback path.
+func (a *Agent) SetPipelineEngine(engine *pipeline.Engine) {
+	a.pipelineEngine = engine
+}
 
 // loadPrompt reads a prompt template from disk, falling back to a
 // hardcoded default if the file is missing or unreadable.
@@ -901,6 +914,100 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 			}
 			// Fall through to gap-heuristic if no enrichment gaps found
 			// (e.g., all entities fully enriched, or enrichment map is empty for discovered types).
+		}
+
+		// ── 1c. Pipeline engine path (Phase 2) ───────────────────────
+		// When a pipeline engine is attached, it replaces the gap heuristic
+		// with coverage-first stage-driven execution. The engine walks stages
+		// in topological order and produces Actions (stage + asset + tools).
+		if a.pipelineEngine != nil {
+			action, pipeErr := a.pipelineEngine.NextAction(ctx)
+			if pipeErr != nil {
+				log.Printf("[pipeline] NextAction error: %v", pipeErr)
+				// Fall through to gap heuristic as fallback.
+			} else if action == nil {
+				// Pipeline complete.
+				reason := a.pipelineEngine.DoneReason()
+				if reason == "" {
+					reason = "pipeline complete"
+				}
+				a.emit("done", EventDone{Reason: reason, Iterations: session.Iteration})
+				a.store.UpdateSessionStatus(sessionID, "done")
+				log.Printf("[pipeline] %s", reason)
+				return nil
+			} else {
+				// Execute the pipeline action.
+				a.currentGap = action.StageID
+
+				a.emit("iteration_start", EventIterationStart{
+					Iteration: session.Iteration,
+					Gap:       fmt.Sprintf("pipeline:%s", action.StageID),
+				})
+
+				// Build target arg for the tool decision.
+				targetArg := action.Asset.Value
+				if targetArg == "_seed_" {
+					targetArg = session.Target
+				}
+
+				// Build a synthetic gap with the pipeline's candidate tools.
+				pipeGap := &GapAnalysis{
+					GapType:      action.StageID,
+					Reason:       fmt.Sprintf("pipeline stage: %s (%s)", action.StageName, action.Asset.Value),
+					Available:    action.Tools,
+					EntityCounts: agentCtx.EntityCounts,
+				}
+
+				// Filter blacklisted/exhausted tools.
+				pipeGap.Available = a.failTracker.FilterBlacklisted(pipeGap.Available)
+				pipeGap.Available = a.yieldTracker.FilterExhausted(pipeGap.Available, pipeGap.GapType)
+
+				if len(pipeGap.Available) == 0 {
+					log.Printf("[pipeline] All tools for stage %q asset %q exhausted — skipping",
+						action.StageID, action.Asset.Value)
+					a.pipelineEngine.MarkSkipped(action)
+					a.store.IncrementIteration(sessionID)
+					continue
+				}
+
+				// LLM selects the specific tool from the pipeline's candidates.
+				decision, selErr := a.selectTool(ctx, agentCtx, pipeGap)
+				if selErr != nil {
+					log.Printf("[pipeline] Tool selection failed for stage %q: %v", action.StageID, selErr)
+					a.pipelineEngine.MarkSkipped(action)
+					a.store.IncrementIteration(sessionID)
+					continue
+				}
+
+				// Ensure the target arg is set from the pipeline asset.
+				if decision.Args == nil {
+					decision.Args = make(map[string]string)
+				}
+				if _, hasTarget := decision.Args["target"]; !hasTarget {
+					decision.Args["target"] = targetArg
+				}
+
+				// Execute using the standard iteration pipeline (steps 2-7).
+				iterResult := a.executeWithDecision(ctx, sessionID, agentCtx, pipeGap, decision)
+
+				// Update pipeline tracker.
+				if !iterResult.Skipped && iterResult.Error == nil {
+					a.pipelineEngine.MarkComplete(ctx, action, iterResult.Inserted)
+				} else {
+					a.pipelineEngine.MarkSkipped(action)
+				}
+
+				// Standard post-iteration bookkeeping.
+				a.store.IncrementIteration(sessionID)
+				a.emitCostAndPersist(sessionID)
+
+				// Reset LLM failure counter on success.
+				if iterResult.Error == nil && !iterResult.Skipped {
+					a.consecutiveLLMFailures = 0
+				}
+
+				continue // Pipeline handled this iteration; loop back.
+			}
 		}
 
 		// ── 2. Gap heuristic (fallback when no plan) ──────────────────

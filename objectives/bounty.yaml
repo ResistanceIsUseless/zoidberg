@@ -1,0 +1,45 @@
+# Bug Bounty Recon Objective
+# Focused on web vulnerability discovery with safe, non-intrusive tools.
+
+id: bounty
+name: Bug Bounty Recon
+
+pipeline_stages:
+  - seed
+  - subdomain
+  - ip_host
+  - service
+  - tls
+  - web_recon
+  - web_vuln
+  - triage
+
+scope:
+  in_scope_domains: []    # populate per engagement
+  in_scope_asn: []
+  out_of_scope_patterns:
+    - "*.internal.*"
+    - "staging.*"
+
+allowed_tools:
+  - subfinder
+  - dnsx
+  - httpx
+  - naabu
+  - katana
+  - waybackurls
+  - ffuf
+  - nuclei
+  - jsrecon
+
+intrusive: false
+llm_freeform_commands: false
+
+finding_sink:
+  type: stdout
+  min_severity: medium
+
+stopping_conditions:
+  max_iterations: 10
+  max_cost_usd: 5.00
+  stagnation_threshold: 3

@@ -19,6 +19,7 @@ import (
 	"github.com/ResistanceIsUseless/zoidberg/internal/channel"
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 	"github.com/ResistanceIsUseless/zoidberg/internal/llm"
+	"github.com/ResistanceIsUseless/zoidberg/internal/pipeline"
 	"github.com/ResistanceIsUseless/zoidberg/internal/ratelimit"
 	"github.com/ResistanceIsUseless/zoidberg/internal/reporting"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
@@ -516,6 +517,49 @@ func main() {
 
 	// Create agent (or coordinator if subagents are enabled).
 	ag := agent.NewRunner(router, registry, runner, parser, db, writer, cfg)
+
+	// Initialize pipeline engine (Phase 2) if configured and graph store is available.
+	if cfg.Pipeline.Enabled && graphStore != nil {
+		specPath := cfg.Pipeline.SpecPath
+		if specPath == "" {
+			specPath = "docs/pipeline.yaml"
+		}
+
+		pipeSpec, pipeErr := pipeline.LoadSpec(specPath, cfg.Tools.Dir)
+		if pipeErr != nil {
+			log.Printf("[startup] Pipeline spec load failed: %v (falling back to gap heuristic)", pipeErr)
+		} else {
+			// Load objective if configured, otherwise use default.
+			var obj *pipeline.Objective
+			if cfg.Pipeline.ObjectivePath != "" {
+				obj, pipeErr = pipeline.LoadObjective(cfg.Pipeline.ObjectivePath)
+				if pipeErr != nil {
+					log.Printf("[startup] Objective load failed: %v (using default)", pipeErr)
+				}
+			}
+
+			engine, engineErr := pipeline.NewEngine(pipeline.EngineConfig{
+				Spec:        pipeSpec,
+				Objective:   obj,
+				Graph:       graphStore,
+				ScanID:      sessionID,
+				ManifestDir: cfg.Tools.Dir,
+			})
+			if engineErr != nil {
+				log.Printf("[startup] Pipeline engine creation failed: %v (falling back to gap heuristic)", engineErr)
+			} else {
+				// Attach the pipeline engine to the agent.
+				if agentImpl, ok := ag.(*agent.Agent); ok {
+					agentImpl.SetPipelineEngine(engine)
+					log.Printf("[startup] Pipeline engine active: %d stages, spec=%s", len(pipeSpec.StageOrder()), specPath)
+				} else {
+					log.Printf("[startup] Pipeline engine not compatible with coordinator mode (using gap heuristic)")
+				}
+			}
+		}
+	} else if cfg.Pipeline.Enabled && graphStore == nil {
+		log.Printf("[startup] Pipeline engine requires Neo4j graph store — falling back to gap heuristic")
+	}
 
 	// Start web UI server or CLI event logger.
 	// Both consume the Events channel, so only one can be active.

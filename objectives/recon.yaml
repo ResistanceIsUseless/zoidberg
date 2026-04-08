@@ -1,0 +1,39 @@
+# Full Reconnaissance Objective
+# Default objective: covers all pipeline stages with all available tools.
+# Use this for comprehensive attack surface mapping.
+
+id: recon
+name: Full Reconnaissance
+
+# All pipeline stages in execution order.
+pipeline_stages:
+  - seed
+  - subdomain
+  - ip_host
+  - service
+  - tls
+  - web_recon
+  - web_vuln
+  - cloud_supply_chain
+  - triage
+
+scope:
+  in_scope_domains: []    # populate per engagement
+  in_scope_asn: []
+  out_of_scope_patterns: []
+
+# Wildcard: allow all tools with manifests.
+allowed_tools: "*"
+
+# Safety settings.
+intrusive: false
+llm_freeform_commands: false
+
+finding_sink:
+  type: stdout
+  min_severity: info
+
+stopping_conditions:
+  max_iterations: 5
+  max_cost_usd: 10.00
+  stagnation_threshold: 3
