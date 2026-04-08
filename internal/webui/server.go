@@ -15,7 +15,9 @@ import (
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/agent"
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
+	"github.com/ResistanceIsUseless/zoidberg/internal/pipeline"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
+	"github.com/ResistanceIsUseless/zoidberg/internal/store/assetgraph"
 	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
 )
 
@@ -30,6 +32,10 @@ type Server struct {
 	config   *config.Config
 	mux      *http.ServeMux
 	hub      *wsHub
+
+	// Optional graph dependencies for Phase 6 endpoints.
+	graphStore *assetgraph.Store
+	pipeSpec   *pipeline.Spec
 
 	// Session tracking — set when the agent starts.
 	mu        sync.RWMutex
@@ -71,6 +77,16 @@ func (s *Server) SetCancelFunc(fn context.CancelFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cancelFn = fn
+}
+
+// SetGraphStore sets the Neo4j graph store for graph/coverage endpoints.
+func (s *Server) SetGraphStore(gs *assetgraph.Store) {
+	s.graphStore = gs
+}
+
+// SetPipelineSpec sets the pipeline spec for coverage/stage endpoints.
+func (s *Server) SetPipelineSpec(spec *pipeline.Spec) {
+	s.pipeSpec = spec
 }
 
 // getSessionID returns the active session ID.
@@ -123,6 +139,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/session/pause", s.handlePause)
 	s.mux.HandleFunc("/api/session/resume", s.handleResume)
 	s.mux.HandleFunc("/api/session/stop", s.handleStop)
+
+	// Phase 6: graph/coverage/report-preview endpoints.
+	s.mux.HandleFunc("/api/coverage", s.handleCoverage)
+	s.mux.HandleFunc("/api/graph", s.handleGraph)
+	s.mux.HandleFunc("/api/report-preview", s.handleReportPreview)
 
 	// WebSocket.
 	s.mux.HandleFunc("/ws", s.handleWS)

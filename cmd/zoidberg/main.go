@@ -121,6 +121,48 @@ func main() {
 				log.Fatalf("Validate failed: %v", err)
 			}
 			os.Exit(0)
+		case "graph":
+			graphFlags := flag.NewFlagSet("graph", flag.ExitOnError)
+			graphConfig := graphFlags.String("config", "config.yaml", "Path to config.yaml")
+			graphCypher := graphFlags.String("cypher", "", "Cypher query to execute")
+			graphFormat := graphFlags.String("format", "table", "Output format: table or json")
+			graphFlags.Parse(os.Args[2:])
+			// Allow query as positional arg if --cypher not used.
+			if *graphCypher == "" && graphFlags.NArg() > 0 {
+				*graphCypher = graphFlags.Arg(0)
+			}
+			if err := runGraph(*graphConfig, *graphCypher, *graphFormat); err != nil {
+				log.Fatalf("Graph query failed: %v", err)
+			}
+			os.Exit(0)
+		case "stage":
+			stageFlags := flag.NewFlagSet("stage", flag.ExitOnError)
+			stageConfig := stageFlags.String("config", "config.yaml", "Path to config.yaml")
+			stageRun := stageFlags.String("run", "", "Stage ID to inspect (e.g. subdomain, ip_host)")
+			stageTarget := stageFlags.String("target", "", "Target for the stage (informational)")
+			stageFlags.Parse(os.Args[2:])
+			// Allow stage ID as positional arg.
+			if *stageRun == "" && stageFlags.NArg() > 0 {
+				*stageRun = stageFlags.Arg(0)
+			}
+			if err := runStage(*stageConfig, *stageRun, *stageTarget); err != nil {
+				log.Fatalf("Stage failed: %v", err)
+			}
+			os.Exit(0)
+		case "objective":
+			objFlags := flag.NewFlagSet("objective", flag.ExitOnError)
+			objConfig := objFlags.String("config", "config.yaml", "Path to config.yaml")
+			objShow := objFlags.String("show", "", "Objective name or ID to display")
+			objFile := objFlags.String("file", "", "Path to objective YAML file")
+			objFlags.Parse(os.Args[2:])
+			// Allow name as positional arg.
+			if *objShow == "" && *objFile == "" && objFlags.NArg() > 0 {
+				*objShow = objFlags.Arg(0)
+			}
+			if err := runObjective(*objConfig, *objFile, *objShow); err != nil {
+				log.Fatalf("Objective failed: %v", err)
+			}
+			os.Exit(0)
 		}
 	}
 
@@ -171,7 +213,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  zoidberg eval [--provider X] [--quick]     Benchmark models and pick the best\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg status [session-id|latest]        Show session status, LLM stats, errors\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg coverage [session-id] [--config path]  Show pipeline stage coverage\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg validate [--config path]          Validate pipeline spec vs tool manifests\n\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg validate [--config path]          Validate pipeline spec vs tool manifests\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg graph --cypher 'MATCH ...'        Run a Cypher query against the asset graph\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg stage --run <stage-id>            Inspect a pipeline stage (tools, assets)\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg objective [name|--file path]      Display an objective's configuration\n\n")
 		fmt.Fprintf(os.Stderr, "Examples:\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"do recon on example.com and find vulnerabilities on related endpoints\"\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"See how far you can get on the Natas CTF at https://overthewire.org/wargames/natas/\"\n")
@@ -322,6 +367,7 @@ func main() {
 	// This is separate from the EntityStore — it serves the domain-specific
 	// ASM model for reports and pipeline coverage tracking.
 	var graphStore *assetgraph.Store
+	var pipeSpec *pipeline.Spec
 	if cfg.GraphStore.Backend == "neo4j" && cfg.GraphStore.Neo4j.URI != "" {
 		gs, err := assetgraph.New(cfg.GraphStore.Neo4j)
 		if err != nil {
@@ -551,7 +597,8 @@ func main() {
 			specPath = "docs/pipeline.yaml"
 		}
 
-		pipeSpec, pipeErr := pipeline.LoadSpec(specPath, cfg.Tools.Dir)
+		var pipeErr error
+		pipeSpec, pipeErr = pipeline.LoadSpec(specPath, cfg.Tools.Dir)
 		if pipeErr != nil {
 			log.Printf("[startup] Pipeline spec load failed: %v (falling back to gap heuristic)", pipeErr)
 		} else {
@@ -614,6 +661,8 @@ func main() {
 		uiSrv := webui.NewServer(db, registry, ag, cfg)
 		uiSrv.SetSession(sessionID)
 		uiSrv.SetCancelFunc(cancel)
+		uiSrv.SetGraphStore(graphStore)
+		uiSrv.SetPipelineSpec(pipeSpec)
 		uiSrv.StartAsync(cfg.WebUI.Listen)
 		fmt.Println(ui.KV("Web UI", fmt.Sprintf("http://%s", cfg.WebUI.Listen)))
 	} else {

@@ -1131,3 +1131,71 @@ func mapBool(m map[string]interface{}, key string) bool {
 	}
 	return false
 }
+
+// ── Raw query support (CLI graph subcommand) ─────────────────────────────
+
+// RawQuery executes a Cypher query and returns the results as a slice of
+// maps (one per record) plus the column names. This is used by the CLI
+// `graph` subcommand to run ad-hoc queries.
+func (s *Store) RawQuery(ctx context.Context, cypher string) ([]map[string]interface{}, []string, error) {
+	sess := s.session(ctx, neo4j.AccessModeRead)
+	defer sess.Close(ctx)
+
+	result, err := sess.Run(ctx, cypher, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("RawQuery: %w", err)
+	}
+
+	keys, err := result.Keys()
+	if err != nil {
+		return nil, nil, fmt.Errorf("RawQuery keys: %w", err)
+	}
+
+	var records []map[string]interface{}
+	for result.Next(ctx) {
+		rec := result.Record()
+		row := make(map[string]interface{}, len(keys))
+		for _, k := range keys {
+			v, _ := rec.Get(k)
+			row[k] = neoToGo(v)
+		}
+		records = append(records, row)
+	}
+	if err := result.Err(); err != nil {
+		return nil, nil, fmt.Errorf("RawQuery iteration: %w", err)
+	}
+
+	return records, keys, nil
+}
+
+// neoToGo converts Neo4j driver types to plain Go types for JSON/table output.
+func neoToGo(v interface{}) interface{} {
+	if v == nil {
+		return nil
+	}
+	switch val := v.(type) {
+	case neo4j.Node:
+		// Flatten node to its properties plus labels.
+		m := make(map[string]interface{}, len(val.Props)+1)
+		m["_labels"] = val.Labels
+		for k, v := range val.Props {
+			m[k] = neoToGo(v)
+		}
+		return m
+	case neo4j.Relationship:
+		m := make(map[string]interface{}, len(val.Props)+1)
+		m["_type"] = val.Type
+		for k, v := range val.Props {
+			m[k] = neoToGo(v)
+		}
+		return m
+	case []interface{}:
+		out := make([]interface{}, len(val))
+		for i, item := range val {
+			out[i] = neoToGo(item)
+		}
+		return out
+	default:
+		return v
+	}
+}

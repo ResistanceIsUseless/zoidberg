@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ResistanceIsUseless/zoidberg/internal/pipeline"
+	"github.com/ResistanceIsUseless/zoidberg/internal/reporting"
 	"gopkg.in/yaml.v3"
 )
 
@@ -406,4 +408,129 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("[webui] Session %s stopped", sid)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "done"})
+}
+
+// ── Phase 6: Coverage / Graph / Report Preview ─────────────────────────────
+
+// handleCoverage returns per-stage pipeline coverage as JSON.
+// GET /api/coverage
+func (s *Server) handleCoverage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "use GET")
+		return
+	}
+	if s.graphStore == nil || s.pipeSpec == nil {
+		writeError(w, http.StatusServiceUnavailable, "graph store or pipeline spec not available")
+		return
+	}
+	sid := s.sessionOrError(w)
+	if sid == "" {
+		return
+	}
+
+	tracker := pipeline.NewStageTracker(s.graphStore, s.pipeSpec, sid)
+	coverage, err := tracker.StageCoverage(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	// Build ordered list so frontend gets a stable order.
+	type stageCov struct {
+		StageID  string  `json:"stage_id"`
+		Coverage float64 `json:"coverage"`
+	}
+	stages := make([]stageCov, 0, len(s.pipeSpec.StageOrder()))
+	for _, id := range s.pipeSpec.StageOrder() {
+		stages = append(stages, stageCov{
+			StageID:  id,
+			Coverage: coverage[id],
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"stages":           stages,
+		"overall_coverage": overallCoverage(coverage),
+	})
+}
+
+// overallCoverage returns the average coverage across all stages.
+func overallCoverage(cov map[string]float64) float64 {
+	if len(cov) == 0 {
+		return 0
+	}
+	var sum float64
+	for _, v := range cov {
+		sum += v
+	}
+	return sum / float64(len(cov))
+}
+
+// handleGraph executes an ad-hoc Cypher query against the Neo4j graph store.
+// GET /api/graph?cypher=MATCH (n) RETURN n LIMIT 10
+func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "use GET")
+		return
+	}
+	if s.graphStore == nil {
+		writeError(w, http.StatusServiceUnavailable, "graph store not available")
+		return
+	}
+
+	cypher := r.URL.Query().Get("cypher")
+	if cypher == "" {
+		writeError(w, http.StatusBadRequest, "cypher query parameter required")
+		return
+	}
+
+	rows, cols, err := s.graphStore.RawQuery(r.Context(), cypher)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"columns": cols,
+		"rows":    rows,
+		"count":   len(rows),
+	})
+}
+
+// handleReportPreview generates a markdown report preview for the active session.
+// GET /api/report-preview?format=markdown&stats=true&raw=false
+func (s *Server) handleReportPreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "use GET")
+		return
+	}
+	sid := s.sessionOrError(w)
+	if sid == "" {
+		return
+	}
+
+	format := r.URL.Query().Get("format")
+	if format == "" {
+		format = "markdown"
+	}
+
+	includeStats := r.URL.Query().Get("stats") != "false"
+	includeRaw := r.URL.Query().Get("raw") == "true"
+
+	opts := reporting.ReportOptions{
+		Format:       format,
+		IncludeStats: includeStats,
+		IncludeRaw:   includeRaw,
+	}
+
+	report, err := reporting.GenerateReport(s.store, sid, opts)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"format":  format,
+		"content": report,
+	})
 }
