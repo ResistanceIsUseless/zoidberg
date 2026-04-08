@@ -731,3 +731,82 @@ func jsonStr(v interface{}) string {
 	data, _ := json.Marshal(v)
 	return string(data)
 }
+
+func TestExtract_HttpxEntityMappingsMetadata(t *testing.T) {
+	// Simulates the httpx.yaml web_probes extractor: entity_mappings with
+	// metadata-only siblings that should be bundled onto the endpoint finding.
+	manifest := &ToolManifest{
+		Name: "httpx",
+		Parsing: ParsingConfig{
+			Format: "jsonl",
+			Extractors: map[string]ExtractorConfig{
+				"web_probes": {
+					Enabled:     true,
+					Deduplicate: true,
+					EntityMappings: []EntityMapping{
+						{Field: ".url", EntityType: "endpoint"},
+						{Field: ".status_code", MetadataKey: "status_code"},
+						{Field: ".title", MetadataKey: "title"},
+						{Field: ".content_type", MetadataKey: "content_type"},
+						{Field: ".webserver", MetadataKey: "webserver"},
+						{Field: ".content_length", MetadataKey: "content_length"},
+						{Field: ".tech", MetadataKey: "tech"},
+					},
+				},
+			},
+		},
+	}
+
+	raw := `{"url":"https://exchange.campuscloud.io/owa/auth/logon.aspx","status_code":200,"title":"Outlook","content_type":"text/html; charset=utf-8","webserver":"Microsoft-IIS/10.0","content_length":4096,"tech":["ASP.NET","Microsoft IIS"],"a":["203.0.113.45"]}
+{"url":"https://mail.campuscloud.io/","status_code":301,"title":"","content_type":"text/html","webserver":"nginx","content_length":162}
+`
+	result := &RunResult{Stdout: []byte(raw)}
+
+	parser := NewParserEngine()
+	findings := parser.Extract(manifest, result)
+
+	if len(findings) != 2 {
+		t.Fatalf("expected 2 endpoint findings, got %d", len(findings))
+	}
+
+	// First finding: exchange URL with full metadata.
+	f := findings[0]
+	if f.EntityType != "endpoint" {
+		t.Errorf("finding[0] entity_type = %q, want endpoint", f.EntityType)
+	}
+	if f.Value != "https://exchange.campuscloud.io/owa/auth/logon.aspx" {
+		t.Errorf("finding[0] value = %q", f.Value)
+	}
+	if f.Metadata["status_code"] != "200" {
+		t.Errorf("finding[0] metadata status_code = %q, want 200", f.Metadata["status_code"])
+	}
+	if f.Metadata["title"] != "Outlook" {
+		t.Errorf("finding[0] metadata title = %q, want Outlook", f.Metadata["title"])
+	}
+	if f.Metadata["content_type"] != "text/html; charset=utf-8" {
+		t.Errorf("finding[0] metadata content_type = %q", f.Metadata["content_type"])
+	}
+	if f.Metadata["webserver"] != "Microsoft-IIS/10.0" {
+		t.Errorf("finding[0] metadata webserver = %q", f.Metadata["webserver"])
+	}
+	if f.Metadata["content_length"] != "4096" {
+		t.Errorf("finding[0] metadata content_length = %q, want 4096", f.Metadata["content_length"])
+	}
+	// .tech is an array — jsonGet formats it as a string representation.
+	if f.Metadata["tech"] == "" {
+		t.Error("finding[0] metadata tech is empty, expected non-empty")
+	}
+
+	// Second finding: mail URL with metadata (title is empty, should not appear).
+	f2 := findings[1]
+	if f2.Metadata["status_code"] != "301" {
+		t.Errorf("finding[1] metadata status_code = %q, want 301", f2.Metadata["status_code"])
+	}
+	if f2.Metadata["webserver"] != "nginx" {
+		t.Errorf("finding[1] metadata webserver = %q, want nginx", f2.Metadata["webserver"])
+	}
+	// title was empty string — jsonGet returns "" which is skipped by extractEntityMappings.
+	if _, ok := f2.Metadata["title"]; ok {
+		t.Errorf("finding[1] metadata should not have empty title, got %q", f2.Metadata["title"])
+	}
+}

@@ -199,12 +199,13 @@ func NewRunner(
 	runner *tools.Runner,
 	parser *tools.ParserEngine,
 	s *store.Store,
+	writer *store.Writer,
 	cfg *config.Config,
 ) Runner {
 	if cfg.SubAgent.Enabled {
-		return NewCoordinator(router, registry, runner, parser, s, cfg)
+		return NewCoordinator(router, registry, runner, parser, s, writer, cfg)
 	}
-	return NewAgent(router, registry, runner, parser, s, cfg)
+	return NewAgent(router, registry, runner, parser, s, writer, cfg)
 }
 
 // ── Agent ──────────────────────────────────────────────────────────────────
@@ -216,6 +217,7 @@ type Agent struct {
 	runner       *tools.Runner
 	parser       *tools.ParserEngine
 	store        *store.Store
+	writer       *store.Writer // dual-write fan-out: SQLite + Neo4j asset graph
 	ctxBuild     *ContextBuilder
 	config       *config.Config
 	failTracker  *failureTracker
@@ -270,6 +272,7 @@ func NewAgent(
 	runner *tools.Runner,
 	parser *tools.ParserEngine,
 	s *store.Store,
+	writer *store.Writer,
 	cfg *config.Config,
 ) *Agent {
 	cb := NewContextBuilder(s, registry)
@@ -281,6 +284,7 @@ func NewAgent(
 		runner:         runner,
 		parser:         parser,
 		store:          s,
+		writer:         writer,
 		ctxBuild:       cb,
 		config:         cfg,
 		failTracker:    newFailureTracker(),
@@ -319,6 +323,11 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 	session, err := a.store.GetSession(sessionID)
 	if err != nil {
 		return fmt.Errorf("get session: %w", err)
+	}
+
+	// Set session target on the writer for graph mapping.
+	if a.writer != nil {
+		a.writer.SetSessionTarget(session.Target)
 	}
 
 	// Register LLM call logging hook — persists every API call to llm_calls table.
@@ -817,7 +826,7 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 									reviewFindings := aiReviewSignalsToFindings(
 										sessionID, decision.Tool, topGap.Technique, reviewResult.Signals,
 									)
-									if _, saveErr := a.store.SaveFindings(sessionID, reviewFindings); saveErr != nil {
+									if _, saveErr := a.writer.SaveFindings(sessionID, reviewFindings); saveErr != nil {
 										log.Printf("[intelligence] Failed to save AI review findings: %v", saveErr)
 									}
 

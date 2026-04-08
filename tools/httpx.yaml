@@ -47,12 +47,28 @@ parsing:
   format: "jsonl"
 
   extractors:
-    urls:
+    # Primary extractor: bundles per-URL metadata from each JSONL line.
+    # Metadata-only mappings (no entity_type) are attached to the endpoint finding,
+    # so the graph mapper receives status_code, title, etc. alongside the URL.
+    web_probes:
       enabled: true
-      json_path: ".url"
-      entity_type: "endpoint"
       deduplicate: true
       normalize: "strip_trailing_slash"
+      entity_mappings:
+        - field: ".url"
+          entity_type: "endpoint"
+        - field: ".status_code"
+          metadata_key: "status_code"
+        - field: ".title"
+          metadata_key: "title"
+        - field: ".content_type"
+          metadata_key: "content_type"
+        - field: ".webserver"
+          metadata_key: "webserver"
+        - field: ".content_length"
+          metadata_key: "content_length"
+        - field: ".tech"
+          metadata_key: "tech"
 
     technologies:
       enabled: true
@@ -81,12 +97,6 @@ parsing:
         - "x-aspnet-*"
         - "x-runtime"
       detect_routing_splits: true
-
-    titles:
-      enabled: true
-      json_path: ".title"
-      entity_type: "raw"
-      store_as: "metadata"
 
     custom:
       enabled: true

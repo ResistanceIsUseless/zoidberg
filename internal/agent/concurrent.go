@@ -217,7 +217,7 @@ func (a *Agent) executeSingleTool(
 	}
 
 	// ── Store findings ───────────────────────────────────────────────
-	inserted, err := a.store.SaveFindings(sessionID, findings)
+	inserted, err := a.writer.SaveFindings(sessionID, findings)
 	if err != nil {
 		log.Printf("[agent] Failed to save findings for %s: %v", decision.Tool, err)
 	}
@@ -227,7 +227,7 @@ func (a *Agent) executeSingleTool(
 		existingSubs, existingTLS := a.loadExistingEntitySets(sessionID)
 		synthetic := synthesizeEntities(sessionID, decision.Tool, findings, existingSubs, existingTLS, agentCtx.Target)
 		if len(synthetic) > 0 {
-			synthInserted, synthErr := a.store.SaveFindings(sessionID, synthetic)
+			synthInserted, synthErr := a.writer.SaveFindings(sessionID, synthetic)
 			if synthErr != nil {
 				log.Printf("[agent] Failed to save synthetic entities for %s: %v", decision.Tool, synthErr)
 			} else {
@@ -239,7 +239,7 @@ func (a *Agent) executeSingleTool(
 
 	// ── Recon tree ingestion ─────────────────────────────────────────
 	if len(findings) > 0 {
-		if treeErr := a.store.IngestFindingsToTree(sessionID, findings, decision.Tool); treeErr != nil {
+		if treeErr := a.writer.IngestFindingsToTree(sessionID, findings, decision.Tool); treeErr != nil {
 			log.Printf("[agent] Failed to ingest concurrent findings to recon tree: %v", treeErr)
 		}
 	}

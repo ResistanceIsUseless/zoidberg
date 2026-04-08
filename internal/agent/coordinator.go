@@ -32,6 +32,7 @@ type Coordinator struct {
 	runner     *tools.Runner
 	parser     *tools.ParserEngine
 	store      *store.Store
+	writer     *store.Writer // dual-write fan-out: SQLite + Neo4j asset graph
 	config     *config.Config
 	promptsDir string
 
@@ -103,6 +104,7 @@ func NewCoordinator(
 	runner *tools.Runner,
 	parser *tools.ParserEngine,
 	s *store.Store,
+	writer *store.Writer,
 	cfg *config.Config,
 ) *Coordinator {
 	return &Coordinator{
@@ -111,6 +113,7 @@ func NewCoordinator(
 		runner:       runner,
 		parser:       parser,
 		store:        s,
+		writer:       writer,
 		config:       cfg,
 		promptsDir:   cfg.Prompts.Dir,
 		failTracker:  newFailureTracker(),
@@ -176,6 +179,13 @@ func (c *Coordinator) runTool(ctx context.Context, sessionID string, manifest *t
 // When subagent.enabled is false (default), this is equivalent to Agent.Run()
 // with intelligence layers active but no parallelism.
 func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
+	// Set session target on the writer for graph mapping.
+	if c.writer != nil {
+		if session, err := c.store.GetSession(sessionID); err == nil {
+			c.writer.SetSessionTarget(session.Target)
+		}
+	}
+
 	// Register LLM call logging hook — persists every API call to llm_calls table.
 	// This covers all calls from the main agent, sub-agents, and any future code
 	// that uses the shared router.
@@ -215,7 +225,7 @@ func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
 	})
 
 	// Create the main Agent (existing sequential loop with intelligence layers).
-	mainAgent := NewAgent(c.router, c.registry, c.runner, c.parser, c.store, c.config)
+	mainAgent := NewAgent(c.router, c.registry, c.runner, c.parser, c.store, c.writer, c.config)
 
 	// Pipe main agent events to coordinator events.
 	// Use dedicated cancel context so the goroutine is cleaned up when Run() returns,

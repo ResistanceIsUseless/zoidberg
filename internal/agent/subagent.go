@@ -541,7 +541,7 @@ func (sa *SubAgent) Run() error {
 		}
 
 		// Save findings.
-		inserted, saveErr := sa.coordinator.store.SaveFindings(sa.sessionID, findings)
+		inserted, saveErr := sa.coordinator.writer.SaveFindings(sa.sessionID, findings)
 		if saveErr != nil {
 			log.Printf("[subagent:%s] Failed to save findings: %v", sa.id, saveErr)
 		}
@@ -557,7 +557,7 @@ func (sa *SubAgent) Run() error {
 			existingSubs, existingTLS := loadExistingEntitySetsFromStore(sa.coordinator.store, sa.sessionID)
 			synthetic := synthesizeEntities(sa.sessionID, decision.Tool, findings, existingSubs, existingTLS, sessionTarget)
 			if len(synthetic) > 0 {
-				synthInserted, synthErr := sa.coordinator.store.SaveFindings(sa.sessionID, synthetic)
+				synthInserted, synthErr := sa.coordinator.writer.SaveFindings(sa.sessionID, synthetic)
 				if synthErr != nil {
 					log.Printf("[subagent:%s] Failed to save synthetic entities: %v", sa.id, synthErr)
 				} else {
@@ -569,7 +569,7 @@ func (sa *SubAgent) Run() error {
 
 		// Ingest findings into the recon tree (hierarchical overlay).
 		if len(findings) > 0 {
-			if treeErr := sa.coordinator.store.IngestFindingsToTree(sa.sessionID, findings, decision.Tool); treeErr != nil {
+			if treeErr := sa.coordinator.writer.IngestFindingsToTree(sa.sessionID, findings, decision.Tool); treeErr != nil {
 				log.Printf("[subagent:%s] Failed to ingest findings to recon tree: %v", sa.id, treeErr)
 			}
 		}

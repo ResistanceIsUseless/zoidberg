@@ -119,6 +119,7 @@ type ManagedSession struct {
 // SessionRouter maps platform conversations to Zoidberg agent sessions.
 type SessionRouter struct {
 	db       *store.Store
+	writer   *store.Writer
 	registry *tools.Registry
 	runner   *tools.Runner
 	parser   *tools.ParserEngine
@@ -132,6 +133,7 @@ type SessionRouter struct {
 // NewSessionRouter creates a SessionRouter with all dependencies wired.
 func NewSessionRouter(
 	db *store.Store,
+	writer *store.Writer,
 	registry *tools.Registry,
 	runner *tools.Runner,
 	parser *tools.ParserEngine,
@@ -140,6 +142,7 @@ func NewSessionRouter(
 ) *SessionRouter {
 	return &SessionRouter{
 		db:       db,
+		writer:   writer,
 		registry: registry,
 		runner:   runner,
 		parser:   parser,
@@ -257,7 +260,7 @@ func (sr *SessionRouter) startScan(ctx context.Context, ch Channel, msg InboundM
 	}
 
 	// Create a dedicated agent for this session.
-	ag := agent.NewRunner(sr.router, sr.registry, sr.runner, sr.parser, sr.db, sr.cfg)
+	ag := agent.NewRunner(sr.router, sr.registry, sr.runner, sr.parser, sr.db, sr.writer, sr.cfg)
 
 	runCtx, cancel := context.WithCancel(ctx)
 

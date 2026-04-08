@@ -22,6 +22,7 @@ import (
 	"github.com/ResistanceIsUseless/zoidberg/internal/ratelimit"
 	"github.com/ResistanceIsUseless/zoidberg/internal/reporting"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
+	"github.com/ResistanceIsUseless/zoidberg/internal/store/assetgraph"
 	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
 	"github.com/ResistanceIsUseless/zoidberg/internal/ui"
 	"github.com/ResistanceIsUseless/zoidberg/internal/webui"
@@ -293,6 +294,26 @@ func main() {
 
 	parser := tools.NewParserEngine()
 
+	// Initialize asset graph store (Neo4j) if configured.
+	// This is separate from the EntityStore — it serves the domain-specific
+	// ASM model for reports and pipeline coverage tracking.
+	var graphStore *assetgraph.Store
+	if cfg.GraphStore.Backend == "neo4j" && cfg.GraphStore.Neo4j.URI != "" {
+		gs, err := assetgraph.New(cfg.GraphStore.Neo4j)
+		if err != nil {
+			log.Printf("[startup] Asset graph store (Neo4j) unavailable: %v", err)
+			log.Printf("[startup] Continuing with SQLite only — graph features disabled")
+		} else {
+			graphStore = gs
+			defer graphStore.Close()
+			log.Printf("[startup] Asset graph store connected: %s", cfg.GraphStore.Neo4j.URI)
+		}
+	}
+
+	// Create dual-write fan-out layer: routes findings to SQLite + Neo4j.
+	writer := store.NewWriter(db, graphStore)
+	defer writer.Close()
+
 	// Handle graceful shutdown (shared by all modes).
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -382,7 +403,7 @@ func main() {
 	}()
 	// ── Agent mode: listen on configured channels ──────────────────────
 	if agentMode || len(channels) > 0 {
-		runAgentMode(ctx, cfg, db, registry, runner, parser, router, channels)
+		runAgentMode(ctx, cfg, db, writer, registry, runner, parser, router, channels)
 		return
 	}
 
@@ -494,7 +515,7 @@ func main() {
 	}
 
 	// Create agent (or coordinator if subagents are enabled).
-	ag := agent.NewRunner(router, registry, runner, parser, db, cfg)
+	ag := agent.NewRunner(router, registry, runner, parser, db, writer, cfg)
 
 	// Start web UI server or CLI event logger.
 	// Both consume the Events channel, so only one can be active.
@@ -677,6 +698,7 @@ func runAgentMode(
 	ctx context.Context,
 	cfg *config.Config,
 	db *store.Store,
+	writer *store.Writer,
 	registry *tools.Registry,
 	runner *tools.Runner,
 	parser *tools.ParserEngine,
@@ -685,7 +707,7 @@ func runAgentMode(
 ) {
 	fmt.Print(ui.AgentModeInfo(version))
 
-	sr := channel.NewSessionRouter(db, registry, runner, parser, router, cfg)
+	sr := channel.NewSessionRouter(db, writer, registry, runner, parser, router, cfg)
 
 	// Determine which channels to activate: --channel flags override config.
 	var activeChs []channel.Channel
