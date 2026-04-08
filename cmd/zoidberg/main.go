@@ -569,6 +569,17 @@ func main() {
 					log.Printf("[startup] Pipeline engine not compatible with coordinator mode (using gap heuristic)")
 				}
 			}
+
+			// Always create GapHeuristic when we have a valid spec + graph,
+			// even if the pipeline engine failed. This gives the fallback
+			// path (section 2 of Run loop) coverage-first gap detection.
+			if agentImpl, ok := ag.(*agent.Agent); ok {
+				gh := agent.NewGapHeuristic(pipeSpec, graphStore, sessionID)
+				if gh != nil {
+					agentImpl.SetGapHeuristic(gh)
+					log.Printf("[startup] Gap heuristic (coverage-first) active: %d stages", len(pipeSpec.StageOrder()))
+				}
+			}
 		}
 	} else if cfg.Pipeline.Enabled && graphStore == nil {
 		log.Printf("[startup] Pipeline engine requires Neo4j graph store — falling back to gap heuristic")

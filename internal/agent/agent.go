@@ -269,6 +269,11 @@ type Agent struct {
 	// When non-nil, replaces the gap heuristic with coverage-first pipeline
 	// walk. Set via SetPipelineEngine() after agent creation.
 	pipelineEngine *pipeline.Engine
+
+	// Coverage-first gap heuristic (Phase 4). When non-nil, the fallback
+	// gap path uses StageTracker-driven coverage instead of entity-count
+	// chains. Set via SetGapHeuristic() after agent creation.
+	gapHeuristic *GapHeuristic
 }
 
 // NewAgent creates an agent with all dependencies wired.
@@ -311,6 +316,13 @@ func (a *Agent) EventsChan() chan Event { return a.Events }
 // instead of the gap heuristic fallback path.
 func (a *Agent) SetPipelineEngine(engine *pipeline.Engine) {
 	a.pipelineEngine = engine
+}
+
+// SetGapHeuristic attaches a coverage-first gap heuristic to the agent.
+// When set, the fallback gap path (section 2 of the Run loop) uses
+// StageTracker coverage data instead of entity-count chains.
+func (a *Agent) SetGapHeuristic(gh *GapHeuristic) {
+	a.gapHeuristic = gh
 }
 
 // loadPrompt reads a prompt template from disk, falling back to a
@@ -1010,14 +1022,31 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 			}
 		}
 
-		// ── 2. Gap heuristic (fallback when no plan) ──────────────────
-		gap := IdentifyGap(agentCtx, a.registry)
+		// ── 2. Gap heuristic (fallback when no plan/pipeline) ────────
+		// Try coverage-first gap heuristic (Phase 4) when available; falls
+		// back to entity-count chain heuristic when no graph/spec available.
+		var gap *GapAnalysis
+		var coverageAsset *pipeline.AssetRef
 
-		// Filter blacklisted tools from the available set.
-		gap.Available = a.failTracker.FilterBlacklisted(gap.Available)
+		if a.gapHeuristic != nil {
+			gap, coverageAsset = a.gapHeuristic.NextGapAnalysis(
+				ctx, agentCtx, a.registry, a.failTracker, a.yieldTracker,
+			)
+			if gap != nil {
+				log.Printf("[gap] Coverage-first: stage=%s reason=%s", gap.GapType, gap.Reason)
+			}
+		}
 
-		// Filter exhausted tools (zero-yield) from the available set.
-		gap.Available = a.yieldTracker.FilterExhausted(gap.Available, gap.GapType)
+		// If coverage-first produced nothing, fall back to entity-count chains.
+		if gap == nil {
+			gap = IdentifyGap(agentCtx, a.registry)
+
+			// Filter blacklisted tools from the available set.
+			gap.Available = a.failTracker.FilterBlacklisted(gap.Available)
+
+			// Filter exhausted tools (zero-yield) from the available set.
+			gap.Available = a.yieldTracker.FilterExhausted(gap.Available, gap.GapType)
+		}
 
 		// If all tools for this gap are exhausted/blacklisted, try the next gap.
 		if len(gap.Available) == 0 {
@@ -1202,7 +1231,42 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 		}
 
 		// ── 5. Execute single-tool iteration (select → guardrails → run → parse → store) ──
-		iterResult := a.executeIteration(ctx, sessionID, agentCtx, gap)
+		var iterResult *IterationResult
+		if coverageAsset != nil {
+			// Coverage-first path: inject the specific asset target after LLM
+			// selects a tool (mirrors the pipeline engine path at lines 985-1000).
+			decision, selErr := a.selectTool(ctx, agentCtx, gap)
+			if selErr != nil {
+				a.emit("error", EventError{Message: fmt.Sprintf("tool selection failed: %v", selErr)})
+				log.Printf("[agent] Tool selection failed: %v", selErr)
+				if isHallucination(selErr) {
+					a.failTracker.RecordFailure("_llm_hallucination", selErr.Error())
+				} else {
+					a.failTracker.RecordFailure("_llm_select", selErr.Error())
+				}
+				iterResult = &IterationResult{
+					Skipped:        true,
+					SkipReason:     fmt.Sprintf("tool selection: %v", selErr),
+					FindingsByType: make(map[string]int),
+				}
+			} else {
+				// Inject the coverage-driven target asset.
+				targetArg := coverageAsset.Value
+				if targetArg == "_seed_" {
+					targetArg = session.Target
+				}
+				if decision.Args == nil {
+					decision.Args = make(map[string]string)
+				}
+				if _, hasTarget := decision.Args["target"]; !hasTarget {
+					decision.Args["target"] = targetArg
+				}
+				log.Printf("[gap] Coverage-first target: %s → %s", coverageAsset.Value, decision.Tool)
+				iterResult = a.executeWithDecision(ctx, sessionID, agentCtx, gap, decision)
+			}
+		} else {
+			iterResult = a.executeIteration(ctx, sessionID, agentCtx, gap)
+		}
 
 		// ── 5b. LLM failure backoff ──────────────────────────────────
 		if action, err := a.handleLLMFailure(ctx, sessionID, session.Iteration, iterResult); action == llmActionAbort {
