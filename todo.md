@@ -611,7 +611,19 @@ Goal: Transform the flat data-dump report into a structured, analyst-quality sec
 **Files modified:**
 - `internal/reporting/report.go` — Full rewrite (840 → ~900 lines)
 
+### Entity Type Taxonomy Refactor — Complete (committed 71a4235)
+
+Goal: Eliminate entity type inconsistency upstream — constrain the LLM and normalize at storage time, rather than growing hardcoded maps in downstream consumers.
+
+- [x] **`internal/store/taxonomy.go` created** — single source of truth: 17 canonical entity types, `NormalizeEntityType()` with ~50-entry alias map, `ValidateEntityType()`, `EntityTypeSections` for report grouping, `EntityTypeEnum()` for struct tags
+- [x] **Removed duplicate taxonomy from `intelligence.go`** — deleted `SignalTypes`, `signalTypeSet`, `SignalTypeEnum()`, `ValidateSignalType()`, `NormalizeSignalType()` (~110 lines); `signalsToFindings()` and `aiReviewSignalsToFindings()` now use `store.NormalizeEntityType()`
+- [x] **Refactored `report.go`** — deleted `canonicalEntityTypes` map (~100 entries), `canonicalizeEntityType()`, `normalizeValue()` (~100 lines), `extractKeywords()`, `isSubsetOf()`, `sectionDefinitions`; replaced with `store.NormalizeEntityType()` and `store.EntityTypeSections`; net -400 lines
+- [x] **Full URL requirement in all intelligence prompts** — `defaultSignalAnalysisSystem`, `defaultSignalAnalysis`, `defaultIntelligenceReviewSystem`, `prompts/intelligence_review.md` all require `https://host/path` for web findings
+- [x] **Enum struct tag support** — `schemaFromStruct()` reads `enum:"val1,val2"` tags and populates `Schema.Enum` for LLM JSON schema constraints
+- [x] Build clean, all tests pass
+
 ### Deferred / Future Enhancements
 
 - [x] ~~Enhance LLM output profiles in config.yaml with regex-derived examples (so LLM catches variants regexes miss)~~ — DONE
 - [ ] Write queue if SQLite contention observed (conditional on real-world load)
+- [ ] Investigate why nuclei never ran in 40 iterations of campuscloud.io session (planning/decider issue)

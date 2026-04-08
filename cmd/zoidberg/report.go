@@ -15,9 +15,12 @@ import (
 // It attempts to initialize the LLM router for AI-powered sections
 // (executive summary, attack paths, recommendations). If the router
 // cannot be initialized, it falls back to a report without AI sections.
-func runReportGenerator(sessionID, outputDir string) error {
+func runReportGenerator(sessionID, outputDir, dbPath string) error {
 	// Open the database.
-	db, err := store.New("zoidberg.db")
+	if dbPath == "" {
+		dbPath = "zoidberg.db"
+	}
+	db, err := store.New(dbPath)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}

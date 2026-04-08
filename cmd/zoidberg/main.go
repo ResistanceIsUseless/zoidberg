@@ -61,15 +61,15 @@ func main() {
 			}
 			os.Exit(0)
 		case "report":
-			if len(os.Args) < 3 {
-				log.Fatalf("Usage: zoidberg report <session-id|latest> [output-dir]")
+			reportFlags := flag.NewFlagSet("report", flag.ExitOnError)
+			reportDB := reportFlags.String("db", "", "SQLite database path (default: zoidberg.db)")
+			reportDir := reportFlags.String("out", ".", "Output directory for the report")
+			reportFlags.Parse(os.Args[2:])
+			sessionID := "latest"
+			if reportFlags.NArg() > 0 {
+				sessionID = reportFlags.Arg(0)
 			}
-			sessionID := os.Args[2]
-			outputDir := "."
-			if len(os.Args) > 3 {
-				outputDir = os.Args[3]
-			}
-			if err := runReportGenerator(sessionID, outputDir); err != nil {
+			if err := runReportGenerator(sessionID, *reportDir, *reportDB); err != nil {
 				log.Fatalf("Report generation failed: %v", err)
 			}
 			os.Exit(0)
@@ -144,7 +144,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  zoidberg --resume <session-id|latest>      Resume a session\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg --agent [--channel discord|slack|imessage]  Listen for chat commands (agent mode)\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg setup [config.yaml]               Run the setup wizard\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg report <session-id|latest> [dir]  Generate a report for a session\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg report [session-id] [--db path] [--out dir]  Generate a report\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg eval [--provider X] [--quick]     Benchmark models and pick the best\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg status [session-id|latest]        Show session status, LLM stats, errors\n\n")
 		fmt.Fprintf(os.Stderr, "Examples:\n")
