@@ -711,13 +711,13 @@ NEO4J_URI=bolt://localhost:7687 go test ./internal/store/ -run TestNeo4j -v -tim
 
 #### CRITICAL — Must fix
 
-- [ ] **C1: Template injection** — `runner.go:727`: preset `Params` bypass `sanitizeVarValue` shell metachar filter. Fix: run sanitizer on all values in `expandTemplate`, not just user-supplied ones
-- [ ] **C2: Install command injection** — `runner.go:672`: `install()` uses `sh -c` with raw manifest string. Fix: document trust boundary or parse+exec like `Run()` does
-- [ ] **C3: ClaudeAuth race** — `claude_auth.go:128`: `inner` fields mutated under lock, then `Complete()` called after unlock. Fix: hold lock for entire Complete, or clone inner per call
-- [ ] **C4: Metadata stomp** — `entities.go:414`: `UpdateEntityMetadata` read-then-write without transaction. Fix: wrap in tx or use `json_set()` SQL
-- [ ] **C5: pipeEvents goroutine leak** — `coordinator.go:638`: `mainAgent.Events` never closed, goroutine blocks forever. Fix: close channel or use dedicated cancel context
-- [ ] **C6: Neo4j IngestEntities swallows errors** — `graph_neo4j.go:1311`: `continue` on MERGE error. Fix: accumulate errors or return on first failure
-- [ ] **C7: JSON injection in synthesis** — `synthesis.go:64,106,124`: `fmt.Sprintf` with unescaped `%s` in JSON. Fix: use `json.Marshal`
+- [x] **C1: Template injection** — `runner.go:727`: defense-in-depth sanitization added to `expandTemplate()` — every substituted value now passes through `sanitizeVarValue` at point of use
+- [x] **C2: Install command injection** — `runner.go:672`: replaced `sh -c` with direct `exec.Command` using `shellSplit()` — no shell interpretation
+- [x] **C3: ClaudeAuth race** — `claude_auth.go:128`: hold lock through entire `inner.Complete()` call
+- [x] **C4: Metadata stomp** — `entities.go:414`: replaced read-then-write with atomic `json_patch()` SQL
+- [x] **C5: pipeEvents goroutine leak** — `coordinator.go:638`: dedicated `pipeCtx` with cancel on `Run()` return
+- [x] **C6: Neo4j IngestEntities swallows errors** — `graph_neo4j.go:1311`: accumulate errors, return joined error with count
+- [x] **C7: JSON injection in synthesis** — `synthesis.go:64,106,124`: replaced `fmt.Sprintf` with `marshalMetadata()` using `json.Marshal`
 
 #### HIGH — Should fix soon
 
@@ -741,8 +741,8 @@ NEO4J_URI=bolt://localhost:7687 go test ./internal/store/ -run TestNeo4j -v -tim
 #### MEDIUM — Refactoring opportunities
 
 - [ ] Extract 3 execution paths from `Agent.Run()` (870+ lines) into separate methods
-- [ ] Extract triplicated LLM backoff into `handleLLMFailure()` helper
-- [ ] Make `concurrent.go:executeSingleTool` use `executeToolWithRetry` and run intelligence layers
+- [x] Extract triplicated LLM backoff into `handleLLMFailure()` helper
+- [x] Make `concurrent.go:executeSingleTool` use `executeToolWithRetry` and run intelligence layers
 - [ ] Close event channels after `Run()` returns
 - [ ] Fix `looksLikeIP` to use `net.ParseIP` — `agent.go:2057`
 - [ ] Cache `PatternScanner` in SubAgent struct instead of re-calling `GetPatternScanner` each turn

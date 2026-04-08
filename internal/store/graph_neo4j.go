@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -1289,6 +1290,7 @@ func (n *neo4jEntityStore) IngestEntities(sessionID string, entities []GraphEnti
 	session := n.session(ctx)
 	defer session.Close(ctx)
 
+	var errs []error
 	for _, ge := range entities {
 		label := neo4jLabel(ge.EntityType)
 		props := entityProps(sessionID, &ge)
@@ -1309,6 +1311,7 @@ func (n *neo4jEntityStore) IngestEntities(sessionID string, entities []GraphEnti
 			"now":   now,
 		})
 		if err != nil {
+			errs = append(errs, fmt.Errorf("MERGE %s %q: %w", ge.EntityType, ge.Value, err))
 			continue
 		}
 		if result.Next(ctx) {
@@ -1322,6 +1325,9 @@ func (n *neo4jEntityStore) IngestEntities(sessionID string, entities []GraphEnti
 		n.autoLinkParent(ctx, session, sessionID, &ge)
 	}
 
+	if len(errs) > 0 {
+		return inserted, fmt.Errorf("IngestEntities: %d/%d failed: %w", len(errs), len(entities), errors.Join(errs...))
+	}
 	return inserted, nil
 }
 

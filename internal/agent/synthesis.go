@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -61,7 +62,7 @@ func synthesizeEntities(
 							Value:      tlsVal,
 							SourceTool: sourceTool,
 							Confidence: "high",
-							Metadata:   fmt.Sprintf(`{"derived_from":"service","service":"%s","port":"%s"}`, svcName, port),
+							Metadata:   marshalMetadata(map[string]string{"derived_from": "service", "service": svcName, "port": port}),
 						})
 					}
 				}
@@ -103,7 +104,7 @@ func synthesizeEntities(
 					Value:      hostname,
 					SourceTool: sourceTool,
 					Confidence: f.Confidence,
-					Metadata:   fmt.Sprintf(`{"backward_edge":"ptr_hostname","original_type":"domain","source":"%s"}`, sourceTool),
+					Metadata:   marshalMetadata(map[string]string{"backward_edge": "ptr_hostname", "original_type": "domain", "source": sourceTool}),
 				})
 			}
 		}
@@ -121,7 +122,7 @@ func synthesizeEntities(
 						Value:      hostname,
 						SourceTool: sourceTool,
 						Confidence: "medium",
-						Metadata:   fmt.Sprintf(`{"backward_edge":"url_host","original_type":"%s","source":"%s"}`, f.EntityType, sourceTool),
+						Metadata:   marshalMetadata(map[string]string{"backward_edge": "url_host", "original_type": f.EntityType, "source": sourceTool}),
 					})
 				}
 			}
@@ -330,4 +331,14 @@ func summarizeSynthetic(findings []store.Finding) string {
 		parts = append(parts, fmt.Sprintf("%d %s", c, t))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// marshalMetadata safely marshals a string map to JSON for the Metadata field.
+// Falls back to "{}" on marshal error (should never happen for map[string]string).
+func marshalMetadata(m map[string]string) string {
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
 }

@@ -665,11 +665,17 @@ func (r *Runner) RunWithStdin(ctx context.Context, manifest *ToolManifest, vars 
 }
 
 // install runs the manifest's install command.
+// Uses direct exec (no shell) to prevent command injection from manifest strings.
 func (r *Runner) install(ctx context.Context, installCmd string) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "sh", "-c", installCmd)
+	parts := shellSplit(installCmd)
+	if len(parts) == 0 {
+		return fmt.Errorf("empty install command")
+	}
+
+	cmd := exec.CommandContext(ctx, parts[0], parts[1:]...)
 	cmd.Env = os.Environ() // install needs full env for package managers
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -724,6 +730,12 @@ var templateVar = regexp.MustCompile(`\{(\w+)(?::([^}]*))?\}`)
 // expandTemplate replaces {var} and {var:default} placeholders in the command
 // template with values from vars. If a var is not in the map and has a default,
 // the default is used. If neither, the placeholder is removed.
+//
+// Every substituted value is sanitized through sanitizeVarValue as a
+// defense-in-depth measure. This ensures that values injected after the
+// early validation loop (e.g. quick-preset fallback, output_file) cannot
+// introduce shell metacharacters. Unsafe values are replaced with empty string
+// and logged.
 func expandTemplate(tmpl string, vars map[string]string) string {
 	return templateVar.ReplaceAllStringFunc(tmpl, func(match string) string {
 		parts := templateVar.FindStringSubmatch(match)
@@ -734,7 +746,12 @@ func expandTemplate(tmpl string, vars map[string]string) string {
 		defaultVal := parts[2]
 
 		if val, ok := vars[name]; ok {
-			return val
+			if safe, err := sanitizeVarValue(val); err != nil {
+				log.Printf("[runner] expandTemplate: dropping unsafe value for {%s}: %v", name, err)
+				return ""
+			} else {
+				return safe
+			}
 		}
 		if defaultVal != "" {
 			return defaultVal

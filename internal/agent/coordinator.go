@@ -218,7 +218,11 @@ func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
 	mainAgent := NewAgent(c.router, c.registry, c.runner, c.parser, c.store, c.config)
 
 	// Pipe main agent events to coordinator events.
-	go c.pipeEvents(ctx, mainAgent.Events)
+	// Use dedicated cancel context so the goroutine is cleaned up when Run() returns,
+	// even if the parent ctx is not cancelled (normal completion path).
+	pipeCtx, pipeCancel := context.WithCancel(ctx)
+	defer pipeCancel()
+	go c.pipeEvents(pipeCtx, mainAgent.Events)
 
 	// The main agent's Run() drives the primary loop.
 	// When subagents are enabled, we run iterations manually and check for
