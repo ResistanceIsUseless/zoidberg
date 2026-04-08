@@ -748,7 +748,7 @@ NEO4J_URI=bolt://localhost:7687 go test ./internal/store/ -run TestNeo4j -v -tim
 - [ ] Cache `PatternScanner` in SubAgent struct instead of re-calling `GetPatternScanner` each turn
 - [ ] Add token budget enforcement to prompt construction in `context.go`
 - [ ] Batch Neo4j `RecallRelatedEntities` and `FindEnrichmentGaps` (N+1 → UNWIND)
-- [ ] Fix `recontree.go:455` JSON injection (use `json.Marshal`)
+- [ ] Fix `recontree.go:517` JSON injection (use `json.Marshal`)
 - [ ] Remove dead code: `toolsForHostAgent`, `lobsterFrames`, `isAuthError`
 - [ ] Deduplicate `Run()`/`RunWithStdin()` (~170 lines shared) into `runInternal()`
 
@@ -758,6 +758,30 @@ Two bugs prevented nuclei (and potentially other tools) from being selected:
 
 - [x] **ToolSummary.Installed never populated** — `registry.go:loadSummary()` never set the `Installed` field, so it was always `false`. The planner (`planning.go:248`) filtered out all tools with `!t.Installed`. Fix: check `exec.LookPath(binary)` at scan time, or treat as installed if the tool has an auto-install command.
 - [x] **Validator rejects `requires: [endpoint]`** — `ClassifyTarget()` never returns `"endpoint"` as an entity type (only `domain`, `url`, `ip`, etc.). When nuclei was selected with a domain target like `campuscloud.io`, `ValidateToolInput()` saw `"endpoint" != "domain"` and rejected it as an input type mismatch. Fix: add compatibility mapping — `"endpoint"` accepts both `domain` and `url` target types.
+
+### Report Redesign v2 — Hierarchical Per-Host Layout (Apr 2026)
+
+Full rewrite of `internal/reporting/report.go` (~2400 lines) from section-based grouping to hierarchical per-host layout with apex→subdomain nesting.
+
+#### Report Structure
+
+1. **Section 2: Executive Summary** — Metrics table, validated findings table (ONLY validated), scope reminder
+2. **Section 3: Hierarchical Host Breakdown** — Apex (H3) → Subdomain (H4) → host metadata + ports + validated findings + retest commands + SQL queries
+3. **Section 4: Scan Breakdown** — Every tool run with phase/tool/scope/invocation/table columns
+
+#### Bug Fixes — All 4 Fixed
+
+- [x] **Bug 1: Scope line pollution** — `looksLikeFQDN()` rejects file extensions, all-numeric TLDs. `buildHostInventory()` Step 3 guards with `looksLikeFQDN()`. `renderScopeReminder()` filters apex names.
+- [x] **Bug 2: Scan breakdown target scope too wide** — `extractTargetScope()` `[split:]` branch parses shard count, returns compact `[20 shards]` format. Truncation fallback at 27 chars.
+- [x] **Bug 3: Host column "-" for validated findings** — `renderValidatedFindingsTable()` builds reverse map `findingID → hostname`, three-tier lookup: inventory → `extractHostFromFinding()` → session target fallback.
+- [x] **Bug 4: Missing port info for exchange-alpha (UPSTREAM)** — Root cause was in `ingestPort()` in `recontree.go`: IP-qualified port values like `"20.231.251.159:2379"` were parsed with IP treated as protocol, AND port-to-IP parent assignment used first IP node found instead of the correct one. Fixed both `ingestPort()` and `ingestService()` in `recontree.go` to detect IP-qualified format via `net.ParseIP()`, find/create the correct IP parent node, and reject comma-separated aggregate port lists. Added `cleanPortDisplay()` in `report.go` to strip IP from port display values. Fixed nmap retest command to strip annotations and deduplicate port numbers.
+
+#### Files Modified
+
+- `internal/reporting/report.go` — Full redesign (~2400 lines), all 4 bugs fixed + cleanPortDisplay()
+- `internal/store/recontree.go` — Fixed `ingestPort()` (IP-qualified format detection + correct parent assignment) + `ingestService()` (IP-qualified delegation to ingestPort)
+
+#### NOT YET COMMITTED
 
 #### Tests — Highest-value additions
 

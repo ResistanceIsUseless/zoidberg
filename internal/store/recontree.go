@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 )
@@ -407,19 +408,70 @@ func (s *Store) IngestFindingsToTree(sessionID string, findings []Finding, sourc
 
 // ingestPort parses a port finding and attaches it to an IP parent.
 // Returns the parent node ID if attached, 0 otherwise.
+//
+// Accepted formats:
+//
+//	"tcp:80", "udp:53"         → protocol:port (from nmap)
+//	"80", "443"                → bare port (from naabu)
+//	"10.0.0.1:2379"            → IP:port (from nmap/intelligence, naabu/intelligence)
+//	"10.0.0.1:2379 (filtered)" → IP:port with annotation
+//	"10.0.0.1:3389-3398,5900"  → IP:multi-port (stored as single node)
+//	"2379/tcp, 6443/tcp, ..."   → comma-separated port list (stored as single node)
 func (s *Store) ingestPort(sessionID, portVal, sourceTool, metadata string) int64 {
-	// Parse "tcp:80" or just "80".
-	protocol := "tcp"
-	port := portVal
-	if parts := strings.SplitN(portVal, ":", 2); len(parts) == 2 {
-		protocol = parts[0]
-		port = parts[1]
+	// Reject comma-separated port lists (e.g., "2379/tcp, 6443/tcp, ...").
+	// These are aggregate findings, not individual port discoveries.
+	if strings.Contains(portVal, ",") && strings.Contains(portVal, "/") {
+		return 0
 	}
 
-	nodeValue := fmt.Sprintf("%s/%s", port, protocol)
+	// Detect IP-qualified format: "IP:port..." where left side is an IP address.
+	// Protocols (tcp, udp) never contain dots, so checking for '.' distinguishes them.
+	var targetIP string // non-empty when the finding specifies which IP the port belongs to
+	protocol := "tcp"
+	port := portVal
 
-	// Try to find an IP parent. Look for any IP node in this session.
-	// In a per-host sub-agent, there's typically one IP.
+	if parts := strings.SplitN(portVal, ":", 2); len(parts) == 2 {
+		left := parts[0]
+		right := parts[1]
+
+		if net.ParseIP(left) != nil {
+			// IP-qualified: "20.231.251.159:2379" or "20.231.251.159:2379 (filtered)"
+			targetIP = left
+			port = right
+		} else {
+			// Protocol-qualified: "tcp:80", "udp:53"
+			protocol = left
+			port = right
+		}
+	}
+
+	// Build the node value. For IP-qualified ports, preserve the IP in the
+	// value so the node is self-documenting (e.g., "2379/20.231.251.159").
+	// For protocol-qualified or bare ports, use "port/protocol".
+	var nodeValue string
+	if targetIP != "" {
+		nodeValue = fmt.Sprintf("%s/%s", port, targetIP)
+	} else {
+		nodeValue = fmt.Sprintf("%s/%s", port, protocol)
+	}
+
+	// Find the correct IP parent node.
+	if targetIP != "" {
+		// We know which IP this port belongs to — find that specific node.
+		ipNode := s.findNodeByTypeValue(sessionID, "ip", targetIP)
+		if ipNode != nil {
+			s.UpsertReconNode(sessionID, "port", nodeValue, &ipNode.ID, sourceTool, metadata)
+			return ipNode.ID
+		}
+		// IP node doesn't exist yet — create it, then attach port.
+		ipID, err := s.UpsertReconNode(sessionID, "ip", targetIP, nil, sourceTool, "{}")
+		if err == nil && ipID != 0 {
+			s.UpsertReconNode(sessionID, "port", nodeValue, &ipID, sourceTool, metadata)
+			return ipID
+		}
+	}
+
+	// No specific IP — attach to the first IP node (works for single-target sub-agents).
 	ipNodes, _ := s.GetRootNodes(sessionID)
 	for _, ip := range ipNodes {
 		if ip.NodeType == "ip" {
@@ -441,8 +493,18 @@ func (s *Store) ingestService(sessionID, serviceVal, sourceTool, metadata string
 	if len(parts) != 2 {
 		return 0
 	}
-	port := parts[0]
-	serviceName := parts[1]
+
+	left := parts[0]
+	right := parts[1]
+
+	// Detect mislabeled IP-qualified port findings like "104.42.232.188:3389".
+	// If the left side is an IP address, delegate to ingestPort instead.
+	if net.ParseIP(left) != nil {
+		return s.ingestPort(sessionID, serviceVal, sourceTool, metadata)
+	}
+
+	port := left
+	serviceName := right
 
 	// Find the parent port node.
 	portNode := s.findNodeByTypePrefix(sessionID, "port", port+"/")
