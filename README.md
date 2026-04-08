@@ -309,7 +309,15 @@ zoidberg
 │   │   ├── runner.go      Process execution, flag sanitization, decompression
 │   │   ├── parser.go      Output parsing (extractors per entity type)
 │   │   └── splitter.go    CIDR/target splitting for parallel execution
-│   ├── store/             SQLite persistence (sessions, findings, LLM calls, reflections)
+│   ├── store/             Hybrid entity store (SQLite default + optional Neo4j)
+│   │   ├── store.go       Core SQLite store (sessions, tool runs, LLM calls)
+│   │   ├── graph.go       EntityStore interface (39 methods, 7 categories)
+│   │   ├── graph_sqlite.go SQLite EntityStore backend (default, zero-dep)
+│   │   ├── graph_neo4j.go  Neo4j EntityStore backend (optional, via Docker)
+│   │   ├── taxonomy.go    17 canonical entity types + normalization
+│   │   ├── entities.go    Enrichment tracking + gap analysis
+│   │   ├── recontree.go   Hierarchical recon tree visualization
+│   │   └── memory.go      Cross-session intelligence queries
 │   ├── config/            YAML config loading with env var expansion + .env auto-load
 │   ├── channel/           Chat adapters (Discord, Slack, iMessage)
 │   ├── webui/             Web dashboard
@@ -354,6 +362,34 @@ Zoidberg learns across sessions:
 - **Tool effectiveness metrics** — per-tool success rate, average yield, timeout count aggregated from historical runs; low-performing tools are deprioritized
 - **Reflections** — after failed or zero-yield runs, the agent self-evaluates and persists lessons learned for future iterations
 
+### Entity Store
+
+All discovered entities (domains, IPs, ports, services, vulnerabilities, etc.) route through a unified `EntityStore` interface with 39 methods across 7 categories: entity CRUD, relationships, enrichment tracking, queries, tree operations, cross-session queries, and lifecycle management.
+
+**Two backends:**
+
+| Backend | Config | Use Case |
+|---------|--------|----------|
+| SQLite (default) | `graph_store: { backend: sqlite }` | Zero-config, single-file DB, works everywhere |
+| Neo4j (optional) | `graph_store: { backend: neo4j }` | Full graph database with typed relationships, Cypher queries |
+
+SQLite is the default — no extra setup needed. Neo4j is opt-in for users who want real graph traversal (e.g., "find all hosts 2 hops from this vulnerable service"):
+
+```bash
+# Start Neo4j (optional)
+docker run -d -p 7687:7687 -e NEO4J_AUTH=none neo4j:5-community
+```
+
+```yaml
+# config.yaml
+graph_store:
+  backend: neo4j
+  neo4j:
+    uri: "bolt://localhost:7687"
+```
+
+The Neo4j backend stores entities as typed nodes (`:Domain`, `:IP`, `:Port`, `:Vulnerability`, etc.) with named relationships (`:HAS_SUBDOMAIN`, `:RESOLVES_TO`, `:HAS_PORT`), enrichment tracking via `:Enrichment` nodes, and automatic tree hierarchy construction.
+
 ### Session Resume
 
 `--resume <session-id|latest>` restores volatile agent state from SQLite: failure tracker blacklists, yield exhaustion maps, pending discovery actions, and cost baselines. The LLM sees a "resumed session" note to avoid re-executing tools.
@@ -378,6 +414,7 @@ Key config sections:
 | `rate_limits` | Concurrent tool limits, per-tool cooldowns |
 | `intelligence` | Signal detection + discovery engine toggles and profiles |
 | `subagent` | Parallel sub-agent settings (disabled by default) |
+| `graph_store` | Entity store backend (`sqlite` or `neo4j`) + Neo4j connection |
 | `channels` | Discord, Slack, iMessage adapter config |
 
 ## Tools

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
@@ -20,6 +21,10 @@ import (
 // Store wraps a SQLite database with typed CRUD methods.
 type Store struct {
 	db *sql.DB
+
+	// EntityGraph is the unified entity graph backend (SQLite or Neo4j).
+	// All entity, finding, enrichment, and tree operations route through here.
+	EntityGraph EntityStore
 }
 
 // Session represents a single agent run.
@@ -136,7 +141,8 @@ type ReflectionRow struct {
 }
 
 // New opens (or creates) a SQLite database at path and runs migrations.
-func New(path string) (*Store, error) {
+// graphCfg selects the entity graph backend; nil defaults to SQLite.
+func New(path string, graphCfg *config.GraphStoreConfig) (*Store, error) {
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, fmt.Errorf("open database %s: %w", path, err)
@@ -166,11 +172,35 @@ func New(path string) (*Store, error) {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 
+	// Initialize entity graph backend.
+	eg, err := NewEntityStore(s, graphCfg)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("init entity graph: %w", err)
+	}
+	s.EntityGraph = eg
+
 	return s, nil
 }
 
-// Close closes the underlying database connection.
+// NewEntityStore creates the appropriate EntityStore backend based on config.
+// If graphCfg is nil or backend is "sqlite" (default), returns the SQLite adapter.
+// If backend is "neo4j", returns the Neo4j backend (requires neo4j-go-driver).
+func NewEntityStore(s *Store, graphCfg *config.GraphStoreConfig) (EntityStore, error) {
+	if graphCfg == nil || graphCfg.Backend == "" || graphCfg.Backend == "sqlite" {
+		return newSQLiteEntityStore(s), nil
+	}
+	if graphCfg.Backend == "neo4j" {
+		return newNeo4jEntityStore(graphCfg.Neo4j)
+	}
+	return nil, fmt.Errorf("unknown graph_store backend: %q (supported: sqlite, neo4j)", graphCfg.Backend)
+}
+
+// Close closes the entity graph backend and the underlying database connection.
 func (s *Store) Close() error {
+	if s.EntityGraph != nil {
+		s.EntityGraph.Close()
+	}
 	return s.db.Close()
 }
 

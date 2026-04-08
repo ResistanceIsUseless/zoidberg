@@ -264,7 +264,7 @@ func main() {
 	if dbPath == "" {
 		dbPath = "zoidberg.db"
 	}
-	db, err := store.New(dbPath)
+	db, err := store.New(dbPath, &cfg.GraphStore)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}

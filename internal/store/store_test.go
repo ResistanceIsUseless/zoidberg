@@ -11,7 +11,7 @@ func newTestStore(t *testing.T) *Store {
 	// Use a temp file — modernc sqlite doesn't support ":memory:" well
 	// with WAL mode. Each test gets its own file.
 	path := filepath.Join(t.TempDir(), "test.db")
-	s, err := New(path)
+	s, err := New(path, nil)
 	if err != nil {
 		t.Fatalf("New store: %v", err)
 	}

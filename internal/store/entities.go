@@ -608,7 +608,9 @@ func (s *Store) FindEnrichmentGaps(sessionID string, techniqueMap map[string][]s
 			parts = append(parts, `
 				SELECT e.id as entity_id, e.entity_type, e.value, e.parent_id, e.metadata,
 				       ? as technique,
-				       COALESCE(json_extract(e.metadata, '$.annotation_priority'), '') as annotation_priority
+				       CASE WHEN e.metadata IS NOT NULL AND e.metadata != '' AND json_valid(e.metadata)
+				            THEN COALESCE(json_extract(e.metadata, '$.annotation_priority'), '')
+				            ELSE '' END as annotation_priority
 				FROM entities e
 				LEFT JOIN enrichments en
 				  ON en.entity_id = e.id AND en.technique = ? AND en.status IN ('complete', 'running', 'skipped')
@@ -624,7 +626,9 @@ func (s *Store) FindEnrichmentGaps(sessionID string, techniqueMap map[string][]s
 		return nil, nil
 	}
 
-	query := strings.Join(parts, "\nUNION ALL\n") + `
+	query := `SELECT entity_id, entity_type, value, parent_id, metadata, technique, annotation_priority FROM (` +
+		strings.Join(parts, "\nUNION ALL\n") + `
+		) AS gaps
 		ORDER BY
 			CASE WHEN annotation_priority = 'high' THEN 0 ELSE 1 END,
 			CASE entity_type

@@ -15,7 +15,7 @@ func runStatus(sessionID, dbPath string) error {
 	if dbPath == "" {
 		dbPath = "zoidberg.db"
 	}
-	db, err := store.New(dbPath)
+	db, err := store.New(dbPath, nil)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}

@@ -19,8 +19,9 @@ type SemanticResult struct {
 	Similarity float64
 }
 
-// MemoryStore provides semantic memory capabilities on top of SQLite.
-// This enables cross-session recall and intelligent context retrieval.
+// MemoryStore provides semantic memory capabilities on top of the entity graph.
+// Cross-session recall and intelligent context retrieval route through
+// EntityStore methods instead of direct SQL queries.
 type MemoryStore struct {
 	store *Store
 }
@@ -31,108 +32,47 @@ func NewMemoryStore(store *Store) *MemoryStore {
 }
 
 // Recall finds findings matching the given query criteria.
+// Delegates to EntityGraph.RecallEntities for backend-agnostic cross-session queries.
 func (m *MemoryStore) Recall(ctx context.Context, query SemanticQuery) ([]SemanticResult, error) {
 	if query.Limit <= 0 {
 		query.Limit = 10
 	}
 
-	// Build query based on criteria
-	sql := `
-		SELECT id, session_id, entity_type, value, source_tool, confidence, metadata, created_at
-		FROM findings
-		WHERE 1=1
-	`
-	args := []interface{}{}
-
-	if query.EntityType != "" {
-		sql += " AND entity_type = ?"
-		args = append(args, query.EntityType)
-	}
-
-	if query.Target != "" {
-		sql += " AND session_id IN (SELECT id FROM sessions WHERE target LIKE ?)"
-		args = append(args, "%"+query.Target+"%")
-	}
-
-	if query.SimilarTo != "" {
-		// Simple substring matching for now
-		// In production, this would use embeddings and vector similarity
-		sql += " AND value LIKE ?"
-		args = append(args, "%"+query.SimilarTo+"%")
-	}
-
-	sql += " ORDER BY created_at DESC LIMIT ?"
-	args = append(args, query.Limit)
-
-	rows, err := m.store.db.QueryContext(ctx, sql, args...)
+	entities, err := m.store.EntityGraph.RecallEntities(ctx, query.EntityType, query.Target, query.SimilarTo, query.Limit)
 	if err != nil {
-		return nil, fmt.Errorf("semantic recall query: %w", err)
+		return nil, fmt.Errorf("semantic recall: %w", err)
 	}
-	defer rows.Close()
 
-	var results []SemanticResult
-	for rows.Next() {
-		var f Finding
-		err := rows.Scan(&f.ID, &f.SessionID, &f.EntityType, &f.Value,
-			&f.SourceTool, &f.Confidence, &f.Metadata, &f.CreatedAt)
-		if err != nil {
-			return nil, fmt.Errorf("scan finding: %w", err)
+	results := make([]SemanticResult, len(entities))
+	for i, ge := range entities {
+		results[i] = SemanticResult{
+			Finding:    graphEntityToFinding(ge),
+			Similarity: 1.0, // Placeholder — would use vector similarity in production
 		}
-		results = append(results, SemanticResult{
-			Finding:    f,
-			Similarity: 1.0, // Placeholder - would use vector similarity in production
-		})
 	}
-
 	return results, nil
 }
 
 // RecallRelatedEntities finds entities that are typically found together.
 // For example, if we found a domain, recall related IPs, ports, services.
+// Delegates to EntityGraph.RecallRelatedEntities for backend-agnostic queries.
 func (m *MemoryStore) RecallRelatedEntities(ctx context.Context, sessionID string, entityType string) ([]Finding, error) {
-	// Define entity relationships
-	relatedMap := map[string][]string{
-		"domain":     {"ip", "host", "port", "subdomain"},
-		"ip":         {"port", "service", "domain", "host"},
-		"host":       {"port", "service", "vulnerability"},
-		"subdomain":  {"ip", "endpoint", "technology"},
-		"port":       {"service", "vulnerability"},
-		"service":    {"vulnerability", "endpoint"},
-		"endpoint":   {"form", "javascript_source", "parameter", "vulnerability"},
-		"technology": {"vulnerability", "endpoint"},
+	entities, err := m.store.EntityGraph.RecallRelatedEntities(ctx, sessionID, entityType)
+	if err != nil {
+		return nil, err
 	}
 
-	relatedTypes, ok := relatedMap[entityType]
-	if !ok {
-		return nil, nil // No related types defined
+	findings := make([]Finding, len(entities))
+	for i, ge := range entities {
+		findings[i] = graphEntityToFinding(ge)
 	}
-
-	var results []Finding
-	for _, related := range relatedTypes {
-		rows, err := m.store.db.QueryContext(ctx, `
-			SELECT id, session_id, entity_type, value, source_tool, confidence, metadata, created_at
-			FROM findings
-			WHERE session_id = ? AND entity_type = ?
-		`, sessionID, related)
-		if err != nil {
-			continue
-		}
-		for rows.Next() {
-			var f Finding
-			if err := rows.Scan(&f.ID, &f.SessionID, &f.EntityType, &f.Value,
-				&f.SourceTool, &f.Confidence, &f.Metadata, &f.CreatedAt); err == nil {
-				results = append(results, f)
-			}
-		}
-		rows.Close()
-	}
-
-	return results, nil
+	return findings, nil
 }
 
 // GetSessionContext retrieves relevant context from previous sessions for the same target.
+// Session queries stay on the SQLite operational tables; entity counts route through EntityGraph.
 func (m *MemoryStore) GetSessionContext(ctx context.Context, target string, currentSessionID string) (SessionContext, error) {
-	// Get all previous sessions for this target
+	// Get all previous sessions for this target (sessions table stays on Store).
 	sessions, err := m.store.db.QueryContext(ctx, `
 		SELECT id, target, mode, objective, status, iteration, total_cost, total_tokens, created_at, updated_at
 		FROM sessions
@@ -156,7 +96,7 @@ func (m *MemoryStore) GetSessionContext(ctx context.Context, target string, curr
 		previous = append(previous, s)
 	}
 
-	// Get entity counts from most recent successful session
+	// Get entity counts from most recent successful session via EntityGraph.
 	var bestSession *Session
 	if len(previous) > 0 {
 		for i := range previous {
@@ -169,7 +109,7 @@ func (m *MemoryStore) GetSessionContext(ctx context.Context, target string, curr
 
 	counts := make(map[string]int)
 	if bestSession != nil {
-		ec, err := m.store.GetEntityCounts(bestSession.ID)
+		ec, err := m.store.EntityGraph.GetCrossSessionEntityCounts(bestSession.ID)
 		if err == nil {
 			for _, c := range ec {
 				counts[c.EntityType] = c.Count
@@ -190,38 +130,24 @@ type SessionContext struct {
 }
 
 // GetTargetSummary returns a summary of all findings for a target across all sessions.
+// Delegates to EntityGraph.GetTargetEntitySummary for backend-agnostic cross-session queries.
 func (m *MemoryStore) GetTargetSummary(ctx context.Context, target string) (TargetSummary, error) {
-	rows, err := m.store.db.QueryContext(ctx, `
-		SELECT f.entity_type, COUNT(*) as cnt
-		FROM findings f
-		JOIN sessions s ON f.session_id = s.id
-		WHERE s.target = ?
-		GROUP BY f.entity_type
-	`, target)
+	counts, sessionCount, err := m.store.EntityGraph.GetTargetEntitySummary(ctx, target)
 	if err != nil {
-		return TargetSummary{}, fmt.Errorf("target summary query: %w", err)
-	}
-	defer rows.Close()
-
-	summary := TargetSummary{Target: target}
-	for rows.Next() {
-		var et string
-		var cnt int
-		if err := rows.Scan(&et, &cnt); err != nil {
-			continue
-		}
-		summary.EntityCounts = append(summary.EntityCounts, EntityCount{
-			EntityType: et,
-			Count:      cnt,
-		})
+		return TargetSummary{}, fmt.Errorf("target summary: %w", err)
 	}
 
-	// Get unique session count
-	m.store.db.QueryRowContext(ctx, `
-		SELECT COUNT(DISTINCT id) FROM sessions WHERE target = ?
-	`, target).Scan(&summary.SessionCount)
+	// Convert EntityCountItem to EntityCount for backward compatibility.
+	ecounts := make([]EntityCount, len(counts))
+	for i, c := range counts {
+		ecounts[i] = EntityCount{EntityType: c.EntityType, Count: c.Count}
+	}
 
-	return summary, nil
+	return TargetSummary{
+		Target:       target,
+		SessionCount: sessionCount,
+		EntityCounts: ecounts,
+	}, nil
 }
 
 // TargetSummary provides an aggregate view of findings for a target.

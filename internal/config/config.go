@@ -28,6 +28,29 @@ type Config struct {
 	Budget       BudgetConfig       `yaml:"budget"`
 	Intelligence IntelligenceConfig `yaml:"intelligence"`
 	SubAgent     SubAgentConfig     `yaml:"subagent"`
+	GraphStore   GraphStoreConfig   `yaml:"graph_store"`
+}
+
+// GraphStoreConfig controls the entity graph backend.
+// Default: SQLite (zero-dep, uses existing tables in zoidberg.db).
+// Optional: Neo4j (requires Docker or remote instance).
+type GraphStoreConfig struct {
+	// Backend selects the entity graph storage engine: "sqlite" (default) or "neo4j".
+	Backend string `yaml:"backend"`
+	// Neo4j connection settings (only used when backend == "neo4j").
+	Neo4j Neo4jConfig `yaml:"neo4j"`
+}
+
+// Neo4jConfig holds connection parameters for the Neo4j graph database.
+type Neo4jConfig struct {
+	// URI is the Bolt connection string (e.g. "bolt://localhost:7687").
+	URI string `yaml:"uri"`
+	// Username for Neo4j authentication.
+	Username string `yaml:"username"`
+	// Password for Neo4j authentication.
+	Password string `yaml:"password"`
+	// Database name (empty = default "neo4j" database).
+	Database string `yaml:"database"`
 }
 
 // RateLimitsConfig groups all rate limiting settings.
@@ -964,6 +987,20 @@ func (c *Config) applyDefaults() {
 	// Only populated if the user hasn't provided their own enrichment_map.
 	if c.Enrichment.Map == nil {
 		c.Enrichment.Map = defaultEnrichmentMap()
+	}
+
+	// Graph store defaults — SQLite by default (zero-dep).
+	if c.GraphStore.Backend == "" {
+		c.GraphStore.Backend = "sqlite"
+	}
+	if c.GraphStore.Neo4j.URI == "" {
+		c.GraphStore.Neo4j.URI = "bolt://localhost:7687"
+	}
+	if c.GraphStore.Neo4j.Username == "" {
+		c.GraphStore.Neo4j.Username = "neo4j"
+	}
+	if c.GraphStore.Neo4j.Database == "" {
+		c.GraphStore.Neo4j.Database = "neo4j"
 	}
 }
 

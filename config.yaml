@@ -664,3 +664,14 @@ subagent:
   tool_select_strategy: "llm"
   fallback_to_sequential: true
   memory_compact_after_turns: 8
+
+# Entity graph backend configuration.
+# Default: sqlite (zero-dep, uses existing tables in zoidberg.db).
+# Optional: neo4j (requires Docker or remote instance).
+graph_store:
+  backend: sqlite
+  # neo4j:
+  #   uri: "bolt://localhost:7687"
+  #   username: "neo4j"
+  #   password: "${NEO4J_PASSWORD}"
+  #   database: "neo4j"
