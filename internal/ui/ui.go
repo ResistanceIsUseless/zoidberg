@@ -1952,7 +1952,7 @@ func Recommended(provider, model string, score float64) string {
 // ── Startup helper ─────────────────────────────────────────────────────────
 
 // StartupInfo prints the full styled startup block.
-func StartupInfo(version, target, targetType, mode, objective, sessionID, dbPath, toolsDir string, toolCount, maxIter, evalInterval, stagnation int, quick bool) string {
+func StartupInfo(version, target, targetType, mode, objective, sessionID, dbPath, graphDB, toolsDir string, toolCount, maxIter, evalInterval, stagnation int, quick bool) string {
 	var b strings.Builder
 
 	b.WriteString(Banner(version))
@@ -1965,6 +1965,7 @@ func StartupInfo(version, target, targetType, mode, objective, sessionID, dbPath
 	b.WriteString(KV("Objective", objective) + "\n")
 	b.WriteString(KV("Session", sessionID) + "\n")
 	b.WriteString(KV("Database", dbPath) + "\n")
+	b.WriteString(KV("Graph DB", graphDB) + "\n")
 	b.WriteString(KV("Tools", fmt.Sprintf("%d manifests from %s", toolCount, toolsDir)) + "\n")
 	b.WriteString(KV("Max iter", fmt.Sprintf("%d", maxIter)) + "\n")
 	b.WriteString(KV("Eval every", fmt.Sprintf("%d iterations", evalInterval)) + "\n")
@@ -1974,7 +1975,7 @@ func StartupInfo(version, target, targetType, mode, objective, sessionID, dbPath
 }
 
 // ResumeInfo prints the styled resume block.
-func ResumeInfo(version, sessionID, target, targetType, mode, objective, dbPath, toolsDir string, iteration int, priorCost float64, priorTokens, toolCount int, quick bool) string {
+func ResumeInfo(version, sessionID, target, targetType, mode, objective, dbPath, graphDB, toolsDir string, iteration int, priorCost float64, priorTokens, toolCount int, quick bool) string {
 	var b strings.Builder
 
 	b.WriteString(Banner(version))
@@ -1990,6 +1991,7 @@ func ResumeInfo(version, sessionID, target, targetType, mode, objective, dbPath,
 	b.WriteString(KV("Iteration", fmt.Sprintf("%d (resuming from here)", iteration)) + "\n")
 	b.WriteString(KV("Prior cost", fmt.Sprintf("$%.4f (%d tokens)", priorCost, priorTokens)) + "\n")
 	b.WriteString(KV("Database", dbPath) + "\n")
+	b.WriteString(KV("Graph DB", graphDB) + "\n")
 	b.WriteString(KV("Tools", fmt.Sprintf("%d manifests from %s", toolCount, toolsDir)) + "\n")
 
 	return b.String()

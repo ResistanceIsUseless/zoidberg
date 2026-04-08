@@ -390,6 +390,12 @@ func main() {
 	var sessionID string
 	var resuming bool
 
+	// Build graph DB display string for startup info.
+	graphDB := "sqlite (embedded)"
+	if cfg.GraphStore.Backend == "neo4j" {
+		graphDB = fmt.Sprintf("neo4j (%s)", cfg.GraphStore.Neo4j.URI)
+	}
+
 	if resumeID != "" {
 		// Resume an existing session.
 		resuming = true
@@ -433,7 +439,7 @@ func main() {
 
 		fmt.Print(ui.ResumeInfo(version, sessionID, target,
 			string(agent.DetectTargetType(target)),
-			cfg.Agent.DefaultMode, objective, dbPath, cfg.Tools.Dir,
+			cfg.Agent.DefaultMode, objective, dbPath, graphDB, cfg.Tools.Dir,
 			session.Iteration, session.TotalCost, session.TotalTokens,
 			registry.ToolCount(), cfg.Agent.Quick))
 		fmt.Print(tierModelInfo(router))
@@ -455,7 +461,7 @@ func main() {
 		// Only print the header if we didn't already print it during prompt extraction.
 		if prompt == "" {
 			fmt.Print(ui.StartupInfo(version, target, string(targetType), cfg.Agent.DefaultMode,
-				objective, sessionID, dbPath, cfg.Tools.Dir, registry.ToolCount(),
+				objective, sessionID, dbPath, graphDB, cfg.Tools.Dir, registry.ToolCount(),
 				cfg.Agent.MaxIterations, cfg.Agent.SmartEvalInterval, cfg.Agent.StagnationThreshold,
 				cfg.Agent.Quick))
 		} else {
@@ -468,6 +474,7 @@ func main() {
 			fmt.Print(ui.KV("Objective", objective) + "\n")
 			fmt.Print(ui.KV("Session", sessionID) + "\n")
 			fmt.Print(ui.KV("Database", dbPath) + "\n")
+			fmt.Print(ui.KV("Graph DB", graphDB) + "\n")
 			fmt.Print(ui.KV("Tools", fmt.Sprintf("%d manifests from %s", registry.ToolCount(), cfg.Tools.Dir)) + "\n")
 			fmt.Print(ui.KV("Max iter", fmt.Sprintf("%d", cfg.Agent.MaxIterations)) + "\n")
 			fmt.Print(ui.KV("Eval every", fmt.Sprintf("%d iterations", cfg.Agent.SmartEvalInterval)) + "\n")

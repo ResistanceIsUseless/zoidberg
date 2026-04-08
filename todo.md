@@ -697,3 +697,12 @@ All 11 steps of the hybrid EntityStore plan are complete:
 docker run -d --name neo4j-test -p 7687:7687 -e NEO4J_AUTH=none neo4j:5-community
 NEO4J_URI=bolt://localhost:7687 go test ./internal/store/ -run TestNeo4j -v -timeout 120s
 ```
+
+### Startup Display — Graph DB Line — Complete
+
+- [x] Added `graphDB` parameter to `StartupInfo()` and `ResumeInfo()` in `internal/ui/ui.go`
+- [x] Added "Graph DB" KV line after "Database" in both functions
+- [x] Added "Graph DB" KV line to inline KV block in `cmd/zoidberg/main.go`
+- [x] Constructed graph DB display string from `cfg.GraphStore` in `main.go` — shows `sqlite (embedded)` or `neo4j (bolt://...)` based on config
+- [x] Enabled neo4j backend in `config.yaml` (`graph_store.backend: neo4j`)
+- [x] Build clean
