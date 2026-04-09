@@ -614,6 +614,29 @@ func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *Gap
 		return nil, fmt.Errorf("all tools are blacklisted or exhausted")
 	}
 
+	// ── Early pipeline constraint ─────────────────────────────────────────
+	// When the session is in its initial reconnaissance stages (no subdomains,
+	// ports, or endpoints discovered yet), restrict the LLM's tool selection
+	// to gap-suggested tools only. This prevents the LLM from picking low-value
+	// tools (e.g., curl on a bare IP) before DNS enumeration has run.
+	if agentCtx.isEarlyPipeline() && gap != nil && len(gap.Available) > 0 {
+		gapToolSet := make(map[string]bool, len(gap.Available))
+		for _, t := range gap.Available {
+			gapToolSet[strings.ToLower(t)] = true
+		}
+		var constrained []tools.ToolSummary
+		for _, ts := range available {
+			if gapToolSet[strings.ToLower(ts.Name)] {
+				constrained = append(constrained, ts)
+			}
+		}
+		if len(constrained) > 0 {
+			log.Printf("[agent] Early pipeline: restricting tool selection to %d gap tools (gap=%s)",
+				len(constrained), gap.GapType)
+			available = constrained
+		}
+	}
+
 	// Build a full set of available tool names for validation.
 	allowedSet := make(map[string]bool, len(available))
 	for _, ts := range available {
@@ -1291,7 +1314,7 @@ func (a *Agent) resolveTargetForTool(sessionID string, manifest *tools.ToolManif
 		}
 	}
 
-	isWebTool := requiresEndpoint || requiresDomain
+	isWebTool := requiresEndpoint || requiresDomain || manifest.HasTag("web") || manifest.HasTag("http")
 
 	// ── Case 0: web tool with bare IP target — prefer hostname ─────────────
 	// Virtual hosting, SNI, and CDN routing depend on the Host header.

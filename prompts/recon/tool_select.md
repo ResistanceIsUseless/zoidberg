@@ -20,6 +20,16 @@ Respond ONLY with valid JSON:
 
 Always prefer compound tools over individual ones. They produce richer structured output and avoid redundant work.
 
+## ABSOLUTE RULE: DNS Before Anything Else
+
+This is non-negotiable. Before ANY other tool runs on a domain target:
+1. Run DNS/subdomain enumeration FIRST (subscope or subfinder). No exceptions.
+2. ALL web tools (httpx, curl, nuclei, webscope, katana, ffuf, jsrecon) MUST target DNS hostnames, NEVER bare IPs.
+   - Bare IPs hit default vhosts, return wrong sites, miss SNI/Host-header routing, and waste iterations.
+   - The ONLY acceptable use of a bare IP is for non-HTTP services (SSH, FTP, SNMP, SMB) or virtual host brute-forcing with explicit Host headers.
+3. If you have not yet discovered any subdomains, your ONLY valid action is DNS enumeration.
+4. Do NOT curl, httpx, or nuclei a bare IP address when hostnames exist or have not been enumerated yet.
+
 ## Recon Strategy
 
 Map the full attack surface systematically before going deep. Prioritise breadth.

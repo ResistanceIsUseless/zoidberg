@@ -350,6 +350,31 @@ func (cb *ContextBuilder) Build(session *store.Session) (*AgentContext, error) {
 // loaded via the overlay-aware loadPrompt(). The mode label is still shown in
 // the user prompt via the "Mode: %s" line above.
 
+// isEarlyPipeline returns true when the session hasn't completed its initial
+// reconnaissance pipeline — no subdomains, ports, or endpoints discovered yet.
+// In this state, the agent should prioritise DNS/subdomain enumeration tools
+// rather than freestyle exploration (curl on bare IPs, etc.).
+//
+// The check is purely entity-count-driven — no hardcoded tool names — so it
+// automatically adapts as the pipeline progresses.
+func (ac *AgentContext) isEarlyPipeline() bool {
+	// A resumed session with existing data is not "early" regardless of
+	// iteration number.
+	if ac.Resuming {
+		return false
+	}
+	// Only constrain the first few iterations.
+	if ac.Iteration > 2 {
+		return false
+	}
+	// If we already have subdomains, ports, or endpoints, the pipeline has
+	// progressed past the initial DNS stage.
+	if ac.EntityCounts["subdomain"] > 0 || ac.EntityCounts["port"] > 0 || ac.EntityCounts["endpoint"] > 0 {
+		return false
+	}
+	return true
+}
+
 // quickModeDirective returns the quick/triage mode prompt injection text.
 // Quick mode uses more powerful models and follows the same pipeline stages
 // as full recon, but with fewer iterations and signal-driven focus.
@@ -552,7 +577,18 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 	}
 	instruction.WriteString("\n")
 	instruction.WriteString("Decide the single best next action given the situation above.\n")
-	instruction.WriteString("You may choose any tool from the list above — you are not limited to the suggested gap.\n")
+
+	// Early iterations with no reconnaissance data: enforce gap constraint.
+	// The LLM must do DNS/subdomain enumeration before exploring other paths.
+	// Without this, the LLM may pick low-value tools (curl, nmap) on bare
+	// targets before any DNS discovery has run.
+	earlyPipeline := ac.isEarlyPipeline()
+	if earlyPipeline && gap != nil && len(gap.Available) > 0 {
+		instruction.WriteString("CONSTRAINT: You are in the early pipeline stages. You MUST choose a tool from the suggested gap tools above.\n")
+		instruction.WriteString("Do NOT use curl, nmap, or other tools on bare IPs/domains until DNS/subdomain enumeration has run.\n")
+	} else {
+		instruction.WriteString("You may choose any tool from the list above — you are not limited to the suggested gap.\n")
+	}
 	instruction.WriteString("You MUST choose a tool from the list above. Do NOT invent or use tools not listed.\n")
 	instruction.WriteString("IMPORTANT RULES:\n")
 	instruction.WriteString("- Only use 'preset' OR 'flags', not both. Presets already include the right flags.\n")

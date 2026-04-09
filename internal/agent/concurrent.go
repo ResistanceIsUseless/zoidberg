@@ -272,8 +272,12 @@ func (a *Agent) executeSingleTool(
 // have no data dependency on each other. Skips gaps whose tools require
 // entity types that haven't been gathered yet.
 func identifyConcurrentGaps(agentCtx *AgentContext, registry *tools.Registry, maxConcurrent int) []*GapAnalysis {
+	chain := chainsForContext(agentCtx)
+
+	// The target itself implicitly satisfies the first entity type (e.g.,
+	// a domain target already has 1 "domain"). Same logic as IdentifyGap.
 	targetType := DetectTargetType(agentCtx.Target)
-	chain := chainsForMode(agentCtx.Mode)[targetType]
+	implicitEntity := implicitEntityForTarget(targetType)
 
 	var gaps []*GapAnalysis
 
@@ -283,6 +287,9 @@ func identifyConcurrentGaps(agentCtx *AgentContext, registry *tools.Registry, ma
 		}
 
 		count := agentCtx.EntityCounts[entityType]
+		if count == 0 && entityType == implicitEntity {
+			count = 1
+		}
 		if count > 0 {
 			continue // already have data for this type
 		}
@@ -297,7 +304,11 @@ func identifyConcurrentGaps(agentCtx *AgentContext, registry *tools.Registry, ma
 		for _, t := range available {
 			satisfied := true
 			for _, req := range t.Requires {
-				if agentCtx.EntityCounts[req] == 0 {
+				reqCount := agentCtx.EntityCounts[req]
+				if reqCount == 0 && req == implicitEntity {
+					reqCount = 1
+				}
+				if reqCount == 0 {
 					satisfied = false
 					break
 				}

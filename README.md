@@ -261,13 +261,21 @@ zoidberg "review the source code at https://github.com/org/repo for p0/p1 bugs"
 zoidberg --target example.com --mode recon
 zoidberg --target 192.168.0.0/24 --mode pentest
 zoidberg --target example.com --mode bounty --webui :8080
+zoidberg --target example.com --quick                        # Fast triage scan
 ```
 
-### Other Commands
+### Commands
 
 ```bash
 zoidberg report <session-id|latest> [output-dir]   # Generate markdown report
 zoidberg eval [--provider X] [--quick]              # Benchmark LLM models
+zoidberg status [session-id|latest]                 # Session status: findings, cost, errors
+zoidberg coverage [session-id]                      # Per-stage pipeline coverage (Neo4j)
+zoidberg validate                                   # Validate pipeline spec vs tool manifests
+zoidberg graph --cypher "MATCH (n) RETURN n"        # Raw Cypher against the asset graph
+zoidberg stage --run <stage-id> --target <target>   # Inspect/dry-run a pipeline stage
+zoidberg objective --show <name>                    # Display objective config + resolved tools
+zoidberg setup                                      # Interactive config wizard
 zoidberg --resume <session-id|latest>               # Resume a session
 zoidberg --agent --channel discord                  # Listen on chat channels
 ```
@@ -282,11 +290,60 @@ zoidberg --agent --channel discord                  # Listen on chat channels
 | `ctf` | CTF challenge solving with credential chaining |
 | `code_review` | Static analysis of source code repos |
 
+### Quick Mode
+
+`--quick` enables a fast triage approach. Also auto-enabled when the prompt contains "quick scan", "fast recon", etc.
+
+- Caps cost at $3.00 per session
+- Stagnation threshold of 2 (pivots fast)
+- Disables per-host sub-agent deep dives
+- Favors "quick" tool presets over exhaustive ones
+- Injects a triage-focused directive into LLM prompts
+
+### Objectives
+
+Objectives define what a scan should accomplish — which pipeline stages to run, which tools are allowed, scope constraints, safety flags, and stopping conditions. Defined as YAML files in `objectives/`.
+
+```bash
+# Use an objective
+zoidberg --target example.com --mode recon --objective objectives/single-target.yaml
+
+# Inspect an objective
+zoidberg objective --show bounty
+```
+
+| Objective | Description | Tools | Max Iterations | Budget |
+|-----------|-------------|-------|----------------|--------|
+| `recon` | Comprehensive non-intrusive ASM | All except sqlmap/zap | 8 | $15 |
+| `bounty` | Bug bounty vuln discovery | Web-focused set (11 tools) | 10 | $8 |
+| `pentest` | Full offensive engagement | All tools, intrusive | 15 | $25 |
+| `ctf` | CTF challenge solving | All tools, intrusive | 10 | $10 |
+| `code-review` | Source/supply-chain audit | semgrep, trufflehog, pip-audit, reposentry | 5 | $5 |
+| `quick` | Fast shallow triage | subfinder, dnsx, httpx, naabu, nuclei | 3 | $3 |
+| `single-target` | Focused single-domain scan | Individual tools (no subscope) | 10 | $10 |
+
+Each objective YAML controls:
+
+```yaml
+id: single-target
+name: Single Target
+pipeline_stages: [seed, subdomain, ip_host, service, tls, web_recon, web_vuln, triage]
+allowed_tools: [subfinder, dnsx, httpx, naabu, katana, waybackurls, ffuf, nuclei, ...]
+intrusive: false
+llm_freeform_commands: false
+stopping_conditions:
+  max_iterations: 10
+  max_cost_usd: 10.00
+  stagnation_threshold: 3
+```
+
+The `single-target` objective is designed for scanning a single domain. It excludes `subscope` (a compound wrapper around subfinder+httpx+shuffledns+alterx that's redundant when you only have one root domain) and uses the individual tools directly for finer control.
+
 ## Architecture
 
 ```
 zoidberg
-├── cmd/zoidberg/          CLI entry, eval, report
+├── cmd/zoidberg/          CLI entry, eval, report, status, coverage, graph, stage, objective
 ├── internal/
 │   ├── agent/             Core agent loop + intelligence layers
 │   │   ├── agent.go       Main agent: tool select → execute → parse → iterate
@@ -299,6 +356,7 @@ zoidberg
 │   │   ├── decider.go     Gap analysis + entity chain heuristics
 │   │   ├── context.go     LLM context builder (tool listing, anti-contamination)
 │   │   ├── planning.go    Strategic planning + revision
+│   │   ├── guardrails.go  Scope enforcement + safety guardrails
 │   │   └── reflection.go  Post-iteration reflection + persistence
 │   ├── llm/               Multi-provider LLM client with fallback chains
 │   │   ├── client.go      Router, tier system, cost tracking, call hooks
@@ -309,6 +367,11 @@ zoidberg
 │   │   ├── runner.go      Process execution, flag sanitization, decompression
 │   │   ├── parser.go      Output parsing (extractors per entity type)
 │   │   └── splitter.go    CIDR/target splitting for parallel execution
+│   ├── pipeline/          Stage-driven execution engine
+│   │   ├── engine.go      Coverage-first stage walker (requires Neo4j)
+│   │   ├── spec.go        Pipeline stage definitions + topology
+│   │   ├── objective.go   Objective YAML loader + tool resolution
+│   │   └── tracker.go     Per-asset stage completion tracking
 │   ├── store/             Hybrid entity store (SQLite default + optional Neo4j)
 │   │   ├── store.go       Core SQLite store (sessions, tool runs, LLM calls)
 │   │   ├── graph.go       EntityStore interface (39 methods, 7 categories)
@@ -320,9 +383,11 @@ zoidberg
 │   │   └── memory.go      Cross-session intelligence queries
 │   ├── config/            YAML config loading with env var expansion + .env auto-load
 │   ├── channel/           Chat adapters (Discord, Slack, iMessage)
-│   ├── webui/             Web dashboard
+│   ├── webui/             Web dashboard + REST API + WebSocket events
 │   └── ratelimit/         Tool execution rate limiting
-├── tools/                 15 YAML tool manifests
+├── tools/                 17 YAML tool manifests
+├── objectives/            7 scan objectives (recon, bounty, pentest, ctf, etc.)
+├── prompts/               LLM prompt templates with per-mode overlays
 ├── config.yaml            All configuration including LLM prompts
 └── docs/                  Design docs + architecture reference
 ```
@@ -398,9 +463,100 @@ The Neo4j backend stores entities as typed nodes (`:Domain`, `:IP`, `:Port`, `:V
 
 Every LLM call is logged to SQLite with purpose annotation (`tool_select`, `signal_analysis`, `discovery`, `raw_review`, `done_eval`, etc.), token counts, cost, and model used. The web UI surfaces session costs from this data.
 
+### Planning
+
+When `agent.planning.enabled: true`, the smart LLM generates a 3-7 step execution plan before the agent loop begins. Each step specifies a preferred tool, preset, target filter, expected output types, and dependencies.
+
+Plans are revised at configurable intervals or when stagnation is detected. Cyclical back-edges (new subdomains from TLS SANs, PTR records, JS-discovered hosts) trigger re-planning of earlier stages.
+
+A companion enrichment strategy system controls depth per entity — full investigation for high-value targets (APIs, admin panels), quick probe for low-value ones (CDN edges, parked domains).
+
+```yaml
+agent:
+  planning:
+    enabled: true
+    max_revisions: 3
+    revise_interval: 5
+```
+
+### Pipeline Engine
+
+The pipeline engine replaces gap-heuristic tool selection with a coverage-first approach. It walks 9 pipeline stages in topological order, ensuring every discovered asset is processed by every applicable stage before advancing.
+
+Requires Neo4j (`graph_store.backend: neo4j`). Falls back to entity-count gap heuristics when Neo4j is unavailable.
+
+```yaml
+pipeline:
+  enabled: true
+  spec_path: "docs/pipeline.yaml"
+  objective_path: "objectives/recon.yaml"
+```
+
+### Guardrails
+
+Two layers of guardrails run before every tool execution:
+
+**Scope guardrails** (config-driven) enforce target boundaries:
+
+```yaml
+scope:
+  in_scope: ["*.example.com", "192.168.1.0/24"]
+  out_of_scope: ["*.internal.example.com"]
+  block_destructive: true
+```
+
+**Built-in guardrails** (always active):
+
+| Rule | Action | Purpose |
+|------|--------|---------|
+| `no_destructive` | Block | Prevents catastrophic shell commands (`rm -rf`, `dd`, fork bombs) |
+| `no_secret_leakage` | Block | Prevents API keys/tokens from leaking into tool arguments |
+| `rate_limit_check` | Warn | Flags aggressive scan flags on heavy tools |
+| `dns_before_ip_for_web` | Warn | Catches web tools targeting bare IPs instead of DNS hostnames |
+
+### Prompt Overlays
+
+LLM prompt templates live in `prompts/` as editable Markdown files. Per-mode subdirectories override the base templates:
+
+```
+prompts/
+├── tool_select.md              Base tool selection prompt
+├── analysis.md                 Base output analysis
+├── done_eval.md                Session completion evaluation
+├── plan.md                     Plan generation
+├── recon/
+│   ├── tool_select.md          Recon-specific tool selection
+│   ├── analysis.md             Recon-specific analysis
+│   └── ...
+├── bounty/                     Bounty-specific overrides
+├── pentest/                    Pentest-specific overrides
+├── ctf/                        CTF-specific overrides
+└── code_review/                Code review-specific overrides
+```
+
+The agent loads `prompts/{mode}/{filename}` first, falling back to `prompts/{filename}`. This lets each mode customize LLM behavior without code changes.
+
+### Web UI
+
+Enable with `--webui :8080`. Provides a REST API and real-time WebSocket event stream:
+
+| Endpoint | Description |
+|----------|-------------|
+| `GET /api/session` | Active session details |
+| `GET /api/findings` | Entity counts + findings (filterable) |
+| `GET /api/runs` | Tool execution history |
+| `GET /api/cost` | Cost breakdown by LLM tier |
+| `GET/PUT /api/config` | Live config editing |
+| `GET/PUT /api/tools/{name}` | Tool manifest editing |
+| `GET/PUT /api/prompts/{name}` | Prompt template editing |
+| `POST /api/session/{pause,resume,stop}` | Session control |
+| `GET /api/coverage` | Per-stage pipeline coverage (Neo4j) |
+| `GET /api/graph?cypher=...` | Raw Cypher queries |
+| `WS /ws` | Real-time agent events |
+
 ## Configuration
 
-All LLM prompts (signal analysis, discovery engine, tool selection) are defined in `config.yaml` under the `intelligence:` section. Profiles and prompts are tunable without recompiling.
+All LLM prompts (signal analysis, discovery engine, tool selection) live in `prompts/` as Markdown files with per-mode overlays. Other config is in `config.yaml`.
 
 Key config sections:
 
@@ -410,11 +566,15 @@ Key config sections:
 | `llm.tiers` | Model assignments per tier (cheap, smart, parse, chat) |
 | `llm.fallbacks` | Multi-hop provider fallback chains |
 | `agent` | Max iterations, stagnation threshold, eval interval |
+| `agent.planning` | Strategic planning (enabled, max_revisions, revise_interval) |
 | `budget` | Per-session cost limits and warning thresholds |
 | `rate_limits` | Concurrent tool limits, per-tool cooldowns |
 | `intelligence` | Signal detection + discovery engine toggles and profiles |
 | `subagent` | Parallel sub-agent settings (disabled by default) |
+| `pipeline` | Pipeline engine + objective path (requires Neo4j) |
+| `scope` | In-scope/out-of-scope target constraints |
 | `graph_store` | Entity store backend (`sqlite` or `neo4j`) + Neo4j connection |
+| `webui` | Web dashboard listen address |
 | `channels` | Discord, Slack, iMessage adapter config |
 
 ## Tools

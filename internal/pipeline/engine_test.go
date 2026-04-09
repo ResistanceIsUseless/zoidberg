@@ -174,6 +174,63 @@ func TestLoadObjective_Bounty(t *testing.T) {
 	}
 }
 
+func TestLoadObjective_SingleTarget(t *testing.T) {
+	objPath := filepath.Join("..", "..", "objectives", "single-target.yaml")
+	if _, err := os.Stat(objPath); os.IsNotExist(err) {
+		t.Skip("objectives/single-target.yaml not found")
+	}
+
+	obj, err := LoadObjective(objPath)
+	if err != nil {
+		t.Fatalf("LoadObjective: %v", err)
+	}
+
+	if obj.ID != "single-target" {
+		t.Errorf("objective ID: got %q, want %q", obj.ID, "single-target")
+	}
+	if !obj.HasStage("subdomain") {
+		t.Error("single-target should include subdomain stage")
+	}
+	if !obj.HasStage("web_recon") {
+		t.Error("single-target should include web_recon stage")
+	}
+	if obj.HasStage("cloud_supply_chain") {
+		t.Error("single-target should NOT include cloud_supply_chain stage")
+	}
+
+	// Must NOT include subscope — individual tools preferred for single domain.
+	if obj.AllowedTools == nil || obj.AllowedTools.Wildcard {
+		t.Error("single-target should have explicit tool list, not wildcard")
+	}
+	for _, tool := range obj.AllowedTools.Include {
+		if tool == "subscope" {
+			t.Error("single-target should NOT include subscope")
+		}
+	}
+
+	// Must include individual subdomain enumeration tools.
+	hasSubfinder := false
+	hasDnsx := false
+	for _, tool := range obj.AllowedTools.Include {
+		if tool == "subfinder" {
+			hasSubfinder = true
+		}
+		if tool == "dnsx" {
+			hasDnsx = true
+		}
+	}
+	if !hasSubfinder {
+		t.Error("single-target should include subfinder")
+	}
+	if !hasDnsx {
+		t.Error("single-target should include dnsx")
+	}
+
+	if obj.Intrusive {
+		t.Error("single-target should not be intrusive")
+	}
+}
+
 func TestAllowedTools_Resolve(t *testing.T) {
 	// Create a temp dir with fake manifests.
 	tmpDir := t.TempDir()

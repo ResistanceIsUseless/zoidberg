@@ -231,3 +231,110 @@ func TestSortedKeys_Empty(t *testing.T) {
 func findingForTest(value, metadata string) store.Finding {
 	return store.Finding{Value: value, Metadata: metadata}
 }
+
+// ── isEarlyPipeline ────────────────────────────────────────────────────────
+
+func TestIsEarlyPipeline_FreshSession(t *testing.T) {
+	ctx := &AgentContext{
+		Iteration:    1,
+		Resuming:     false,
+		EntityCounts: map[string]int{},
+	}
+	if !ctx.isEarlyPipeline() {
+		t.Fatal("fresh session at iteration 1 should be early pipeline")
+	}
+}
+
+func TestIsEarlyPipeline_Iteration2(t *testing.T) {
+	ctx := &AgentContext{
+		Iteration:    2,
+		Resuming:     false,
+		EntityCounts: map[string]int{},
+	}
+	if !ctx.isEarlyPipeline() {
+		t.Fatal("iteration 2 with no entities should be early pipeline")
+	}
+}
+
+func TestIsEarlyPipeline_Iteration3(t *testing.T) {
+	ctx := &AgentContext{
+		Iteration:    3,
+		Resuming:     false,
+		EntityCounts: map[string]int{},
+	}
+	if ctx.isEarlyPipeline() {
+		t.Fatal("iteration 3 should NOT be early pipeline (threshold is <=2)")
+	}
+}
+
+func TestIsEarlyPipeline_Resuming(t *testing.T) {
+	ctx := &AgentContext{
+		Iteration:    1,
+		Resuming:     true,
+		EntityCounts: map[string]int{},
+	}
+	if ctx.isEarlyPipeline() {
+		t.Fatal("resumed session should NOT be early pipeline regardless of iteration")
+	}
+}
+
+func TestIsEarlyPipeline_HasSubdomains(t *testing.T) {
+	ctx := &AgentContext{
+		Iteration:    1,
+		Resuming:     false,
+		EntityCounts: map[string]int{"subdomain": 5},
+	}
+	if ctx.isEarlyPipeline() {
+		t.Fatal("should not be early pipeline when subdomains already discovered")
+	}
+}
+
+func TestIsEarlyPipeline_HasPorts(t *testing.T) {
+	ctx := &AgentContext{
+		Iteration:    1,
+		Resuming:     false,
+		EntityCounts: map[string]int{"port": 3},
+	}
+	if ctx.isEarlyPipeline() {
+		t.Fatal("should not be early pipeline when ports already discovered")
+	}
+}
+
+func TestIsEarlyPipeline_HasEndpoints(t *testing.T) {
+	ctx := &AgentContext{
+		Iteration:    1,
+		Resuming:     false,
+		EntityCounts: map[string]int{"endpoint": 1},
+	}
+	if ctx.isEarlyPipeline() {
+		t.Fatal("should not be early pipeline when endpoints already discovered")
+	}
+}
+
+func TestIsEarlyPipeline_OtherEntitiesDoNotCount(t *testing.T) {
+	// Having domains/IPs/technologies but no subdomains/ports/endpoints
+	// should still be considered early pipeline.
+	ctx := &AgentContext{
+		Iteration: 1,
+		Resuming:  false,
+		EntityCounts: map[string]int{
+			"domain":     5,
+			"ip":         3,
+			"technology": 2,
+		},
+	}
+	if !ctx.isEarlyPipeline() {
+		t.Fatal("having only domain/ip/technology should still be early pipeline")
+	}
+}
+
+func TestIsEarlyPipeline_NilEntityCounts(t *testing.T) {
+	ctx := &AgentContext{
+		Iteration:    1,
+		Resuming:     false,
+		EntityCounts: nil,
+	}
+	if !ctx.isEarlyPipeline() {
+		t.Fatal("nil EntityCounts should be early pipeline")
+	}
+}

@@ -17,8 +17,8 @@ replaces:
   - alterx
   - shuffledns
 
-requires: []  # domain target only, no prior findings needed
-tags: [recon, active, subdomain, dns, compound]
+requires: [domain]  # domain target only — includes HTTP probing internally
+tags: [recon, active, subdomain, dns, compound, web]
 produces:
   - subdomain
   - domain

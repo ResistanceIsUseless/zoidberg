@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
@@ -493,5 +494,270 @@ func TestApplyGuardrails_CheckNotTriggered(t *testing.T) {
 	}
 	if !result.Passed {
 		t.Fatal("should pass")
+	}
+}
+
+// ── dns_before_ip_for_web guardrail ────────────────────────────────────────
+
+func TestDNSGuardrail_WebToolWithBareIPWarnsDomainTarget(t *testing.T) {
+	guardrails := defaultGuardrails()
+
+	decision := &ToolDecision{
+		Tool: "curl",
+		Args: map[string]string{"target": "93.184.216.34"},
+	}
+	ctx := &AgentContext{Target: "example.com"}
+	result := ApplyGuardrails(decision, guardrails, ctx)
+
+	if result.Blocked {
+		t.Fatal("should warn, not block")
+	}
+	if len(result.Warnings) == 0 {
+		t.Fatal("expected warning for web tool targeting bare IP with domain session target")
+	}
+	found := false
+	for _, w := range result.Warnings {
+		if strings.Contains(w, "dns_before_ip_for_web") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected dns_before_ip_for_web warning, got: %v", result.Warnings)
+	}
+}
+
+func TestDNSGuardrail_WebToolWithHostnamePasses(t *testing.T) {
+	guardrails := defaultGuardrails()
+
+	decision := &ToolDecision{
+		Tool: "curl",
+		Args: map[string]string{"target": "sub.example.com"},
+	}
+	ctx := &AgentContext{Target: "example.com"}
+	result := ApplyGuardrails(decision, guardrails, ctx)
+
+	// No DNS warning expected — target is a hostname.
+	for _, w := range result.Warnings {
+		if strings.Contains(w, "dns_before_ip_for_web") {
+			t.Fatalf("unexpected DNS warning for hostname target: %s", w)
+		}
+	}
+}
+
+func TestDNSGuardrail_NonWebToolWithIPPasses(t *testing.T) {
+	guardrails := defaultGuardrails()
+
+	decision := &ToolDecision{
+		Tool: "nmap",
+		Args: map[string]string{"target": "93.184.216.34"},
+	}
+	ctx := &AgentContext{Target: "example.com"}
+	result := ApplyGuardrails(decision, guardrails, ctx)
+
+	// nmap is not in the webTools list → no DNS warning.
+	for _, w := range result.Warnings {
+		if strings.Contains(w, "dns_before_ip_for_web") {
+			t.Fatalf("unexpected DNS warning for non-web tool: %s", w)
+		}
+	}
+}
+
+func TestDNSGuardrail_IPSessionTargetSkipsCheck(t *testing.T) {
+	guardrails := defaultGuardrails()
+
+	decision := &ToolDecision{
+		Tool: "curl",
+		Args: map[string]string{"target": "93.184.216.34"},
+	}
+	// When the session target IS an IP, bare IP usage is fine.
+	ctx := &AgentContext{Target: "10.0.0.1"}
+	result := ApplyGuardrails(decision, guardrails, ctx)
+
+	for _, w := range result.Warnings {
+		if strings.Contains(w, "dns_before_ip_for_web") {
+			t.Fatalf("should not warn when session target is an IP: %s", w)
+		}
+	}
+}
+
+func TestDNSGuardrail_NilContextPasses(t *testing.T) {
+	guardrails := defaultGuardrails()
+
+	decision := &ToolDecision{
+		Tool: "curl",
+		Args: map[string]string{"target": "93.184.216.34"},
+	}
+	// Nil context should not panic and should pass.
+	result := ApplyGuardrails(decision, guardrails, nil)
+	for _, w := range result.Warnings {
+		if strings.Contains(w, "dns_before_ip_for_web") {
+			t.Fatalf("should not warn with nil context: %s", w)
+		}
+	}
+}
+
+func TestDNSGuardrail_URLWithIPWarns(t *testing.T) {
+	guardrails := defaultGuardrails()
+
+	decision := &ToolDecision{
+		Tool: "httpx",
+		Args: map[string]string{"target": "http://93.184.216.34:8080/api"},
+	}
+	ctx := &AgentContext{Target: "example.com"}
+	result := ApplyGuardrails(decision, guardrails, ctx)
+
+	found := false
+	for _, w := range result.Warnings {
+		if strings.Contains(w, "dns_before_ip_for_web") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected DNS warning for URL with bare IP, got: %v", result.Warnings)
+	}
+}
+
+func TestDNSGuardrail_AllWebToolsCovered(t *testing.T) {
+	// Verify all known web tools trigger the guardrail.
+	webTools := []string{
+		"curl", "httpx", "nuclei", "katana", "webscope",
+		"jsrecon", "ffuf", "gobuster", "dirb", "nikto", "waybackurls",
+	}
+	guardrails := defaultGuardrails()
+
+	for _, tool := range webTools {
+		decision := &ToolDecision{
+			Tool: tool,
+			Args: map[string]string{"target": "1.2.3.4"},
+		}
+		ctx := &AgentContext{Target: "example.com"}
+		result := ApplyGuardrails(decision, guardrails, ctx)
+
+		found := false
+		for _, w := range result.Warnings {
+			if strings.Contains(w, "dns_before_ip_for_web") {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("web tool %q did not trigger dns_before_ip_for_web warning", tool)
+		}
+	}
+}
+
+// ── CheckCtx dispatch ──────────────────────────────────────────────────────
+
+func TestApplyGuardrails_CheckCtxDispatched(t *testing.T) {
+	// Guardrail with only CheckCtx (no Check) should still be called.
+	called := false
+	guardrails := []Guardrail{
+		{
+			Name:   "ctx_only",
+			Action: GuardrailWarn,
+			CheckCtx: func(d *ToolDecision, ctx *AgentContext) (bool, string) {
+				called = true
+				return false, "ctx-aware warning"
+			},
+		},
+	}
+
+	decision := &ToolDecision{Tool: "test"}
+	result := ApplyGuardrails(decision, guardrails, &AgentContext{Target: "example.com"})
+	if !called {
+		t.Fatal("CheckCtx was not called")
+	}
+	if len(result.Warnings) != 1 {
+		t.Fatalf("expected 1 warning, got %d", len(result.Warnings))
+	}
+	if !strings.Contains(result.Warnings[0], "ctx-aware warning") {
+		t.Errorf("unexpected warning: %s", result.Warnings[0])
+	}
+}
+
+func TestApplyGuardrails_CheckCtxTakesPriorityOverCheck(t *testing.T) {
+	// When both Check and CheckCtx are set, CheckCtx should be called.
+	checkCalled := false
+	checkCtxCalled := false
+	guardrails := []Guardrail{
+		{
+			Name:   "both",
+			Action: GuardrailWarn,
+			Check: func(d *ToolDecision) (bool, string) {
+				checkCalled = true
+				return false, "check warning"
+			},
+			CheckCtx: func(d *ToolDecision, ctx *AgentContext) (bool, string) {
+				checkCtxCalled = true
+				return false, "checkctx warning"
+			},
+		},
+	}
+
+	decision := &ToolDecision{Tool: "test"}
+	result := ApplyGuardrails(decision, guardrails, &AgentContext{})
+	if checkCalled {
+		t.Fatal("Check should NOT be called when CheckCtx is present")
+	}
+	if !checkCtxCalled {
+		t.Fatal("CheckCtx should be called when present")
+	}
+	if !strings.Contains(result.Warnings[0], "checkctx warning") {
+		t.Errorf("unexpected warning: %s", result.Warnings[0])
+	}
+}
+
+func TestApplyGuardrails_CheckCtxBlockShortCircuits(t *testing.T) {
+	callCount := 0
+	guardrails := []Guardrail{
+		{
+			Name:   "ctx_blocker",
+			Action: GuardrailBlock,
+			CheckCtx: func(d *ToolDecision, ctx *AgentContext) (bool, string) {
+				callCount++
+				return false, "blocked by ctx"
+			},
+		},
+		{
+			Name:   "never_reached",
+			Action: GuardrailBlock,
+			CheckCtx: func(d *ToolDecision, ctx *AgentContext) (bool, string) {
+				callCount++
+				return false, "also blocked"
+			},
+		},
+	}
+
+	decision := &ToolDecision{Tool: "test"}
+	result := ApplyGuardrails(decision, guardrails, &AgentContext{})
+	if !result.Blocked {
+		t.Fatal("should be blocked")
+	}
+	if result.BlockedBy != "ctx_blocker" {
+		t.Errorf("BlockedBy = %q, want %q", result.BlockedBy, "ctx_blocker")
+	}
+	if callCount != 1 {
+		t.Fatalf("block should short-circuit, but %d checks ran", callCount)
+	}
+}
+
+func TestApplyGuardrails_CheckCtxWithNilCtx(t *testing.T) {
+	// CheckCtx guardrails should receive nil ctx gracefully when ctx is nil.
+	guardrails := []Guardrail{
+		{
+			Name:   "ctx_check",
+			Action: GuardrailWarn,
+			CheckCtx: func(d *ToolDecision, ctx *AgentContext) (bool, string) {
+				if ctx == nil {
+					return true, "" // pass when no context
+				}
+				return false, "has context"
+			},
+		},
+	}
+
+	decision := &ToolDecision{Tool: "test"}
+	result := ApplyGuardrails(decision, guardrails, nil)
+	if len(result.Warnings) != 0 {
+		t.Fatalf("expected no warnings with nil ctx, got: %v", result.Warnings)
 	}
 }

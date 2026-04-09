@@ -187,6 +187,7 @@ const (
 type Guardrail struct {
 	Name     string
 	Check    func(*ToolDecision) (bool, string)
+	CheckCtx func(*ToolDecision, *AgentContext) (bool, string) // context-aware variant
 	Action   GuardrailAction
 	Severity string // "high", "medium", "low"
 }
@@ -272,6 +273,46 @@ func defaultGuardrails() []Guardrail {
 			Action:   GuardrailWarn,
 			Severity: "medium",
 		},
+		{
+			// When the session target is a domain (not a bare IP), web tools
+			// must use DNS hostnames, not bare IPs. Hitting an IP directly
+			// bypasses SNI, virtual hosting, and CDN routing — returning
+			// default pages, 403s, or the wrong site entirely.
+			//
+			// This guardrail checks: if the session target is a domain AND the
+			// tool decision's target is a bare IP AND the tool is HTTP/web, warn.
+			// resolveTargetForTool will attempt substitution, but this warning
+			// catches decisions that shouldn't have been made in the first place.
+			Name: "dns_before_ip_for_web",
+			CheckCtx: func(d *ToolDecision, ctx *AgentContext) (bool, string) {
+				if ctx == nil {
+					return true, ""
+				}
+				// Only applies when the session target is a domain, not an IP.
+				if looksLikeIP(ctx.Target) {
+					return true, ""
+				}
+				target := d.Args["target"]
+				if target == "" || !looksLikeIP(extractHost(target)) {
+					return true, ""
+				}
+				// Check if the tool is a web/HTTP tool by name.
+				webTools := map[string]bool{
+					"curl": true, "httpx": true, "nuclei": true,
+					"katana": true, "webscope": true, "jsrecon": true,
+					"ffuf": true, "gobuster": true, "dirb": true,
+					"nikto": true, "waybackurls": true,
+				}
+				if !webTools[strings.ToLower(d.Tool)] {
+					return true, "" // Not a web tool — IPs are fine.
+				}
+				return false, fmt.Sprintf(
+					"web tool %q targets bare IP %q but session target is domain %q — use the DNS hostname instead",
+					d.Tool, target, ctx.Target)
+			},
+			Action:   GuardrailWarn,
+			Severity: "medium",
+		},
 	}
 }
 
@@ -292,7 +333,13 @@ func ApplyGuardrails(decision *ToolDecision, guardrails []Guardrail, ctx *AgentC
 	}
 
 	for _, g := range guardrails {
-		passed, reason := g.Check(decision)
+		var passed bool
+		var reason string
+		if g.CheckCtx != nil {
+			passed, reason = g.CheckCtx(decision, ctx)
+		} else {
+			passed, reason = g.Check(decision)
+		}
 		if !passed {
 			switch g.Action {
 			case GuardrailBlock:

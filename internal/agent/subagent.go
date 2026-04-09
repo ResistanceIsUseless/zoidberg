@@ -427,13 +427,17 @@ func (sa *SubAgent) Run() error {
 		// Per-host sub-agents are scoped to an IP, but web tools need the
 		// Host header to route correctly. Look up associated hostnames.
 		if target := decision.Args["target"]; looksLikeIP(target) && !strings.Contains(target, "/") {
-			isWebTool := false
+			requiresEndpoint := false
+			requiresDomain := false
 			for _, req := range manifest.Requires {
-				if req == "endpoint" || req == "domain" {
-					isWebTool = true
-					break
+				if req == "endpoint" {
+					requiresEndpoint = true
+				}
+				if req == "domain" {
+					requiresDomain = true
 				}
 			}
+			isWebTool := requiresEndpoint || requiresDomain || manifest.HasTag("web") || manifest.HasTag("http")
 			if isWebTool {
 				hostnames, err := sa.coordinator.store.GetHostnamesForIP(sa.sessionID, target, 5)
 				if err == nil && len(hostnames) > 0 {

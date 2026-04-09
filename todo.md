@@ -752,6 +752,35 @@ NEO4J_URI=bolt://localhost:7687 go test ./internal/store/ -run TestNeo4j -v -tim
 - [x] Remove dead code: `toolsForHostAgent` (replaced by entityDrivenTools), `lobsterFrames` (lobsterCycle still used). NOTE: `isAuthError` is NOT dead — used by `health_test.go`
 - [x] Deduplicate `Run()`/`RunWithStdin()` (~170 lines shared) into `runInternal()` — f51f27c, net -140 lines
 
+### DNS Priority Bug — Fixed (Apr 2026)
+
+The agent was not prioritizing DNS enumeration on early iterations, instead using `curl` on bare IPs. Root cause: `identifyConcurrentGaps()` used `chainsForMode()` instead of `chainsForContext()` (ignored quick mode), `selectTool()` gave the LLM ALL tools as candidates, and `curl` with `requires: []` bypassed all target validation.
+
+**Fixes applied:**
+
+- [x] **concurrent.go**: `identifyConcurrentGaps()` uses `chainsForContext()` + implicit entity handling (matches `IdentifyGap()` logic). Also fixed requires filter to respect implicit entities.
+- [x] **context.go**: Added `isEarlyPipeline()` method — constrains first 2 iterations to gap-suggested tools only
+- [x] **agent.go**: `selectTool()` restricts available tools on early pipeline; `resolveTargetForTool()` expands `isWebTool` to include `web`/`http` tags
+- [x] **guardrails.go**: Added `CheckCtx` field on `Guardrail` struct for context-aware checks; added `dns_before_ip_for_web` guardrail
+- [x] **Prompt overlays**: Added "ABSOLUTE RULE: DNS Before Anything Else" to all non-CTF tool_select.md files
+- [x] **subscope.yaml**: Added `web` tag and `domain` to requires (was missing — HTTP probing bypassed `isWebTool` detection)
+- [x] **subagent.go**: Aligned `isWebTool` check to also check `web`/`http` tags (was only checking `requires`)
+
+**Tests added (31 new):**
+
+- [x] `guardrails_test.go`: 15 tests — `dns_before_ip_for_web` guardrail (7 cases) + `CheckCtx` dispatch (4 cases) + existing CheckCtx integration (4 cases)
+- [x] `context_test.go`: 9 tests — `isEarlyPipeline()` (iteration thresholds, resuming, entity counts, nil counts)
+- [x] `concurrent_test.go`: 11 tests — `identifyConcurrentGaps` (domain/IP/URL targets, implicit entities, requires filtering, max concurrent, quick mode, empty registry)
+
+### Single-Target Objective — Created (Apr 2026)
+
+- [x] **objectives/single-target.yaml** — Focused single-domain scan. Excludes `subscope` (redundant for single root). 10 iterations, $10 budget.
+- [x] **engine_test.go**: `TestLoadObjective_SingleTarget` — verifies correct loading and tool list
+
+### README Update (Apr 2026)
+
+- [x] Added sections: Quick Mode, Objectives (table), expanded Commands, Planning, Pipeline Engine, Guardrails, Prompt Overlays, Web UI. Updated architecture tree and config table. 448 → 608 lines.
+
 ### Nuclei Not Running — Fixed (Apr 2026)
 
 Two bugs prevented nuclei (and potentially other tools) from being selected:
@@ -796,6 +825,6 @@ Report redesign v2 was committed in a prior session. The cleanup batch (1209abd)
 - [x] `runner_test.go` — 44 tests: template substitution, env filtering, command construction, shellSplit, extractBinary, resolvePreset, buildSafeEnv, resolveBinary, maybeDecompress, stripFlagAndValue, Run/RunWithStdin integration (f51f27c)
 - [x] `client_test.go` — 23 tests: Router.Complete() fallback chain (primary success, fallback walk, promotion, demotion, all-fail, disabled skip, cost tracking, model propagation, context cancel), ClientForTier (promoted, disabled primary, all unavailable), CompleteRaw (primary + fallback)
 - [ ] `agent_test.go` — Run() loop with mock LLM + runner (requires DI refactor)
-- [x] `guardrails_test.go` — 32 tests: scope enforcement (CIDR, glob, precedence), CheckDecision, defaultGuardrails (destructive/secret/aggressive), ApplyGuardrails (block/warn/log) (f51f27c)
+- [x] `guardrails_test.go` — 47 tests: scope enforcement (CIDR, glob, precedence), CheckDecision, defaultGuardrails (destructive/secret/aggressive), ApplyGuardrails (block/warn/log), dns_before_ip_for_web guardrail (7), CheckCtx dispatch (4) (f51f27c + DNS fix)
 - [x] Fix existing: `neo4jTestCounter` non-atomic → `atomic.Int64` (f51f27c)
 - [x] Fix existing: `os.Setenv` → `t.Setenv`, `time.Sleep` → clock interface — SKIP: no os.Setenv found in tests; time.Sleep usages (recovery_test 5ms TTL, task_registry_test 1ms ordering) are tiny/pragmatic, not worth clock abstraction
