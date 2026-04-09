@@ -440,54 +440,70 @@ For recon mode, use "interesting" first, then "standard" (top 1000) to catch any
 
 // ── Prompt formatters ──────────────────────────────────────────────────────
 
+// promptCharBudget is the soft character limit for tool-select prompts.
+// ~4 chars per token → 12000 chars ≈ 3000 tokens, leaving room for the
+// system prompt and response in a typical 8K–16K context window.
+const promptCharBudget = 12000
+
+// truncateSection truncates a section string to maxLen characters, appending
+// an ellipsis marker if truncation occurred. Returns the (possibly truncated)
+// string.
+func truncateSection(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	// Find the last newline before maxLen to avoid mid-line truncation.
+	cut := strings.LastIndex(s[:maxLen], "\n")
+	if cut < maxLen/2 {
+		cut = maxLen // no good newline — hard truncate
+	}
+	return s[:cut] + "\n  ... (truncated)\n"
+}
+
 // FormatToolSelect renders the full context for the LLM to freely decide
 // the next action. The LLM sees everything and picks from ALL tools.
 // The gap is a hint, not a constraint — the LLM can ignore it.
+//
+// Sections are assembled in priority order. If the total prompt exceeds
+// promptCharBudget, lower-priority sections are truncated or omitted.
 func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tools.ToolSummary) string {
-	var b strings.Builder
+	// ── Required sections (always included) ────────────────────────────
 
-	// --- Situation ---
-	fmt.Fprintf(&b, "Target: %s\n", ac.Target)
-	fmt.Fprintf(&b, "Mode: %s\n", ac.Mode)
-	fmt.Fprintf(&b, "Objective: %s\n", ac.Objective)
-	fmt.Fprintf(&b, "Iteration: %d", ac.Iteration)
+	// Situation header.
+	var situation strings.Builder
+	fmt.Fprintf(&situation, "Target: %s\n", ac.Target)
+	fmt.Fprintf(&situation, "Mode: %s\n", ac.Mode)
+	fmt.Fprintf(&situation, "Objective: %s\n", ac.Objective)
+	fmt.Fprintf(&situation, "Iteration: %d", ac.Iteration)
 	if ac.MaxIter > 0 {
-		fmt.Fprintf(&b, " of %d", ac.MaxIter)
+		fmt.Fprintf(&situation, " of %d", ac.MaxIter)
 	}
-	b.WriteString("\n")
+	situation.WriteString("\n")
 	if ac.Resuming {
-		b.WriteString("NOTE: This is a RESUMED session. Previous tool runs and findings are preserved above. Do NOT repeat tools that already ran successfully — build on existing results.\n")
+		situation.WriteString("NOTE: This is a RESUMED session. Previous tool runs and findings are preserved above. Do NOT repeat tools that already ran successfully — build on existing results.\n")
 	}
-	b.WriteString("\n")
-
-	// Mode strategy is now provided by per-mode prompt overlays in
-	// prompts/{mode}/tool_select.md, loaded via loadPrompt().
-
-	// --- Quick mode directive (overrides mode-specific depth guidance) ---
+	situation.WriteString("\n")
 	if ac.Quick {
-		fmt.Fprintf(&b, "%s\n\n", quickModeDirective())
+		fmt.Fprintf(&situation, "%s\n\n", quickModeDirective())
 	}
-
-	// --- Port scanning strategy (when relevant) ---
 	if portStrategy := portScanStrategy(ac.Mode, ac.EntityCounts); portStrategy != "" {
-		fmt.Fprintf(&b, "%s\n\n", portStrategy)
+		fmt.Fprintf(&situation, "%s\n\n", portStrategy)
 	}
-
-	// --- Wordlist catalog (when available) ---
 	if ac.WordlistCatalog != "" {
-		fmt.Fprintf(&b, "%s\n", ac.WordlistCatalog)
+		fmt.Fprintf(&situation, "%s\n", ac.WordlistCatalog)
 	}
 
-	// --- What we know so far ---
-	b.WriteString("Findings so far:\n")
+	// Findings summary.
+	var findings strings.Builder
+	findings.WriteString("Findings so far:\n")
 	if len(ac.EntityCounts) == 0 {
-		b.WriteString("  (none yet)\n")
+		findings.WriteString("  (none yet)\n")
 	} else {
 		types := sortedKeys(ac.EntityCounts)
 		for _, t := range types {
 			notable := ac.NotableItems[t]
 			if len(notable) == 0 {
-				fmt.Fprintf(&b, "  %s: %d\n", t, ac.EntityCounts[t])
+				fmt.Fprintf(&findings, "  %s: %d\n", t, ac.EntityCounts[t])
 			} else {
 				notes := make([]string, 0, len(notable))
 				for _, n := range notable {
@@ -497,12 +513,10 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 						notes = append(notes, n.Value)
 					}
 				}
-				fmt.Fprintf(&b, "  %s: %d — e.g. %s\n", t, ac.EntityCounts[t], strings.Join(notes, "; "))
+				fmt.Fprintf(&findings, "  %s: %d — e.g. %s\n", t, ac.EntityCounts[t], strings.Join(notes, "; "))
 			}
 		}
 	}
-
-	// Severity.
 	if len(ac.SeverityCounts) > 0 {
 		var sevParts []string
 		for _, sev := range []string{"critical", "high", "medium", "low"} {
@@ -511,124 +525,20 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 			}
 		}
 		if len(sevParts) > 0 {
-			fmt.Fprintf(&b, "  vulns: %s\n", strings.Join(sevParts, ", "))
+			fmt.Fprintf(&findings, "  vulns: %s\n", strings.Join(sevParts, ", "))
 		}
 	}
-	b.WriteString("\n")
+	findings.WriteString("\n")
 
-	// --- Recon tree (hierarchical attack surface) ---
-	if ac.ReconTreeSummary != "" {
-		b.WriteString("Attack surface tree (✓=probed, ○=not yet probed):\n")
-		b.WriteString(ac.ReconTreeSummary)
-		b.WriteString("\n")
-	}
-
-	// --- Tool run history ---
-	hasTimeouts := false
-	if len(ac.RecentRuns) > 0 {
-		b.WriteString("Recent tool runs (newest last):\n")
-		for _, r := range ac.RecentRuns {
-			switch {
-			case r.ExitCode == -1:
-				// Timeout — show duration and args so LLM can avoid repeating.
-				hasTimeouts = true
-				argsSummary := ""
-				if r.Args != "" {
-					argsSummary = fmt.Sprintf(" args=%s", r.Args)
-				}
-				fmt.Fprintf(&b, "  %s → TIMEOUT after %ds%s\n",
-					r.Tool, r.DurationMs/1000, argsSummary)
-			case r.ExitCode != 0:
-				fmt.Fprintf(&b, "  %s → %d findings (exit=%d)\n", r.Tool, r.Findings, r.ExitCode)
-			default:
-				fmt.Fprintf(&b, "  %s → %d findings (%s)\n", r.Tool, r.Findings, "ok")
-			}
-		}
-		b.WriteString("\n")
-
-		if hasTimeouts {
-			b.WriteString("⚠ TIMEOUT DETECTED: A tool timed out with the arguments shown above.\n")
-			b.WriteString("DO NOT repeat the same tool with the same scope/preset. Instead:\n")
-			b.WriteString("  - Use a faster preset (e.g. 'quick' instead of 'pentest')\n")
-			b.WriteString("  - Reduce the target scope (scan a single host, not a /24)\n")
-			b.WriteString("  - Pick a different tool entirely\n\n")
-		}
-	}
-
-	// --- Stagnation / yield ---
-	if ac.Stagnation {
-		fmt.Fprintf(&b, "⚠ STAGNATION: last %d runs found nothing new. Change approach.\n\n", ac.StagnationRun)
-	}
-	if ac.YieldSummary != "" {
-		fmt.Fprintf(&b, "%s\n\n", ac.YieldSummary)
-	}
-
-	// --- Cross-session intelligence ---
-	if len(ac.PreviousSessions) > 0 {
-		b.WriteString("Previous sessions for this target:\n")
-		for _, ps := range ac.PreviousSessions {
-			fmt.Fprintf(&b, "  %s (%s, %d iters, %d findings, %s)\n",
-				ps.Mode, ps.Status, ps.Iterations, ps.Findings, ps.Age)
-		}
-		b.WriteString("\n")
-	}
-	if len(ac.HistoricalCounts) > 0 {
-		b.WriteString("Best historical findings (from prior sessions):\n")
-		for _, t := range sortedKeys(ac.HistoricalCounts) {
-			fmt.Fprintf(&b, "  %s: %d\n", t, ac.HistoricalCounts[t])
-		}
-		b.WriteString("Build on these — don't re-discover what's already known.\n\n")
-	}
-
-	// --- Tool effectiveness from history ---
-	if len(ac.ToolMetrics) > 0 {
-		b.WriteString("Tool effectiveness (historical):\n")
-		for _, tm := range ac.ToolMetrics {
-			timeoutNote := ""
-			if tm.Timeouts > 0 {
-				timeoutNote = fmt.Sprintf(", %d timeouts", tm.Timeouts)
-			}
-			fmt.Fprintf(&b, "  %s: %d runs, %.0f%% success, avg %.1f findings%s\n",
-				tm.Tool, tm.Runs, tm.SuccessRate*100, tm.AvgYield, timeoutNote)
-		}
-		b.WriteString("\n")
-	}
-
-	// --- Recent reflections (lessons learned) ---
-	if len(ac.RecentReflections) > 0 {
-		b.WriteString("Recent lessons learned:\n")
-		for _, r := range ac.RecentReflections {
-			if len(r.Issues) > 0 {
-				fmt.Fprintf(&b, "  %s (score %.1f): %s\n", r.Tool, r.QualityScore, strings.Join(r.Issues, "; "))
-			}
-			if len(r.Suggestions) > 0 {
-				fmt.Fprintf(&b, "    → %s\n", strings.Join(r.Suggestions, "; "))
-			}
-		}
-		b.WriteString("\n")
-	}
-
-	// --- Bad decisions (DO NOT repeat these) ---
-	if len(ac.BadDecisions) > 0 {
-		b.WriteString("IMPORTANT — Previous tool selection errors in this session (DO NOT repeat):\n")
-		for _, bd := range ac.BadDecisions {
-			fmt.Fprintf(&b, "  - Tried %s on %s: REJECTED because %s\n", bd.Tool, bd.Target, bd.Reason)
-		}
-		b.WriteString("\n")
-	}
-
-	// --- Gap hint (soft suggestion, not a constraint) ---
+	// Tool list + instruction (always included at the end).
+	var instruction strings.Builder
 	if gap != nil {
-		fmt.Fprintf(&b, "Suggested next gap: %s (%s)\n", gap.GapType, gap.Reason)
-		fmt.Fprintf(&b, "Tools suggested for this gap: %s\n\n", strings.Join(gap.Available, ", "))
+		fmt.Fprintf(&instruction, "Suggested next gap: %s (%s)\n", gap.GapType, gap.Reason)
+		fmt.Fprintf(&instruction, "Tools suggested for this gap: %s\n\n", strings.Join(gap.Available, ", "))
 	}
-
-	// --- All available tools (LLM can pick any of them) ---
-	// Use the filtered availableTools list — blacklisted and exhausted tools
-	// are excluded so the LLM never sees tools it can't use.
-	b.WriteString("All available tools:\n")
+	instruction.WriteString("All available tools:\n")
 	for _, ts := range availableTools {
-		fmt.Fprintf(&b, "  %s — %s\n", ts.Name, ts.Description)
+		fmt.Fprintf(&instruction, "  %s — %s\n", ts.Name, ts.Description)
 		var details []string
 		if len(ts.AcceptsArgs) > 0 {
 			details = append(details, fmt.Sprintf("args: %s", strings.Join(ts.AcceptsArgs, ", ")))
@@ -637,26 +547,174 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 			details = append(details, fmt.Sprintf("presets: %s", strings.Join(ts.Presets, ", ")))
 		}
 		if len(details) > 0 {
-			fmt.Fprintf(&b, "    [%s]\n", strings.Join(details, " | "))
+			fmt.Fprintf(&instruction, "    [%s]\n", strings.Join(details, " | "))
 		}
 	}
-	b.WriteString("\n")
+	instruction.WriteString("\n")
+	instruction.WriteString("Decide the single best next action given the situation above.\n")
+	instruction.WriteString("You may choose any tool from the list above — you are not limited to the suggested gap.\n")
+	instruction.WriteString("You MUST choose a tool from the list above. Do NOT invent or use tools not listed.\n")
+	instruction.WriteString("IMPORTANT RULES:\n")
+	instruction.WriteString("- Only use 'preset' OR 'flags', not both. Presets already include the right flags.\n")
+	instruction.WriteString("- Only pass args listed in the tool's [args: ...]. Do NOT mix flags between tools.\n")
+	instruction.WriteString("- The 'flags' arg passes raw CLI flags to the tool. Only use flags that the specific tool supports.\n")
+	instruction.WriteString("- Do NOT put nuclei flags (-tags, -severity, -type) on nmap, httpx, curl, or other tools.\n")
+	instruction.WriteString("- If unsure what flags a tool supports, use a preset instead.\n")
+	instruction.WriteString("- WORDLISTS: When using a preset, the wordlist is already included — do NOT also set 'wordlist'. Only set the 'wordlist' arg (e.g. 'content:quickhits') when using custom flags WITHOUT a preset.\n")
+	instruction.WriteString("Respond ONLY as JSON:\n")
+	instruction.WriteString(`{"tool": "<name>", "args": {"target": "<value>", "preset": "<preset_name>"}, "reason": "<one sentence>"}`)
+	instruction.WriteString("\n")
+	instruction.WriteString("Only include 'flags' in args if you need specific CLI flags beyond what a preset provides.\n")
 
-	// --- Instruction ---
-	b.WriteString("Decide the single best next action given the situation above.\n")
-	b.WriteString("You may choose any tool from the list above — you are not limited to the suggested gap.\n")
-	b.WriteString("You MUST choose a tool from the list above. Do NOT invent or use tools not listed.\n")
-	b.WriteString("IMPORTANT RULES:\n")
-	b.WriteString("- Only use 'preset' OR 'flags', not both. Presets already include the right flags.\n")
-	b.WriteString("- Only pass args listed in the tool's [args: ...]. Do NOT mix flags between tools.\n")
-	b.WriteString("- The 'flags' arg passes raw CLI flags to the tool. Only use flags that the specific tool supports.\n")
-	b.WriteString("- Do NOT put nuclei flags (-tags, -severity, -type) on nmap, httpx, curl, or other tools.\n")
-	b.WriteString("- If unsure what flags a tool supports, use a preset instead.\n")
-	b.WriteString("- WORDLISTS: When using a preset, the wordlist is already included — do NOT also set 'wordlist'. Only set the 'wordlist' arg (e.g. 'content:quickhits') when using custom flags WITHOUT a preset.\n")
-	b.WriteString("Respond ONLY as JSON:\n")
-	b.WriteString(`{"tool": "<name>", "args": {"target": "<value>", "preset": "<preset_name>"}, "reason": "<one sentence>"}`)
-	b.WriteString("\n")
-	b.WriteString("Only include 'flags' in args if you need specific CLI flags beyond what a preset provides.\n")
+	// ── Optional sections by priority ──────────────────────────────────
+
+	// High priority: recent runs, timeout warnings, stagnation, bad decisions.
+	var highPri strings.Builder
+	hasTimeouts := false
+	if len(ac.RecentRuns) > 0 {
+		highPri.WriteString("Recent tool runs (newest last):\n")
+		for _, r := range ac.RecentRuns {
+			switch {
+			case r.ExitCode == -1:
+				hasTimeouts = true
+				argsSummary := ""
+				if r.Args != "" {
+					argsSummary = fmt.Sprintf(" args=%s", r.Args)
+				}
+				fmt.Fprintf(&highPri, "  %s → TIMEOUT after %ds%s\n",
+					r.Tool, r.DurationMs/1000, argsSummary)
+			case r.ExitCode != 0:
+				fmt.Fprintf(&highPri, "  %s → %d findings (exit=%d)\n", r.Tool, r.Findings, r.ExitCode)
+			default:
+				fmt.Fprintf(&highPri, "  %s → %d findings (%s)\n", r.Tool, r.Findings, "ok")
+			}
+		}
+		highPri.WriteString("\n")
+		if hasTimeouts {
+			highPri.WriteString("⚠ TIMEOUT DETECTED: A tool timed out with the arguments shown above.\n")
+			highPri.WriteString("DO NOT repeat the same tool with the same scope/preset. Instead:\n")
+			highPri.WriteString("  - Use a faster preset (e.g. 'quick' instead of 'pentest')\n")
+			highPri.WriteString("  - Reduce the target scope (scan a single host, not a /24)\n")
+			highPri.WriteString("  - Pick a different tool entirely\n\n")
+		}
+	}
+	if ac.Stagnation {
+		fmt.Fprintf(&highPri, "⚠ STAGNATION: last %d runs found nothing new. Change approach.\n\n", ac.StagnationRun)
+	}
+	if ac.YieldSummary != "" {
+		fmt.Fprintf(&highPri, "%s\n\n", ac.YieldSummary)
+	}
+	if len(ac.BadDecisions) > 0 {
+		highPri.WriteString("IMPORTANT — Previous tool selection errors in this session (DO NOT repeat):\n")
+		for _, bd := range ac.BadDecisions {
+			fmt.Fprintf(&highPri, "  - Tried %s on %s: REJECTED because %s\n", bd.Tool, bd.Target, bd.Reason)
+		}
+		highPri.WriteString("\n")
+	}
+
+	// Medium priority: recon tree.
+	var medPri strings.Builder
+	if ac.ReconTreeSummary != "" {
+		medPri.WriteString("Attack surface tree (✓=probed, ○=not yet probed):\n")
+		medPri.WriteString(ac.ReconTreeSummary)
+		medPri.WriteString("\n")
+	}
+
+	// Low priority: cross-session intelligence, tool metrics, reflections.
+	var lowPri strings.Builder
+	if len(ac.PreviousSessions) > 0 {
+		lowPri.WriteString("Previous sessions for this target:\n")
+		for _, ps := range ac.PreviousSessions {
+			fmt.Fprintf(&lowPri, "  %s (%s, %d iters, %d findings, %s)\n",
+				ps.Mode, ps.Status, ps.Iterations, ps.Findings, ps.Age)
+		}
+		lowPri.WriteString("\n")
+	}
+	if len(ac.HistoricalCounts) > 0 {
+		lowPri.WriteString("Best historical findings (from prior sessions):\n")
+		for _, t := range sortedKeys(ac.HistoricalCounts) {
+			fmt.Fprintf(&lowPri, "  %s: %d\n", t, ac.HistoricalCounts[t])
+		}
+		lowPri.WriteString("Build on these — don't re-discover what's already known.\n\n")
+	}
+	if len(ac.ToolMetrics) > 0 {
+		lowPri.WriteString("Tool effectiveness (historical):\n")
+		for _, tm := range ac.ToolMetrics {
+			timeoutNote := ""
+			if tm.Timeouts > 0 {
+				timeoutNote = fmt.Sprintf(", %d timeouts", tm.Timeouts)
+			}
+			fmt.Fprintf(&lowPri, "  %s: %d runs, %.0f%% success, avg %.1f findings%s\n",
+				tm.Tool, tm.Runs, tm.SuccessRate*100, tm.AvgYield, timeoutNote)
+		}
+		lowPri.WriteString("\n")
+	}
+	if len(ac.RecentReflections) > 0 {
+		lowPri.WriteString("Recent lessons learned:\n")
+		for _, r := range ac.RecentReflections {
+			if len(r.Issues) > 0 {
+				fmt.Fprintf(&lowPri, "  %s (score %.1f): %s\n", r.Tool, r.QualityScore, strings.Join(r.Issues, "; "))
+			}
+			if len(r.Suggestions) > 0 {
+				fmt.Fprintf(&lowPri, "    → %s\n", strings.Join(r.Suggestions, "; "))
+			}
+		}
+		lowPri.WriteString("\n")
+	}
+
+	// ── Budget-aware assembly ──────────────────────────────────────────
+	// Required sections are always included. Remaining budget is allocated
+	// to optional sections in priority order: high → medium → low. Each
+	// tier is truncated or omitted when the budget is exhausted.
+
+	requiredLen := situation.Len() + findings.Len() + instruction.Len()
+	remaining := promptCharBudget - requiredLen
+	if remaining < 0 {
+		remaining = 0
+	}
+
+	// High priority — truncate only if extremely tight.
+	highStr := highPri.String()
+	if len(highStr) > remaining {
+		highStr = truncateSection(highStr, remaining)
+	}
+	remaining -= len(highStr)
+	if remaining < 0 {
+		remaining = 0
+	}
+
+	// Medium priority — recon tree capped at 2K chars or remaining budget.
+	const reconTreeCap = 2000
+	medStr := medPri.String()
+	medCap := reconTreeCap
+	if remaining < medCap {
+		medCap = remaining
+	}
+	if len(medStr) > medCap {
+		medStr = truncateSection(medStr, medCap)
+	}
+	remaining -= len(medStr)
+	if remaining < 0 {
+		remaining = 0
+	}
+
+	// Low priority — fill remaining budget.
+	lowStr := lowPri.String()
+	if remaining == 0 {
+		lowStr = ""
+	} else if len(lowStr) > remaining {
+		lowStr = truncateSection(lowStr, remaining)
+	}
+
+	// Final assembly.
+	var b strings.Builder
+	b.Grow(requiredLen + len(highStr) + len(medStr) + len(lowStr))
+	b.WriteString(situation.String())
+	b.WriteString(findings.String())
+	b.WriteString(highStr)
+	b.WriteString(medStr)
+	b.WriteString(lowStr)
+	b.WriteString(instruction.String())
 
 	return b.String()
 }

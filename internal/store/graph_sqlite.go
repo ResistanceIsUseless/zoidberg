@@ -174,13 +174,62 @@ func (se *sqliteEntityStore) UpsertEntity(sessionID string, entity *GraphEntity)
 }
 
 func (se *sqliteEntityStore) UpsertEntities(sessionID string, entities []GraphEntity) ([]string, error) {
-	ids := make([]string, len(entities))
-	for i, ge := range entities {
-		id, err := se.UpsertEntity(sessionID, &ge)
+	if len(entities) == 0 {
+		return nil, nil
+	}
+	// Single entity — skip transaction overhead.
+	if len(entities) == 1 {
+		id, err := se.UpsertEntity(sessionID, &entities[0])
 		if err != nil {
-			return nil, fmt.Errorf("upsert entity %d (%s:%s): %w", i, ge.EntityType, ge.Value, err)
+			return nil, fmt.Errorf("upsert entity 0 (%s:%s): %w", entities[0].EntityType, entities[0].Value, err)
 		}
-		ids[i] = id
+		return []string{id}, nil
+	}
+	// Batch path: convert GraphEntity slice to Entity slice, then use
+	// CreateEntities which runs inside a single transaction with prepared
+	// statements (fixes N+1 issue).
+	batch := make([]Entity, len(entities))
+	for i, ge := range entities {
+		var metadata string
+		if ge.Attrs != nil {
+			if data, err := json.Marshal(ge.Attrs); err == nil {
+				metadata = string(data)
+			}
+		}
+		status := ge.Status
+		if status == "" {
+			status = "discovered"
+		}
+		confidence := ge.Confidence
+		if confidence == "" {
+			confidence = "medium"
+		}
+		var parentID *int64
+		if ge.ParentID != "" {
+			if pid, err := strconv.ParseInt(ge.ParentID, 10, 64); err == nil {
+				parentID = &pid
+			}
+		}
+		batch[i] = Entity{
+			SessionID:  sessionID,
+			EntityType: ge.EntityType,
+			Value:      ge.Value,
+			ParentID:   parentID,
+			SourceTool: ge.SourceTool,
+			Confidence: confidence,
+			Severity:   ge.Severity,
+			Metadata:   metadata,
+			Status:     EntityStatus(status),
+		}
+	}
+
+	int64IDs, err := se.s.CreateEntities(batch)
+	if err != nil {
+		return nil, fmt.Errorf("batch upsert entities: %w", err)
+	}
+	ids := make([]string, len(int64IDs))
+	for i, id := range int64IDs {
+		ids[i] = strconv.FormatInt(id, 10)
 	}
 	return ids, nil
 }

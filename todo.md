@@ -729,7 +729,7 @@ NEO4J_URI=bolt://localhost:7687 go test ./internal/store/ -run TestNeo4j -v -tim
 - [x] **H6: Unclassified errors bypass disable** — `client.go:316`: classify 403/Forbidden as auth, TLS/EOF as transient, catch-all 4xx (excl 400/401/403/429) as transient
 - [x] **H7: Cost uses req.Model not resp.Model** — `anthropic.go:241`, `openai.go:196`: use response model for costing
 - [x] **H8: Taxonomy gaps** — `taxonomy.go:15-42`: add `tls_endpoint` to canonical EntityTypes and EntityTypeSections
-- [ ] **H9: N+1 UpsertEntities** — `graph_sqlite.go:176`: batch with prepared statements in transaction (deferred — larger refactor)
+- [x] **H9: N+1 UpsertEntities** — `graph_sqlite.go:176`: refactored `UpsertEntities` to convert GraphEntity→Entity in bulk, then call `CreateEntities` (tx + prepared stmts). Single-entity path still uses `UpsertEntity` directly.
 - [x] ~~**H10: Dual-write defaults mismatch**~~ — NOT A BUG: `SaveFindings` and `CreateEntity` are different entry points with intentionally different defaults
 - [x] **H11: RunWithStdin skips GOPATH/bin** — `runner.go:601`: now uses `resolveBinary()` matching `Run()` pattern
 - [x] **H12: safeEnvKeys append mutation** — `runner.go:121`: force copy with `append([]string{}, safeEnvKeys...)`
@@ -740,17 +740,17 @@ NEO4J_URI=bolt://localhost:7687 go test ./internal/store/ -run TestNeo4j -v -tim
 
 #### MEDIUM — Refactoring opportunities
 
-- [ ] Extract 3 execution paths from `Agent.Run()` (870+ lines) into separate methods
+- [x] Extract 3 execution paths from `Agent.Run()` (870+ lines) into separate methods — Run() reduced from ~940 → 213 lines. Created `agent_paths.go` (862 lines) with `runPlanIteration()`, `runEnrichmentIteration()`, `runPipelineIteration()`, `runGapIteration()`, `tryConcurrentExecution()`, `reflectOnPlanStepResult()`, `handleEnrichmentResult()`. Uses `loopAction` return convention (loopContinue/loopReturn/loopFallthrough).
 - [x] Extract triplicated LLM backoff into `handleLLMFailure()` helper
 - [x] Make `concurrent.go:executeSingleTool` use `executeToolWithRetry` and run intelligence layers
 - [x] Close event channels after `Run()` returns — Agent (defer close) + Coordinator (internalWG + defer close, race-safe)
 - [x] Fix `looksLikeIP` to use `net.ParseIP` — `agent.go:2241`
 - [x] Cache `PatternScanner` in SubAgent struct instead of re-calling `GetPatternScanner` each turn
-- [ ] Add token budget enforcement to prompt construction in `context.go`
+- [x] Add token budget enforcement to prompt construction in `context.go` — FormatToolSelect() refactored to section-based assembly with priority tiers (required/high/medium/low) and 12K char soft budget
 - [ ] Batch Neo4j `RecallRelatedEntities` and `FindEnrichmentGaps` (N+1 → UNWIND)
 - [x] Fix `recontree.go:517` JSON injection (use `json.Marshal`)
 - [x] Remove dead code: `toolsForHostAgent` (replaced by entityDrivenTools), `lobsterFrames` (lobsterCycle still used). NOTE: `isAuthError` is NOT dead — used by `health_test.go`
-- [ ] Deduplicate `Run()`/`RunWithStdin()` (~170 lines shared) into `runInternal()`
+- [x] Deduplicate `Run()`/`RunWithStdin()` (~170 lines shared) into `runInternal()` — f51f27c, net -140 lines
 
 ### Nuclei Not Running — Fixed (Apr 2026)
 
@@ -793,8 +793,9 @@ Report redesign v2 was committed in a prior session. The cleanup batch (1209abd)
 
 #### Tests — Highest-value additions
 
-- [ ] `runner_test.go` — template substitution, env filtering, command construction (prevents malformed commands)
+- [x] `runner_test.go` — 44 tests: template substitution, env filtering, command construction, shellSplit, extractBinary, resolvePreset, buildSafeEnv, resolveBinary, maybeDecompress, stripFlagAndValue, Run/RunWithStdin integration (f51f27c)
 - [ ] `client_test.go` — Router.Complete() fallback chain with mock HTTP (prevents silent LLM failures)
 - [ ] `agent_test.go` — Run() loop with mock LLM + runner (requires DI refactor)
-- [ ] `guardrails_test.go` — scope enforcement (critical for security tool)
-- [ ] Fix existing: `neo4jTestCounter` non-atomic, `os.Setenv` → `t.Setenv`, `time.Sleep` → clock interface
+- [x] `guardrails_test.go` — 32 tests: scope enforcement (CIDR, glob, precedence), CheckDecision, defaultGuardrails (destructive/secret/aggressive), ApplyGuardrails (block/warn/log) (f51f27c)
+- [x] Fix existing: `neo4jTestCounter` non-atomic → `atomic.Int64` (f51f27c)
+- [ ] Fix existing: `os.Setenv` → `t.Setenv`, `time.Sleep` → clock interface
