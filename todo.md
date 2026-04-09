@@ -747,7 +747,7 @@ NEO4J_URI=bolt://localhost:7687 go test ./internal/store/ -run TestNeo4j -v -tim
 - [x] Fix `looksLikeIP` to use `net.ParseIP` — `agent.go:2241`
 - [x] Cache `PatternScanner` in SubAgent struct instead of re-calling `GetPatternScanner` each turn
 - [x] Add token budget enforcement to prompt construction in `context.go` — FormatToolSelect() refactored to section-based assembly with priority tiers (required/high/medium/low) and 12K char soft budget
-- [ ] Batch Neo4j `RecallRelatedEntities` and `FindEnrichmentGaps` (N+1 → UNWIND)
+- [x] Batch Neo4j `RecallRelatedEntities` and `FindEnrichmentGaps` (N+1 → UNWIND) — recallRelatedFallback: N queries → 1 query with `entity_type IN $types`; FindEnrichmentGaps: N queries (per pair) → M queries (per entity type) with UNWIND over techniques
 - [x] Fix `recontree.go:517` JSON injection (use `json.Marshal`)
 - [x] Remove dead code: `toolsForHostAgent` (replaced by entityDrivenTools), `lobsterFrames` (lobsterCycle still used). NOTE: `isAuthError` is NOT dead — used by `health_test.go`
 - [x] Deduplicate `Run()`/`RunWithStdin()` (~170 lines shared) into `runInternal()` — f51f27c, net -140 lines
@@ -798,4 +798,4 @@ Report redesign v2 was committed in a prior session. The cleanup batch (1209abd)
 - [ ] `agent_test.go` — Run() loop with mock LLM + runner (requires DI refactor)
 - [x] `guardrails_test.go` — 32 tests: scope enforcement (CIDR, glob, precedence), CheckDecision, defaultGuardrails (destructive/secret/aggressive), ApplyGuardrails (block/warn/log) (f51f27c)
 - [x] Fix existing: `neo4jTestCounter` non-atomic → `atomic.Int64` (f51f27c)
-- [ ] Fix existing: `os.Setenv` → `t.Setenv`, `time.Sleep` → clock interface
+- [x] Fix existing: `os.Setenv` → `t.Setenv`, `time.Sleep` → clock interface — SKIP: no os.Setenv found in tests; time.Sleep usages (recovery_test 5ms TTL, task_registry_test 1ms ordering) are tiny/pragmatic, not worth clock abstraction

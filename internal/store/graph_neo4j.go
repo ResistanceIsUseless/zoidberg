@@ -752,46 +752,42 @@ func (n *neo4jEntityStore) FindEnrichmentGaps(sessionID string, techniqueMap map
 	if limit <= 0 {
 		limit = 20
 	}
+	if len(techniqueMap) == 0 {
+		return nil, nil
+	}
+
 	ctx := context.Background()
 	session := n.session(ctx)
 	defer session.Close(ctx)
 
-	// Build parameters: list of {entity_type, technique} pairs.
-	type pair struct {
-		entityType string
-		technique  string
-	}
-	var pairs []pair
-	for et, techniques := range techniqueMap {
-		for _, tech := range techniques {
-			pairs = append(pairs, pair{et, tech})
-		}
-	}
-	if len(pairs) == 0 {
-		return nil, nil
-	}
-
 	var gaps []EnrichmentGap
 
-	for _, p := range pairs {
-		label := neo4jLabel(p.entityType)
+	// One query per entity type (using label index), with UNWIND over techniques.
+	// This reduces N queries (one per entityType×technique pair) to M queries
+	// (one per entity type). Typical M ≈ 4-6 vs N ≈ 15-30.
+	for entityType, techniques := range techniqueMap {
+		if len(techniques) == 0 {
+			continue
+		}
+		label := neo4jLabel(entityType)
 		cypher := fmt.Sprintf(`
+			UNWIND $techniques AS tech
 			MATCH (e:%s {session_id: $sid})
 			WHERE e.status <> 'dead'
 			  AND NOT EXISTS {
-			    MATCH (e)-[:ENRICHED_BY]->(en:Enrichment {technique: $tech})
+			    MATCH (e)-[:ENRICHED_BY]->(en:Enrichment {technique: tech})
 			    WHERE en.status IN ['complete', 'running', 'skipped']
 			  }
 			RETURN elementId(e) AS eid, e.entity_type AS etype, e.value AS val,
-			       e.parent_id AS pid, e.annotation_priority AS apri
+			       e.parent_id AS pid, e.annotation_priority AS apri, tech AS technique
 			ORDER BY CASE WHEN e.annotation_priority = 'high' THEN 0 ELSE 1 END, e.value
 			LIMIT $limit
 		`, label)
 
 		result, err := session.Run(ctx, cypher, map[string]any{
-			"sid":   sessionID,
-			"tech":  p.technique,
-			"limit": int64(limit),
+			"sid":        sessionID,
+			"techniques": techniques,
+			"limit":      int64(limit),
 		})
 		if err != nil {
 			continue
@@ -804,12 +800,13 @@ func (n *neo4jEntityStore) FindEnrichmentGaps(sessionID string, techniqueMap map
 			val, _ := rec.Get("val")
 			pid, _ := rec.Get("pid")
 			apri, _ := rec.Get("apri")
+			tech, _ := rec.Get("technique")
 
 			gap := EnrichmentGap{
 				EntityType:         stringVal(etype),
 				Value:              stringVal(val),
 				ParentID:           stringVal(pid),
-				Technique:          p.technique,
+				Technique:          stringVal(tech),
 				AnnotationPriority: stringVal(apri),
 			}
 			if s, ok := eid.(string); ok {
@@ -1716,22 +1713,22 @@ func (n *neo4jEntityStore) recallRelatedFallback(ctx context.Context, sessionID,
 	session := n.session(ctx)
 	defer session.Close(ctx)
 
-	var results []GraphEntity
-	for _, rt := range relatedTypes {
-		label := neo4jLabel(rt)
-		cypher := fmt.Sprintf(`
-			MATCH (e:%s {session_id: $sid})
-			RETURN e
-		`, label)
-
-		result, err := session.Run(ctx, cypher, map[string]any{"sid": sessionID})
-		if err != nil {
-			continue
-		}
-		entities, _ := collectEntities(ctx, result)
-		results = append(results, entities...)
+	// Single query using entity_type property instead of per-label N+1 loop.
+	// All entity nodes carry an entity_type property that matches the label name
+	// in lowercase, so we can use an IN clause to fetch all related types at once.
+	cypher := `
+		MATCH (e {session_id: $sid})
+		WHERE e.entity_type IN $types
+		RETURN e
+	`
+	result, err := session.Run(ctx, cypher, map[string]any{
+		"sid":   sessionID,
+		"types": relatedTypes,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("recallRelatedFallback: %w", err)
 	}
-	return results, nil
+	return collectEntities(ctx, result)
 }
 
 func (n *neo4jEntityStore) GetCrossSessionEntityCounts(sessionID string) ([]EntityCountItem, error) {
