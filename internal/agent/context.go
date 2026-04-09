@@ -345,57 +345,10 @@ func (cb *ContextBuilder) Build(session *store.Session) (*AgentContext, error) {
 	return ctx, nil
 }
 
-// modeStrategy returns a detailed strategy hint for the current mode.
-func modeStrategy(mode string) string {
-	switch mode {
-	case "pentest":
-		return `MODE: pentest
-GOAL: Demonstrate real access. Enumeration alone is not success.
-- Every open port is an attack vector — enumerate services, find CVEs, attempt exploitation
-- Chain findings: service version → known vuln → credential spray → access verification
-- When creds are found, use them immediately on related services
-- Use vuln/pentest/full presets — never quick/standard
-- Pivot: if one path stalls, try another (web → SSH, SMB → RCE, SNMP → creds)
-- Stop only when you have demonstrated access OR exhausted all viable paths`
-	case "bounty":
-		return `MODE: bounty
-GOAL: Find exploitable, high-impact vulnerabilities with proof-of-concept.
-- Breadth first: full subdomain + endpoint enumeration before going deep on any single target
-- Then depth: injection (SQLi, XSS, SSTI, SSRF, XXE), auth bypass, IDOR, sensitive exposure
-- Every finding must be validated — theoretical vulns don't pay out
-- Focus on high/critical severity, not informational
-- Chain: subdomain → live hosts → endpoint crawl → targeted vuln scan → PoC`
-	case "ctf":
-		return `MODE: ctf
-GOAL: Solve the challenge. The answer is usually hidden, not scanned.
-- THINK FIRST: what type of challenge is this? Web? Crypto? Forensics? Enumeration?
-- For web CTFs: read page source, check comments, headers, cookies, robots.txt first
-- Look for: hidden fields, commented-out code, backup files (.bak/.old/~), /source, /.git
-- Try auth bypasses before brute force: SQLi, empty creds, admin/admin, cookie manipulation
-- Use ffuf with CTF-specific wordlists, not corporate infra wordlists
-- Each level/flag unlocks the next — record credentials and use them on next level URLs
-- Do NOT run broad passive scans — go direct, be creative, think laterally`
-	default:
-		return `MODE: recon
-GOAL: Comprehensive attack surface mapping — expand and discover everything.
-PIPELINE (cyclical — each stage can feed back into earlier stages):
-  1. SEED: Passive subdomain enumeration, OSINT, cert transparency, breach data
-  2. SUBDOMAIN: Active resolution, permutation brute-force, wildcard detection, takeover checks
-  3. IP/HOST: Port scanning, service detection, reverse DNS (PTR records → new subdomains)
-  4. SERVICE: Version fingerprinting, CVE matching, default credential checks
-  5. TLS: Certificate parsing, SAN extraction (→ new subdomains), cipher audit
-  6. WEB RECON: HTTP probing, crawling, JS analysis, tech fingerprinting, param discovery
-  7. WEB VULN: Template scanning, header/cookie audit, injection probes
-  8. CLOUD/SUPPLY: Bucket discovery, repo scanning, dependency analysis
-STRATEGY:
-- Breadth over depth: enumerate all subdomains, all ports, all endpoints before drilling deep
-- Follow backward edges: PTR records, TLS SANs, JS-referenced hosts, redirect targets all
-  feed NEW hostnames back to subdomain resolution — process them
-- Passive tools first (subfinder, waybackurls, cert transparency), then active (nmap, httpx, nuclei)
-- Use standard/full presets — cover all targets before deep scanning any one
-- Stop when all entity types in the pipeline have adequate coverage and no new backward edges are producing assets`
-	}
-}
+// Mode strategy text previously lived in modeStrategy() as a hardcoded switch.
+// It is now provided by per-mode prompt overlays in prompts/{mode}/tool_select.md,
+// loaded via the overlay-aware loadPrompt(). The mode label is still shown in
+// the user prompt via the "Mode: %s" line above.
 
 // quickModeDirective returns the quick/triage mode prompt injection text.
 // Quick mode uses more powerful models and follows the same pipeline stages
@@ -507,8 +460,8 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 	}
 	b.WriteString("\n")
 
-	// --- Mode strategy ---
-	fmt.Fprintf(&b, "%s\n\n", modeStrategy(ac.Mode))
+	// Mode strategy is now provided by per-mode prompt overlays in
+	// prompts/{mode}/tool_select.md, loaded via loadPrompt().
 
 	// --- Quick mode directive (overrides mode-specific depth guidance) ---
 	if ac.Quick {

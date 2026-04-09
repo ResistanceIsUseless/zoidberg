@@ -224,6 +224,7 @@ type Agent struct {
 	failTracker  *failureTracker
 	yieldTracker *yieldTracker
 	promptsDir   string     // directory containing prompt templates
+	sessionMode  string     // current session mode (recon, bounty, pentest, ctf, code_review)
 	Events       chan Event // Buffered channel for UI consumers
 
 	// Cost tracking: last known cumulative cost for computing per-run deltas.
@@ -325,9 +326,21 @@ func (a *Agent) SetGapHeuristic(gh *GapHeuristic) {
 	a.gapHeuristic = gh
 }
 
-// loadPrompt reads a prompt template from disk, falling back to a
-// hardcoded default if the file is missing or unreadable.
+// loadPrompt reads a prompt template from disk with per-mode overlay support.
+// Lookup order: prompts/{mode}/{filename} → prompts/{filename} → fallback.
+// This allows per-objective prompt customization while keeping shared defaults.
 func (a *Agent) loadPrompt(filename, fallback string) string {
+	// Try mode-specific override first.
+	if a.sessionMode != "" {
+		modePath := filepath.Join(a.promptsDir, a.sessionMode, filename)
+		if data, err := os.ReadFile(modePath); err == nil {
+			if content := strings.TrimSpace(string(data)); content != "" {
+				return content
+			}
+		}
+	}
+
+	// Fall back to base prompt.
 	path := filepath.Join(a.promptsDir, filename)
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -354,6 +367,9 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 	if a.writer != nil {
 		a.writer.SetSessionTarget(session.Target)
 	}
+
+	// Set session mode for per-mode prompt overlay lookup.
+	a.sessionMode = session.Mode
 
 	// Register LLM call logging hook — persists every API call to llm_calls table.
 	a.router.SetCallHook(func(rec llm.LLMCallRecord) {

@@ -1,11 +1,12 @@
-# Full Reconnaissance Objective
-# Default objective: covers all pipeline stages with all available tools.
-# Use this for comprehensive attack surface mapping.
+# Reconnaissance Objective
+# Comprehensive, non-intrusive attack surface mapping.
+# Covers all pipeline stages with all available tools.
+# Safe for external targets — no active exploitation, no freeform commands.
 
 id: recon
-name: Full Reconnaissance
+name: Reconnaissance
 
-# All pipeline stages in execution order.
+# All pipeline stages — full graph traversal including cyclical back-edges.
 pipeline_stages:
   - seed
   - subdomain
@@ -18,14 +19,17 @@ pipeline_stages:
   - triage
 
 scope:
-  in_scope_domains: []    # populate per engagement
+  in_scope_domains: []        # populate per engagement
   in_scope_asn: []
   out_of_scope_patterns: []
 
-# Wildcard: allow all tools with manifests.
-allowed_tools: "*"
+# All tools with manifests. Exclude active exploitation tools.
+allowed_tools:
+  - "*"
+  - "!sqlmap"
+  - "!zap"
 
-# Safety settings.
+# Safety: no active exploitation, no freeform shell commands.
 intrusive: false
 llm_freeform_commands: false
 
@@ -34,6 +38,6 @@ finding_sink:
   min_severity: info
 
 stopping_conditions:
-  max_iterations: 5
-  max_cost_usd: 10.00
+  max_iterations: 8
+  max_cost_usd: 15.00
   stagnation_threshold: 3

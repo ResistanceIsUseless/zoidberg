@@ -124,9 +124,10 @@ type reportSection struct {
 
 // ReportGenerator assembles and renders security reports.
 type ReportGenerator struct {
-	store      *store.Store
-	router     *llm.Router // nil = skip LLM-powered sections
-	promptsDir string
+	store       *store.Store
+	router      *llm.Router // nil = skip LLM-powered sections
+	promptsDir  string
+	sessionMode string // set during Generate() for per-mode prompt overlay
 }
 
 // NewReportGenerator creates a report generator.
@@ -262,6 +263,11 @@ func (rg *ReportGenerator) Generate(ctx context.Context, sessionID string, opts 
 	data, err := rg.assembleData(ctx, sessionID)
 	if err != nil {
 		return "", err
+	}
+
+	// Set session mode for per-mode prompt overlay lookup.
+	if data.Session != nil {
+		rg.sessionMode = data.Session.Mode
 	}
 
 	// Create the output directory if it doesn't exist.
@@ -3051,6 +3057,18 @@ func (rg *ReportGenerator) loadPrompt(filename, fallback string) string {
 	if rg.promptsDir == "" {
 		return fallback
 	}
+
+	// Try mode-specific override first.
+	if rg.sessionMode != "" {
+		modePath := filepath.Join(rg.promptsDir, rg.sessionMode, filename)
+		if data, err := os.ReadFile(modePath); err == nil {
+			if content := strings.TrimSpace(string(data)); content != "" {
+				return content
+			}
+		}
+	}
+
+	// Fall back to base prompt.
 	path := filepath.Join(rg.promptsDir, filename)
 	data, err := os.ReadFile(path)
 	if err != nil {

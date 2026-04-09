@@ -495,27 +495,9 @@ BACKWARD EDGES (cycles that feed new assets to earlier stages):
 
 `)
 
-	// Add mode-specific planning guidance.
-	switch session.Mode {
-	case "recon":
-		sb.WriteString(`MODE GUIDANCE (recon): Plan for COMPREHENSIVE coverage.
-- Include all pipeline stages. Breadth before depth.
-- Ensure backward edges are processed (TLS SAN → subdomain resolution, PTR → subdomain).
-- Use standard/full presets — cover all targets.
-`)
-	case "bounty":
-		sb.WriteString(`MODE GUIDANCE (bounty): Plan for HIGH-IMPACT vulnerability discovery.
-- Full subdomain + endpoint enumeration first.
-- Then focused vulnerability scanning on interesting targets.
-- Every finding must be validated — theoretical vulns don't pay out.
-`)
-	case "pentest":
-		sb.WriteString(`MODE GUIDANCE (pentest): Plan for DEMONSTRATED ACCESS.
-- Enumeration supports exploitation — don't stop at discovery.
-- Chain: version → CVE → exploit → access verification.
-- Include credential checking and default auth probes.
-`)
-	}
+	// Mode-specific planning guidance is now provided by per-mode prompt
+	// overlays in prompts/{mode}/plan.md, loaded as the system prompt via
+	// the overlay-aware loadPrompt(). No hardcoded switch needed here.
 
 	sb.WriteString(`
 - For domain targets: follow pipeline stages 1→2→3→4→5→6→7 in order.

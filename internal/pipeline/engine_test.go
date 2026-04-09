@@ -228,8 +228,8 @@ func TestDefaultObjective(t *testing.T) {
 	if !obj.HasStage("triage") {
 		t.Error("default should include triage stage")
 	}
-	if obj.StoppingConditions.MaxIterations != 5 {
-		t.Errorf("default max iterations: got %d, want 5", obj.StoppingConditions.MaxIterations)
+	if obj.StoppingConditions.MaxIterations != 8 {
+		t.Errorf("default max iterations: got %d, want 8", obj.StoppingConditions.MaxIterations)
 	}
 }
 

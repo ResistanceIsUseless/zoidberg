@@ -150,14 +150,18 @@ func LoadObjective(path string) (*Objective, error) {
 func DefaultObjective() *Objective {
 	return &Objective{
 		ID:   "recon",
-		Name: "Full Reconnaissance",
+		Name: "Reconnaissance",
 		PipelineStages: []string{
 			"seed", "subdomain", "ip_host", "service",
-			"tls", "web_recon", "web_vuln", "triage",
+			"tls", "web_recon", "web_vuln", "cloud_supply_chain", "triage",
 		},
-		AllowedTools: &AllowedTools{Wildcard: true},
+		AllowedTools: &AllowedTools{
+			Wildcard: true,
+			Exclude:  []string{"sqlmap", "zap"},
+		},
 		StoppingConditions: StoppingConditions{
-			MaxIterations:       5,
+			MaxIterations:       8,
+			MaxCostUSD:          15.0,
 			StagnationThreshold: 3,
 		},
 	}

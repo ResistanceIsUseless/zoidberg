@@ -1,0 +1,36 @@
+# Code Review Objective
+# Source code and supply chain security audit.
+# No network scanning — focuses on repositories, dependencies, and secrets.
+# Useful for: pre-release audits, dependency monitoring, secret leak detection.
+
+id: code-review
+name: Code Review
+
+# Only supply chain and triage stages — no network enumeration.
+pipeline_stages:
+  - cloud_supply_chain
+  - triage
+
+scope:
+  in_scope_domains: []        # populate with org domains for repo discovery
+  in_scope_asn: []
+  out_of_scope_patterns: []
+
+# Source-analysis tools only.
+allowed_tools:
+  - semgrep
+  - trufflehog
+  - pip-audit
+  - reposentry
+
+intrusive: false
+llm_freeform_commands: false
+
+finding_sink:
+  type: stdout
+  min_severity: low
+
+stopping_conditions:
+  max_iterations: 5
+  max_cost_usd: 5.00
+  stagnation_threshold: 2
