@@ -1,0 +1,45 @@
+# CTF Challenge Objective
+# Designed for Capture The Flag competitions.
+# Minimal pipeline — focus on web recon and vulnerability exploitation.
+# Creative, lateral-thinking approach; no broad passive scanning.
+
+id: ctf
+name: CTF Challenge
+
+# Minimal pipeline — skip broad enumeration, go straight to web analysis and exploitation.
+pipeline_stages:
+  - web_recon
+  - web_vuln
+  - triage
+
+scope:
+  in_scope_domains: []        # populate with challenge target(s)
+  in_scope_asn: []
+  out_of_scope_patterns: []
+
+# Curated tool list for CTF: web analysis, fuzzing, manual probing.
+allowed_tools:
+  - httpx
+  - ffuf
+  - nuclei
+  - curl
+  - webscope
+  - jsrecon
+  - katana
+  - feroxbuster
+  - gobuster
+  - nikto
+
+# Intrusive: injection testing, auth bypass, custom commands all permitted.
+# Freeform: essential for CTF — LLM may need to craft creative probes.
+intrusive: true
+llm_freeform_commands: true
+
+finding_sink:
+  type: stdout
+  min_severity: info
+
+stopping_conditions:
+  max_iterations: 10
+  max_cost_usd: 10.00
+  stagnation_threshold: 3

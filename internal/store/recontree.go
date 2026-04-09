@@ -514,7 +514,8 @@ func (s *Store) ingestService(sessionID, serviceVal, sourceTool, metadata string
 		portNode = s.findNodeByTypePrefix(sessionID, "port", port+"/")
 	}
 
-	meta := fmt.Sprintf(`{"name":"%s"}`, serviceName)
+	metaBytes, _ := json.Marshal(map[string]string{"name": serviceName})
+	meta := string(metaBytes)
 	if metadata != "" && metadata != "{}" {
 		meta = metadata
 	}

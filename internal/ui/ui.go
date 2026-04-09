@@ -1334,15 +1334,6 @@ func countNodeTypes(node *TreeNode, counts map[string]int) {
 // ── Lobster spinner ────────────────────────────────────────────────────────
 // An animated lobster that walks across the terminal during tool execution.
 
-var lobsterFrames = []string{
-	BannerStyle.Render("(\\/) (o.o)"),
-	BannerStyle.Render("(\\/) (o.o) ."),
-	BannerStyle.Render("(\\/) (o.o) .."),
-	BannerStyle.Render("(\\/) (o.o) ..."),
-	BannerStyle.Render("(\\/) (o.o) .."),
-	BannerStyle.Render("(\\/) (o.o) ."),
-}
-
 // preRendered lobster cycle frames — avoids re-rendering on every tick.
 var lobsterCycle = []string{
 	"(\\/) (o.o)",

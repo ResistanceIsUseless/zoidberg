@@ -211,10 +211,24 @@ func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
 	})
 	defer c.router.SetCallHook(nil)
 
+	// Close the events channel when Run() returns so consumers using
+	// `for ev := range Events` exit cleanly. We track the internal
+	// goroutines (monitorFindings, pipeEvents) with internalWG to
+	// guarantee they've stopped writing before we close.
+	var internalWG sync.WaitGroup
+	defer func() {
+		internalWG.Wait()
+		close(c.Events)
+	}()
+
 	// Start findings monitor goroutine.
 	monitorCtx, monitorCancel := context.WithCancel(ctx)
 	defer monitorCancel()
-	go c.monitorFindings(monitorCtx)
+	internalWG.Add(1)
+	go func() {
+		defer internalWG.Done()
+		c.monitorFindings(monitorCtx)
+	}()
 
 	// Register main agent as a task.
 	mainTaskID := c.taskRegistry.TaskCreate("main")
@@ -232,7 +246,11 @@ func (c *Coordinator) Run(ctx context.Context, sessionID string) error {
 	// even if the parent ctx is not cancelled (normal completion path).
 	pipeCtx, pipeCancel := context.WithCancel(ctx)
 	defer pipeCancel()
-	go c.pipeEvents(pipeCtx, mainAgent.Events)
+	internalWG.Add(1)
+	go func() {
+		defer internalWG.Done()
+		c.pipeEvents(pipeCtx, mainAgent.Events)
+	}()
 
 	// The main agent's Run() drives the primary loop.
 	// When subagents are enabled, we run iterations manually and check for

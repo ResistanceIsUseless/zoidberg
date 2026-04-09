@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -396,6 +397,11 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 
 	maxIter := a.config.Agent.MaxIterations
 	evalInterval := a.config.Agent.SmartEvalInterval
+
+	// Close the events channel when Run() returns so consumers using
+	// `for ev := range Events` exit cleanly. This is the first defer
+	// so it runs last — after all other cleanup defers that may emit events.
+	defer close(a.Events)
 
 	// Persist session cost and volatile memory to DB on every exit path.
 	defer a.persistSessionCost(sessionID)
@@ -2235,18 +2241,9 @@ func (a *Agent) buildEndpointURLsFromHosts(sessionID string, hostnames []string,
 	return urls
 }
 
-// looksLikeIP returns true if the string appears to be an IPv4 or IPv6 address.
+// looksLikeIP returns true if the string is a valid IPv4 or IPv6 address.
 func looksLikeIP(s string) bool {
-	// Simple heuristic: contains only digits and dots (IPv4) or contains colons (IPv6).
-	if strings.Contains(s, ":") {
-		return true // IPv6
-	}
-	for _, c := range s {
-		if c != '.' && (c < '0' || c > '9') {
-			return false
-		}
-	}
-	return strings.Contains(s, ".")
+	return net.ParseIP(s) != nil
 }
 
 // isSubdomainTool returns true if the tool is a subdomain enumeration tool.

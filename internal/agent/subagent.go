@@ -35,14 +35,15 @@ type SubAgent struct {
 	coordinator *Coordinator
 
 	// Agent-scoped state (NOT shared with other agents)
-	memory       *AgentMemory
-	actionQueue  *ActionQueue
-	failTracker  *failureTracker
-	yieldTracker *yieldTracker
-	tools        []string // available tool names (filtered by gap relevance)
-	turnCount    int
-	maxTurns     int
-	stopReason   StopReason
+	memory         *AgentMemory
+	actionQueue    *ActionQueue
+	failTracker    *failureTracker
+	yieldTracker   *yieldTracker
+	patternScanner *PatternScanner
+	tools          []string // available tool names (filtered by gap relevance)
+	turnCount      int
+	maxTurns       int
+	stopReason     StopReason
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -215,20 +216,21 @@ func newSubAgent(
 	}
 
 	return &SubAgent{
-		id:           id,
-		taskID:       taskID,
-		gapType:      gapType,
-		sessionID:    sessionID,
-		target:       target,
-		coordinator:  coordinator,
-		memory:       NewAgentMemory(compactAfter),
-		actionQueue:  NewActionQueue(),
-		failTracker:  newFailureTracker(),
-		yieldTracker: newYieldTracker(),
-		tools:        availableTools,
-		maxTurns:     maxTurns,
-		ctx:          ctx,
-		cancel:       cancel,
+		id:             id,
+		taskID:         taskID,
+		gapType:        gapType,
+		sessionID:      sessionID,
+		target:         target,
+		coordinator:    coordinator,
+		memory:         NewAgentMemory(compactAfter),
+		actionQueue:    NewActionQueue(),
+		failTracker:    newFailureTracker(),
+		yieldTracker:   newYieldTracker(),
+		patternScanner: GetPatternScanner(coordinator.config.Tools.Dir),
+		tools:          availableTools,
+		maxTurns:       maxTurns,
+		ctx:            ctx,
+		cancel:         cancel,
 	}
 }
 
@@ -240,37 +242,6 @@ func toolsForSubAgent(gapType string, registry *tools.Registry) []string {
 	names := make([]string, len(available))
 	for i, t := range available {
 		names[i] = t.Name
-	}
-	return names
-}
-
-// toolsForHostAgent returns a broad set of tools suitable for investigating
-// a single host. Per-host sub-agents do full recon on their assigned IP:
-// web probing, crawling, vuln scanning, fuzzing, service enumeration.
-// This is an efficiency filter, not permissions — all tools that make sense
-// pointed at a single host IP.
-//
-// DEPRECATED: Replaced by entityDrivenTools() which dynamically selects tools
-// based on what entity types have been discovered for the host. Kept as
-// fallback if entity counts can't be fetched.
-func toolsForHostAgent(registry *tools.Registry) []string {
-	hostTools := map[string]bool{
-		// Web probing & crawling
-		"httpx": true, "katana": true, "curl": true,
-		// Vulnerability scanning
-		"nuclei": true, "nikto": true,
-		// Directory/path fuzzing
-		"ffuf": true, "gobuster": true, "feroxbuster": true, "wfuzz": true,
-		// Service enumeration (targeted, not broad scans)
-		"nmap": true,
-	}
-
-	all := registry.ListTools()
-	var names []string
-	for _, t := range all {
-		if hostTools[strings.ToLower(t.Name)] {
-			names = append(names, t.Name)
-		}
 	}
 	return names
 }
@@ -507,8 +478,8 @@ func (sa *SubAgent) Run() error {
 
 		// Pattern scanner pre-filter (same as main agent).
 		var signals []Signal
-		if ps := GetPatternScanner(sa.coordinator.config.Tools.Dir); ps != nil && len(runResult.Stdout) > 0 {
-			patternSignals := ps.ScanOutput(runResult.Stdout, patternScanMaxBytes)
+		if sa.patternScanner != nil && len(runResult.Stdout) > 0 {
+			patternSignals := sa.patternScanner.ScanOutput(runResult.Stdout, patternScanMaxBytes)
 			if len(patternSignals) > 0 {
 				signals = append(signals, patternSignals...)
 				log.Printf("[subagent:%s] %d pattern matches for %s", sa.id, len(patternSignals), decision.Tool)
