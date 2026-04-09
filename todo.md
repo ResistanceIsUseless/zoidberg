@@ -743,13 +743,13 @@ NEO4J_URI=bolt://localhost:7687 go test ./internal/store/ -run TestNeo4j -v -tim
 - [ ] Extract 3 execution paths from `Agent.Run()` (870+ lines) into separate methods
 - [x] Extract triplicated LLM backoff into `handleLLMFailure()` helper
 - [x] Make `concurrent.go:executeSingleTool` use `executeToolWithRetry` and run intelligence layers
-- [ ] Close event channels after `Run()` returns
-- [ ] Fix `looksLikeIP` to use `net.ParseIP` — `agent.go:2057`
-- [ ] Cache `PatternScanner` in SubAgent struct instead of re-calling `GetPatternScanner` each turn
+- [x] Close event channels after `Run()` returns — Agent (defer close) + Coordinator (internalWG + defer close, race-safe)
+- [x] Fix `looksLikeIP` to use `net.ParseIP` — `agent.go:2241`
+- [x] Cache `PatternScanner` in SubAgent struct instead of re-calling `GetPatternScanner` each turn
 - [ ] Add token budget enforcement to prompt construction in `context.go`
 - [ ] Batch Neo4j `RecallRelatedEntities` and `FindEnrichmentGaps` (N+1 → UNWIND)
-- [ ] Fix `recontree.go:517` JSON injection (use `json.Marshal`)
-- [ ] Remove dead code: `toolsForHostAgent`, `lobsterFrames`, `isAuthError`
+- [x] Fix `recontree.go:517` JSON injection (use `json.Marshal`)
+- [x] Remove dead code: `toolsForHostAgent` (replaced by entityDrivenTools), `lobsterFrames` (lobsterCycle still used). NOTE: `isAuthError` is NOT dead — used by `health_test.go`
 - [ ] Deduplicate `Run()`/`RunWithStdin()` (~170 lines shared) into `runInternal()`
 
 ### Nuclei Not Running — Fixed (Apr 2026)
@@ -781,7 +781,15 @@ Full rewrite of `internal/reporting/report.go` (~2400 lines) from section-based 
 - `internal/reporting/report.go` — Full redesign (~2400 lines), all 4 bugs fixed + cleanPortDisplay()
 - `internal/store/recontree.go` — Fixed `ingestPort()` (IP-qualified format detection + correct parent assignment) + `ingestService()` (IP-qualified delegation to ingestPort)
 
-#### NOT YET COMMITTED
+#### Committed (1209abd)
+
+Report redesign v2 was committed in a prior session. The cleanup batch (1209abd) includes:
+- JSON injection fix in recontree.go
+- looksLikeIP fix using net.ParseIP
+- Event channel close for Agent + Coordinator (race-safe)
+- PatternScanner caching in SubAgent
+- Dead code removal (toolsForHostAgent, lobsterFrames)
+- CTF objective file (objectives/ctf.yaml)
 
 #### Tests — Highest-value additions
 
