@@ -794,7 +794,7 @@ Report redesign v2 was committed in a prior session. The cleanup batch (1209abd)
 #### Tests — Highest-value additions
 
 - [x] `runner_test.go` — 44 tests: template substitution, env filtering, command construction, shellSplit, extractBinary, resolvePreset, buildSafeEnv, resolveBinary, maybeDecompress, stripFlagAndValue, Run/RunWithStdin integration (f51f27c)
-- [ ] `client_test.go` — Router.Complete() fallback chain with mock HTTP (prevents silent LLM failures)
+- [x] `client_test.go` — 23 tests: Router.Complete() fallback chain (primary success, fallback walk, promotion, demotion, all-fail, disabled skip, cost tracking, model propagation, context cancel), ClientForTier (promoted, disabled primary, all unavailable), CompleteRaw (primary + fallback)
 - [ ] `agent_test.go` — Run() loop with mock LLM + runner (requires DI refactor)
 - [x] `guardrails_test.go` — 32 tests: scope enforcement (CIDR, glob, precedence), CheckDecision, defaultGuardrails (destructive/secret/aggressive), ApplyGuardrails (block/warn/log) (f51f27c)
 - [x] Fix existing: `neo4jTestCounter` non-atomic → `atomic.Int64` (f51f27c)
