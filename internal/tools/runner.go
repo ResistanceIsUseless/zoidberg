@@ -313,6 +313,46 @@ func stripFlagAndValue(flags string, pat string) string {
 // The vars map should contain at minimum "target". Keys like "depth", "flow", "flags"
 // override template defaults.
 func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[string]string) *RunResult {
+	return r.runInternal(ctx, manifest, vars, nil)
+}
+
+// RunDirect executes a tool bypassing the rate limiter. Used by split-shard
+// execution where the parent tool has already acquired the rate limit slot
+// and shards manage their own concurrency via a local semaphore.
+//
+// This creates a temporary limiter-less runner to avoid race conditions
+// when multiple shards call this concurrently.
+func (r *Runner) RunDirect(ctx context.Context, manifest *ToolManifest, vars map[string]string) *RunResult {
+	noLimit := &Runner{
+		autoInstall:    r.autoInstall,
+		envPassthrough: r.envPassthrough,
+		limiter:        nil, // no rate limiting for shards
+		wordlistCfg:    r.wordlistCfg,
+	}
+	return noLimit.Run(ctx, manifest, vars)
+}
+
+// RunWithStdinDirect is like RunWithStdin but bypasses the rate limiter.
+// Used by split-shard execution.
+func (r *Runner) RunWithStdinDirect(ctx context.Context, manifest *ToolManifest, vars map[string]string, stdin []byte) *RunResult {
+	noLimit := &Runner{
+		autoInstall:    r.autoInstall,
+		envPassthrough: r.envPassthrough,
+		limiter:        nil,
+		wordlistCfg:    r.wordlistCfg,
+	}
+	return noLimit.RunWithStdin(ctx, manifest, vars, stdin)
+}
+
+// RunWithStdin executes a tool and pipes the given input to its stdin.
+// Used for tools that accept input from a previous tool's output.
+func (r *Runner) RunWithStdin(ctx context.Context, manifest *ToolManifest, vars map[string]string, stdin []byte) *RunResult {
+	return r.runInternal(ctx, manifest, vars, bytes.NewReader(stdin))
+}
+
+// runInternal is the unified execution path for Run() and RunWithStdin().
+// When stdinReader is non-nil, it is wired to the command's stdin.
+func (r *Runner) runInternal(ctx context.Context, manifest *ToolManifest, vars map[string]string, stdinReader io.Reader) *RunResult {
 	result := &RunResult{Tool: manifest.Name}
 	start := time.Now()
 
@@ -437,6 +477,11 @@ func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[strin
 	// Only forward safe environment variables.
 	cmd.Env = r.buildSafeEnv()
 
+	// Wire stdin if provided (RunWithStdin path).
+	if stdinReader != nil {
+		cmd.Stdin = stdinReader
+	}
+
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -449,192 +494,6 @@ func (r *Runner) Run(ctx context.Context, manifest *ToolManifest, vars map[strin
 	// If output_file was used, read the file contents as stdout for parsing.
 	if outputFilePath != "" {
 		if data, readErr := os.ReadFile(outputFilePath); readErr == nil && len(data) > 0 {
-			data = maybeDecompress(data)
-			log.Printf("[runner] %s: read %d bytes from output file", manifest.Name, len(data))
-			result.Stdout = data
-		} else if readErr != nil && err == nil {
-			log.Printf("[runner] %s: output file not found or unreadable: %v", manifest.Name, readErr)
-		}
-	}
-
-	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			if timeoutSec > 0 {
-				result.Error = fmt.Errorf("timeout after %ds (manifest limit)", timeoutSec)
-			} else {
-				result.Error = fmt.Errorf("timeout after %s (parent context deadline)", result.Duration.Round(time.Second))
-			}
-			result.ExitCode = -1
-			return result
-		}
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			result.ExitCode = exitErr.ExitCode()
-		} else {
-			result.Error = err
-			result.ExitCode = -1
-		}
-	}
-
-	return result
-}
-
-// RunDirect executes a tool bypassing the rate limiter. Used by split-shard
-// execution where the parent tool has already acquired the rate limit slot
-// and shards manage their own concurrency via a local semaphore.
-//
-// This creates a temporary limiter-less runner to avoid race conditions
-// when multiple shards call this concurrently.
-func (r *Runner) RunDirect(ctx context.Context, manifest *ToolManifest, vars map[string]string) *RunResult {
-	noLimit := &Runner{
-		autoInstall:    r.autoInstall,
-		envPassthrough: r.envPassthrough,
-		limiter:        nil, // no rate limiting for shards
-		wordlistCfg:    r.wordlistCfg,
-	}
-	return noLimit.Run(ctx, manifest, vars)
-}
-
-// RunWithStdinDirect is like RunWithStdin but bypasses the rate limiter.
-// Used by split-shard execution.
-func (r *Runner) RunWithStdinDirect(ctx context.Context, manifest *ToolManifest, vars map[string]string, stdin []byte) *RunResult {
-	noLimit := &Runner{
-		autoInstall:    r.autoInstall,
-		envPassthrough: r.envPassthrough,
-		limiter:        nil,
-		wordlistCfg:    r.wordlistCfg,
-	}
-	return noLimit.RunWithStdin(ctx, manifest, vars, stdin)
-}
-
-// RunWithStdin executes a tool and pipes the given input to its stdin.
-// Used for tools that accept input from a previous tool's output.
-func (r *Runner) RunWithStdin(ctx context.Context, manifest *ToolManifest, vars map[string]string, stdin []byte) *RunResult {
-	result := &RunResult{Tool: manifest.Name}
-	start := time.Now()
-
-	// Acquire rate limit slot before executing. Same enforcement as Run().
-	if r.limiter != nil {
-		release, err := r.limiter.Acquire(ctx, manifest.Name)
-		if err != nil {
-			result.Error = fmt.Errorf("rate limit: %w", err)
-			result.Duration = time.Since(start)
-			return result
-		}
-		defer release()
-	}
-
-	// Resolve named preset into flags/params before anything else.
-	resolvePreset(manifest, vars)
-
-	// Sanitize flags to remove cross-tool contamination (e.g. nuclei flags on nmap).
-	if flags, ok := vars["flags"]; ok {
-		vars["flags"] = sanitizeFlags(manifest.Name, flags)
-	}
-
-	// Resolve wordlist paths and auto-populate {wordlist_flag} when needed.
-	r.resolveWordlists(manifest, vars)
-
-	// Validate variable values to prevent injection.
-	for key, val := range vars {
-		if _, err := sanitizeVarValue(val); err != nil {
-			result.Error = fmt.Errorf("unsafe variable %q: %w", key, err)
-			result.Duration = time.Since(start)
-			return result
-		}
-	}
-
-	// Apply "quick" preset flags when no flags are specified.
-	if _, hasFlags := vars["flags"]; !hasFlags {
-		if manifest.Presets != nil {
-			if quick, ok := manifest.Presets["quick"]; ok && quick.Flags != "" {
-				if vars == nil {
-					vars = make(map[string]string)
-				}
-				vars["flags"] = quick.Flags
-			}
-		}
-	}
-
-	// If the manifest declares output_file, create a temp file path and inject it.
-	var outputFilePathStdin string
-	if manifest.OutputFile {
-		tmpDir := os.TempDir()
-		f, err := os.CreateTemp(tmpDir, "zoidberg-output-*.json")
-		if err != nil {
-			result.Error = fmt.Errorf("create temp output file: %w", err)
-			result.Duration = time.Since(start)
-			return result
-		}
-		outputFilePathStdin = f.Name()
-		f.Close()
-		os.Remove(outputFilePathStdin) // remove so tool creates it fresh
-		defer os.Remove(outputFilePathStdin)
-		if vars == nil {
-			vars = make(map[string]string)
-		}
-		vars["output_file"] = outputFilePathStdin
-	}
-
-	cmdStr := expandTemplate(manifest.Command, vars)
-	result.Command = cmdStr
-
-	var timeoutSec int
-	if manifest.Timeout > 0 {
-		timeoutSec = manifest.Timeout
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(manifest.Timeout)*time.Second)
-		defer cancel()
-	}
-
-	binary := extractBinary(cmdStr)
-
-	// Prefer GOPATH/bin for security tools over system shims (mirrors Run()).
-	resolvedBinary := r.resolveBinary(binary)
-	if resolvedBinary != "" {
-		cmdStr = resolvedBinary + cmdStr[len(binary):]
-	}
-
-	// Check if binary exists in PATH; install if needed.
-	if resolvedBinary == "" {
-		if _, err := exec.LookPath(binary); err != nil {
-			if !r.autoInstall || manifest.Install == "" {
-				result.Error = fmt.Errorf("tool %q not found in PATH (install: %s)", binary, manifest.Install)
-				result.Duration = time.Since(start)
-				return result
-			}
-			log.Printf("[runner] %s not found, installing: %s", binary, manifest.Install)
-			if err := r.install(ctx, manifest.Install); err != nil {
-				result.Error = fmt.Errorf("auto-install failed for %s: %w", binary, err)
-				result.Duration = time.Since(start)
-				return result
-			}
-			// Verify install worked.
-			if _, err := exec.LookPath(binary); err != nil {
-				result.Error = fmt.Errorf("tool %q still not found after install", binary)
-				result.Duration = time.Since(start)
-				return result
-			}
-			log.Printf("[runner] %s installed successfully", binary)
-		}
-	}
-
-	args := shellSplit(cmdStr)
-	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-	cmd.Env = r.buildSafeEnv()
-	cmd.Stdin = bytes.NewReader(stdin)
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
-	result.Stdout = stdout.Bytes()
-	result.Stderr = stderr.Bytes()
-	result.Duration = time.Since(start)
-
-	// If output_file was used, read the file contents as stdout for parsing.
-	if outputFilePathStdin != "" {
-		if data, readErr := os.ReadFile(outputFilePathStdin); readErr == nil && len(data) > 0 {
 			data = maybeDecompress(data)
 			log.Printf("[runner] %s: read %d bytes from output file", manifest.Name, len(data))
 			result.Stdout = data

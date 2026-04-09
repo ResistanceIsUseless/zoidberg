@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
@@ -56,12 +57,12 @@ func newNeo4jTestStore(t *testing.T) EntityStore {
 }
 
 // testSessionID returns a unique session ID for test isolation.
-var neo4jTestCounter int
+var neo4jTestCounter atomic.Int64
 
 func testSessionID(t *testing.T) string {
 	t.Helper()
-	neo4jTestCounter++
-	return fmt.Sprintf("neo4j-test-%s-%d", t.Name(), neo4jTestCounter)
+	n := neo4jTestCounter.Add(1)
+	return fmt.Sprintf("neo4j-test-%s-%d", t.Name(), n)
 }
 
 // cleanupSession deletes all nodes for a given session ID.
