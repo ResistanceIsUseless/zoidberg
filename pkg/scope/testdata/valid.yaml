@@ -1,0 +1,15 @@
+engagement: acme-q2-2026
+domains:
+  - "*.acme.example"
+  - "acme-staging.example"
+excluded_domains:
+  - "billing.acme.example"
+cidrs:
+  - "198.51.100.0/24"
+excluded_cidrs: []
+active_enabled: true
+allowed_ports: [80, 443, 8080, 8443]
+dry_run: false
+rate_limit:
+  rps: 20
+  burst: 50

@@ -1463,7 +1463,114 @@ The agent spends fewer iterations on mechanical enumeration and more on analysis
 
 ---
 
-## 9. Open questions for future consideration
+## 9. Exported packages (`pkg/`)
+
+Zoidberg exports three packages under `pkg/` that are imported by
+[autotron](https://github.com/ResistanceIsUseless/autotron) and
+[fieldkit-mcp](https://github.com/ResistanceIsUseless/fieldkit-mcp).
+These are leaf dependencies — they have zero imports from `internal/`.
+
+### 9.1 `pkg/scope` — Engagement scope enforcement
+
+Canonical scope DSL parser and validator. Parses engagement scope YAML
+files and validates targets (domains, IPs, URLs, CIDRs) against them.
+
+```go
+s, _ := scope.Load("engagement.scope.yaml")
+err := s.ValidateTarget(ctx, "app.acme.example")       // nil = in scope
+err  = s.RequiresActive(ctx, "app.acme.example")        // checks active_enabled
+v   := s.DryRun(ctx, "evil.com")                        // proto.Deny or proto.DryRunVerdict
+```
+
+Scope YAML format:
+```yaml
+engagement: acme-q2-2026
+domains: ["*.acme.example", "acme-staging.example"]
+excluded_domains: ["billing.acme.example"]
+cidrs: ["198.51.100.0/24"]
+excluded_cidrs: []
+active_enabled: true
+allowed_ports: [80, 443, 8080, 8443]
+dry_run: false
+rate_limit: { rps: 20, burst: 50 }
+```
+
+Deny lists always take precedence. Port restrictions are enforced when
+the target includes a port. Rate limit config is stored but enforcement
+is the consumer's responsibility.
+
+**Integration:** `internal/pipeline/scope.go` delegates to `pkg/scope`
+via `NewScopeValidatorFromCanonical()`. `internal/agent/guardrails.go`
+delegates via `NewScopeFromCanonical()`. Both retain legacy code paths
+for backward compatibility with config-based scope definitions.
+
+### 9.2 `pkg/audit` — Hash-chained JSONL audit log
+
+Append-only, tamper-evident audit trail. Every tool call, chain step,
+scope check, and model routing event is recorded as a hash-chained
+JSONL entry.
+
+```go
+logger, _ := audit.NewLogger("")  // defaults to ~/.zoidberg/audit/
+logger.Append(ctx, audit.Event{
+    SessionID: "eng_01HXYZ",
+    Actor:     "zoidberg",
+    EventType: "tool_call",
+    Tool:      "subfinder",
+    Target:    "example.com",
+    ArgsHash:  audit.HashArgs(args),
+    ExitCode:  &zero,
+    DurationMs: 1234,
+})
+logger.Close()
+
+audit.Verify("~/.zoidberg/audit/audit-20260502.jsonl")  // nil = chain intact
+```
+
+Each entry's hash covers all fields except `hash` itself. `prev_hash`
+links to the prior entry, forming a tamper-evident chain. Each daily
+file starts a fresh chain and is independently verifiable. Chain
+continuity across logger restarts is maintained via a `.prev_hash`
+sidecar file.
+
+**Integration:** `internal/store/store.go` has an optional `AuditLog`
+field. When set, `SaveToolRun()` and `SaveLLMCall()` emit audit events
+alongside SQLite writes (best-effort — audit failures don't block
+persistence).
+
+### 9.3 `pkg/proto` — Shared types
+
+Minimal shared vocabulary used across all three Go repos:
+
+- `Verdict` — scope check result (Allow / Deny / DryRunVerdict)
+- `Session` — engagement identity (ID, engagement name, target, scope path, status)
+- `Job` / `Result` — unit of work and its outcome
+- `Status` — session lifecycle enum (pending / running / paused / done / failed)
+
+Stdlib only. No external dependencies.
+
+### 9.4 Module boundary rule
+
+`pkg/*` packages must have zero imports from `internal/`, autotron, or
+fieldkit-mcp. They are leaf dependencies — everything imports them,
+they import nothing project-internal. If this constraint becomes hard
+to maintain, extract them into a standalone module
+(`github.com/ResistanceIsUseless/zoidberg-sdk`).
+
+### 9.5 Cross-repo dependency graph
+
+```
+zoidberg/pkg/scope  ◄── autotron, fieldkit-mcp
+zoidberg/pkg/audit  ◄── autotron, fieldkit-mcp
+zoidberg/pkg/proto  ◄── autotron, fieldkit-mcp, pkg/scope
+```
+
+See the [build guide](../build-guide.md) for the full 4-repo
+architecture and phased roadmap.
+
+---
+
+## 10. Open questions for future consideration
 
 These are explicitly deferred — not blocking the build, but worth revisiting:
 

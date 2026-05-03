@@ -5,6 +5,7 @@ package store
 import (
 	"bytes"
 	"compress/zlib"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
+	"github.com/ResistanceIsUseless/zoidberg/pkg/audit"
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
@@ -25,6 +27,10 @@ type Store struct {
 	// EntityGraph is the unified entity graph backend (SQLite or Neo4j).
 	// All entity, finding, enrichment, and tree operations route through here.
 	EntityGraph EntityStore
+
+	// AuditLog is an optional hash-chained JSONL audit logger.
+	// When non-nil, SaveToolRun and SaveLLMCall also emit audit events.
+	AuditLog *audit.Logger
 }
 
 // Session represents a single agent run.
@@ -944,6 +950,7 @@ func (s *Store) GetTargetAnnotations(sessionID string) ([]TargetAnnotation, erro
 // ---------------------------------------------------------------------------
 
 // SaveToolRun records a tool execution and returns the generated run ID.
+// Also emits a hash-chained audit event if AuditLog is configured.
 func (s *Store) SaveToolRun(sessionID string, run ToolRun) (int64, error) {
 	res, err := s.db.Exec(
 		`INSERT INTO tool_runs (session_id, tool, command, args, exit_code, duration_ms, findings_count, cost, tokens)
@@ -954,7 +961,26 @@ func (s *Store) SaveToolRun(sessionID string, run ToolRun) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("save tool run: %w", err)
 	}
-	return res.LastInsertId()
+	id, _ := res.LastInsertId()
+
+	// Emit audit event (best-effort — don't fail the save on audit error).
+	if s.AuditLog != nil {
+		exitCode := run.ExitCode
+		e := audit.Event{
+			SessionID:  sessionID,
+			Actor:      "zoidberg",
+			EventType:  "tool_call",
+			Tool:       run.Tool,
+			ArgsHash:   audit.HashArgs(run.Args),
+			DurationMs: run.DurationMs,
+			ExitCode:   &exitCode,
+		}
+		if err := s.AuditLog.Append(context.Background(), e); err != nil {
+			log.Printf("[audit] emit tool_call event: %v", err)
+		}
+	}
+
+	return id, nil
 }
 
 // GetToolsRun returns the distinct tool names that have been executed in a session.
@@ -1056,6 +1082,7 @@ func (s *Store) GetRawOutput(runID int64) (stdout, stderr []byte, err error) {
 // ---------------------------------------------------------------------------
 
 // SaveLLMCall records an LLM invocation for cost tracking and debugging.
+// Also emits a hash-chained audit event if AuditLog is configured.
 func (s *Store) SaveLLMCall(sessionID string, call LLMCall) error {
 	isError := 0
 	if call.IsError {
@@ -1069,7 +1096,29 @@ func (s *Store) SaveLLMCall(sessionID string, call LLMCall) error {
 		call.LatencyMs, call.FallbackProvider, call.PromptHash, call.ResponseText,
 		call.ErrorText, isError,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+
+	// Emit audit event (best-effort).
+	if s.AuditLog != nil {
+		e := audit.Event{
+			SessionID:   sessionID,
+			Actor:       "zoidberg",
+			EventType:   "model_route",
+			ModelUsed:   call.Model,
+			TaskProfile: call.Purpose,
+			DurationMs:  call.LatencyMs,
+		}
+		if call.IsError {
+			e.Err = call.ErrorText
+		}
+		if auditErr := s.AuditLog.Append(context.Background(), e); auditErr != nil {
+			log.Printf("[audit] emit model_route event: %v", auditErr)
+		}
+	}
+
+	return nil
 }
 
 // GetSessionCost returns the total cost and token count for a session.

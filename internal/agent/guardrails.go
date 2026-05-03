@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -8,9 +9,10 @@ import (
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
+	pkgscope "github.com/ResistanceIsUseless/zoidberg/pkg/scope"
 )
 
-// ── Scope guardrails (Change 4) ───────────────────────────────────────────
+// ── Scope guardrails ─────────────────────────────────────────────────────
 
 // Scope defines what the agent is allowed to target.
 type Scope struct {
@@ -25,6 +27,10 @@ type Scope struct {
 	// BlockDestructive prevents tools tagged as "destructive" in their
 	// manifest from running. Tools like sqlmap, hydra get blocked.
 	BlockDestructive bool `yaml:"block_destructive"`
+
+	// canonical is a pkg/scope.Scope for engagement-level scope enforcement.
+	// When set, CheckTarget delegates to it instead of using glob patterns.
+	canonical *pkgscope.Scope
 }
 
 // NewScopeFromConfig converts the config ScopeConfig to a runtime Scope.
@@ -43,11 +49,28 @@ func NewScopeFromConfig(cfg *config.ScopeConfig) *Scope {
 	}
 }
 
+// NewScopeFromCanonical creates an agent Scope backed by a canonical
+// pkg/scope.Scope instance. BlockDestructive defaults to false; set it
+// after construction if needed.
+func NewScopeFromCanonical(s *pkgscope.Scope) *Scope {
+	if s == nil {
+		return nil
+	}
+	return &Scope{canonical: s}
+}
+
 // CheckTarget returns an error if the target is out of scope.
 func (s *Scope) CheckTarget(target string) error {
 	if s == nil {
 		return nil // No scope defined — allow everything.
 	}
+
+	// Delegate to canonical scope if available.
+	if s.canonical != nil {
+		return s.canonical.ValidateTarget(context.Background(), target)
+	}
+
+	// Legacy glob-based matching.
 
 	// 1. Check out_of_scope first (deny takes precedence).
 	for _, pattern := range s.OutOfScope {
@@ -79,7 +102,7 @@ func (s *Scope) CheckDecision(decision *ToolDecision, manifest *tools.ToolManife
 
 	// Check all args that look like targets.
 	for _, arg := range decision.Args {
-		if looksLikeTarget(arg) {
+		if pkgscope.LooksLikeTarget(arg) {
 			if err := s.CheckTarget(arg); err != nil {
 				return err
 			}
@@ -104,7 +127,6 @@ func scopeGlobMatch(pattern, target string) bool {
 	if strings.Contains(pattern, "/") {
 		_, cidr, err := net.ParseCIDR(pattern)
 		if err == nil {
-			// Strip scheme/port from target for IP matching.
 			host := extractHost(target)
 			ip := net.ParseIP(host)
 			if ip != nil {
@@ -121,58 +143,23 @@ func scopeGlobMatch(pattern, target string) bool {
 	return matched
 }
 
-// looksLikeTarget returns true if the string appears to be a host, IP,
-// URL, or domain — i.e., something that identifies a scan target.
-func looksLikeTarget(s string) bool {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return false
-	}
-
-	// URL schemes.
-	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") ||
-		strings.HasPrefix(s, "ftp://") {
-		return true
-	}
-
-	// IP address (v4 or v6).
-	if net.ParseIP(s) != nil {
-		return true
-	}
-
-	// CIDR notation.
-	if _, _, err := net.ParseCIDR(s); err == nil {
-		return true
-	}
-
-	// Hostname with at least one dot (domain.tld, sub.domain.tld).
-	if strings.Contains(s, ".") && !strings.ContainsAny(s, " \t\n{}[]()") {
-		return true
-	}
-
-	return false
-}
-
 // extractHost strips scheme, port, and path from a target string to
 // extract just the hostname or IP for CIDR matching.
 func extractHost(target string) string {
 	s := target
-	// Strip scheme.
 	if idx := strings.Index(s, "://"); idx >= 0 {
 		s = s[idx+3:]
 	}
-	// Strip path.
 	if idx := strings.IndexByte(s, '/'); idx >= 0 {
 		s = s[:idx]
 	}
-	// Strip port.
 	if host, _, err := net.SplitHostPort(s); err == nil {
 		return host
 	}
 	return s
 }
 
-// ── Existing guardrails ───────────────────────────────────────────────────
+// ── Existing guardrails ──────────────────────────────────────────────────
 
 // GuardrailAction defines what happens when a guardrail triggers.
 type GuardrailAction string
@@ -219,19 +206,13 @@ func defaultGuardrails() []Guardrail {
 			Severity: "high",
 		},
 		{
-			// Block long high-entropy secrets (API keys, tokens) from being
-			// passed as tool arguments — these likely indicate misconfiguration.
-			// Legitimate HTTP Basic Auth (-u user:pass) and header flags are
-			// allowed since they are required for authenticated testing.
 			Name: "no_secret_leakage",
 			Check: func(d *ToolDecision) (bool, string) {
-				// Patterns that suggest raw API keys / bearer tokens being
-				// accidentally injected into tool args (not user:pass auth).
 				secretPatterns := []string{
-					"sk-ant-", "sk-or-", "gsk_", "nvapi-", // known API key prefixes
-					"eyJhbGci",     // JWT header base64
-					"AKIA", "ASIA", // AWS access keys
-					"ghp_", "gho_", "ghu_", "ghs_", "ghr_", // GitHub tokens
+					"sk-ant-", "sk-or-", "gsk_", "nvapi-",
+					"eyJhbGci",
+					"AKIA", "ASIA",
+					"ghp_", "gho_", "ghu_", "ghs_", "ghr_",
 				}
 				for _, arg := range d.Args {
 					for _, pattern := range secretPatterns {
@@ -274,21 +255,11 @@ func defaultGuardrails() []Guardrail {
 			Severity: "medium",
 		},
 		{
-			// When the session target is a domain (not a bare IP), web tools
-			// must use DNS hostnames, not bare IPs. Hitting an IP directly
-			// bypasses SNI, virtual hosting, and CDN routing — returning
-			// default pages, 403s, or the wrong site entirely.
-			//
-			// This guardrail checks: if the session target is a domain AND the
-			// tool decision's target is a bare IP AND the tool is HTTP/web, warn.
-			// resolveTargetForTool will attempt substitution, but this warning
-			// catches decisions that shouldn't have been made in the first place.
 			Name: "dns_before_ip_for_web",
 			CheckCtx: func(d *ToolDecision, ctx *AgentContext) (bool, string) {
 				if ctx == nil {
 					return true, ""
 				}
-				// Only applies when the session target is a domain, not an IP.
 				if looksLikeIP(ctx.Target) {
 					return true, ""
 				}
@@ -296,7 +267,6 @@ func defaultGuardrails() []Guardrail {
 				if target == "" || !looksLikeIP(extractHost(target)) {
 					return true, ""
 				}
-				// Check if the tool is a web/HTTP tool by name.
 				webTools := map[string]bool{
 					"curl": true, "httpx": true, "nuclei": true,
 					"katana": true, "webscope": true, "jsrecon": true,
@@ -304,7 +274,7 @@ func defaultGuardrails() []Guardrail {
 					"nikto": true, "waybackurls": true,
 				}
 				if !webTools[strings.ToLower(d.Tool)] {
-					return true, "" // Not a web tool — IPs are fine.
+					return true, ""
 				}
 				return false, fmt.Sprintf(
 					"web tool %q targets bare IP %q but session target is domain %q — use the DNS hostname instead",

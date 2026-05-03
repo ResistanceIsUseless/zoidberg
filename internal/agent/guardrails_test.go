@@ -6,6 +6,7 @@ import (
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
+	pkgscope "github.com/ResistanceIsUseless/zoidberg/pkg/scope"
 )
 
 // ── NewScopeFromConfig ─────────────────────────────────────────────────────
@@ -221,7 +222,7 @@ func TestCheckDecision_NilManifestNoDestructiveCheck(t *testing.T) {
 	}
 }
 
-// ── looksLikeTarget ────────────────────────────────────────────────────────
+// ── LooksLikeTarget (delegated to pkg/scope) ─────────────────────────────
 
 func TestLooksLikeTarget_URLs(t *testing.T) {
 	cases := map[string]bool{
@@ -243,9 +244,9 @@ func TestLooksLikeTarget_URLs(t *testing.T) {
 		"quick":                    false, // no dots
 	}
 	for input, want := range cases {
-		got := looksLikeTarget(input)
+		got := pkgscope.LooksLikeTarget(input)
 		if got != want {
-			t.Errorf("looksLikeTarget(%q) = %v, want %v", input, got, want)
+			t.Errorf("LooksLikeTarget(%q) = %v, want %v", input, got, want)
 		}
 	}
 }
