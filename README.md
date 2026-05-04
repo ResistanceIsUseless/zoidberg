@@ -296,6 +296,7 @@ zoidberg validate                                   # Validate pipeline spec vs 
 zoidberg graph --cypher "MATCH (n) RETURN n"        # Raw Cypher against the asset graph
 zoidberg stage --run <stage-id> --target <target>   # Inspect/dry-run a pipeline stage
 zoidberg objective --show <name>                    # Display objective config + resolved tools
+zoidberg fleet status                               # Show fleet worker health and routing
 zoidberg setup                                      # Interactive config wizard
 zoidberg --resume <session-id|latest>               # Resume a session
 zoidberg --agent --channel discord                  # Listen on chat channels
@@ -423,6 +424,7 @@ zoidberg
 │   │   ├── entities.go    Enrichment tracking + gap analysis
 │   │   ├── recontree.go   Hierarchical recon tree visualization
 │   │   └── memory.go      Cross-session intelligence queries
+│   ├── fleet/             Remote worker dispatch, routing policy, health checking
 │   ├── config/            YAML config loading with env var expansion + .env auto-load
 │   ├── channel/           Chat adapters (Discord, Slack, iMessage)
 │   ├── webui/             Web dashboard + REST API + WebSocket events
@@ -595,6 +597,55 @@ Enable with `--webui :8080`. Provides a REST API and real-time WebSocket event s
 | `GET /api/coverage` | Per-stage pipeline coverage (Neo4j) |
 | `GET /api/graph?cypher=...` | Raw Cypher queries |
 | `WS /ws` | Real-time agent events |
+
+## Fleet — Remote Worker Dispatch
+
+Zoidberg can route tool execution to remote fieldkit-mcp workers running on Azure Container Apps, Cloudflare Workers/Containers, or any host exposing the `/job` HTTP endpoint. All jobs are HMAC-SHA256 signed with a shared secret and have a 60-second freshness window.
+
+### Quick Start
+
+Create `~/.zoidberg/fleet.yaml`:
+
+```yaml
+workers:
+  azure-east:
+    url: https://fieldkit-worker-eastus.azurecontainerapps.io
+    secret: ${FLEET_SECRET_AZURE}
+  cloudflare:
+    url: https://fieldkit-worker.account.workers.dev
+    secret: ${FLEET_SECRET_CF}
+
+routing:
+  tool_overrides:
+    nuclei: azure-east       # heavy scanner → remote container
+    subfinder: local         # fast, keep local
+  category_routes:
+    active: azure-east       # active scans → remote
+    browser: cloudflare      # browser rendering → edge
+  default: local
+```
+
+### Routing Precedence
+
+1. **Tool overrides** — exact tool name → worker pool
+2. **Category routes** — tool category (passive, active, browser) → worker pool
+3. **Default** — fallback pool (typically `local`)
+
+If a remote worker is unhealthy or returns an error, zoidberg falls back to local execution and logs `fallback=true` in the audit trail.
+
+### Health Checking
+
+A background goroutine pings each worker's `GET /health` endpoint every 30 seconds. Unhealthy workers are skipped during routing. Recovery is auto-detected.
+
+```bash
+zoidberg fleet status    # show worker health and routing table
+```
+
+### Deployment
+
+See the fieldkit-mcp repo for deployment recipes:
+- [Azure Container Apps](https://github.com/ResistanceIsUseless/fieldkit-mcp/tree/main/deploy/azure) — Bicep + ACR + deploy script
+- [Cloudflare Workers + Containers](https://github.com/ResistanceIsUseless/fieldkit-mcp/tree/main/deploy/cloudflare) — wrangler + edge routing
 
 ## Configuration
 
