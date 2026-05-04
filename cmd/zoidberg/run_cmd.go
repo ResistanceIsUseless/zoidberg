@@ -111,7 +111,7 @@ func runChain(chainPath, target, scopePath string) error {
 
 	fmt.Printf("Running chain %q against %s (%d steps)...\n", chain.Name, target, len(chain.Steps))
 
-	result, err := runner.Run(ctx, chain, target)
+	result, err := runner.RunSimple(ctx, chain, target)
 	if err != nil {
 		return fmt.Errorf("chain failed: %w", err)
 	}

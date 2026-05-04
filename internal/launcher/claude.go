@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+
+	"github.com/ResistanceIsUseless/zoidberg/internal/budget"
 )
 
 // mcpConfig is the JSON structure Claude Code expects for --mcp-config.
@@ -40,6 +42,12 @@ type Launcher struct {
 
 	// Skills are skill markdown contents to inject as system context.
 	Skills []string
+
+	// Budget tracks token/cost/call consumption. Optional.
+	Budget *budget.Tracker
+
+	// StreamCallbacks receives parsed stream events. Optional.
+	StreamCallbacks *StreamParser
 
 	// Stdout and Stderr for the Claude process. Default to os.Stdout/Stderr.
 	Stdout io.Writer
@@ -98,13 +106,75 @@ func (l *Launcher) Run(ctx context.Context, prompt string) error {
 	}
 
 	cmd := exec.CommandContext(ctx, "claude", args...)
-	cmd.Stdout = l.stdout()
 	cmd.Stderr = l.stderr()
 
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("launcher: claude exited: %w", err)
+	// If budget tracking or stream callbacks are configured, pipe stdout
+	// through the stream parser while still forwarding to the output writer.
+	if l.Budget != nil || l.StreamCallbacks != nil {
+		pr, pw := io.Pipe()
+		// Tee stdout to both the parser pipe and the configured output writer.
+		cmd.Stdout = io.MultiWriter(l.stdout(), pw)
+
+		parser := l.streamParser()
+
+		// Parse in background goroutine.
+		parserDone := make(chan error, 1)
+		go func() {
+			parserDone <- parser.Parse(pr)
+			pr.Close()
+		}()
+
+		if err := cmd.Run(); err != nil {
+			pw.Close()
+			<-parserDone
+			return fmt.Errorf("launcher: claude exited: %w", err)
+		}
+		pw.Close()
+		if err := <-parserDone; err != nil {
+			return fmt.Errorf("launcher: stream parser: %w", err)
+		}
+	} else {
+		cmd.Stdout = l.stdout()
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("launcher: claude exited: %w", err)
+		}
 	}
+
 	return nil
+}
+
+// streamParser returns a StreamParser wired to the budget tracker and any user callbacks.
+func (l *Launcher) streamParser() *StreamParser {
+	base := l.StreamCallbacks
+	if base == nil {
+		base = &StreamParser{}
+	}
+
+	// Wrap callbacks to also feed the budget tracker.
+	if l.Budget != nil {
+		origCost := base.OnCost
+		base.OnCost = func(cu CostUpdate) {
+			if cu.InputTokens > 0 || cu.OutputTokens > 0 {
+				l.Budget.RecordTokens(cu.InputTokens + cu.OutputTokens)
+			}
+			if cu.CostUSD > 0 {
+				l.Budget.RecordUSD(cu.CostUSD)
+			}
+			if origCost != nil {
+				origCost(cu)
+			}
+		}
+
+		origTool := base.OnToolCall
+		base.OnToolCall = func(tc ToolCall) {
+			l.Budget.RecordToolCall()
+			if origTool != nil {
+				origTool(tc)
+			}
+		}
+	}
+
+	return base
 }
 
 func (l *Launcher) buildPrompt(prompt string) string {

@@ -259,6 +259,29 @@ func main() {
 				os.Exit(1)
 			}
 			os.Exit(0)
+		case "solve":
+			solveFlags := flag.NewFlagSet("solve", flag.ExitOnError)
+			solveTarget := solveFlags.String("target", "", "Target domain, IP, or URL")
+			solveScope := solveFlags.String("scope", "", "Path to engagement scope YAML")
+			solveGoal := solveFlags.String("goal", "", "Goal for the solver session")
+			solveBudgetUSD := solveFlags.Float64("budget-usd", 5.0, "Max USD budget")
+			solveBudgetTokens := solveFlags.Int("budget-tokens", 500000, "Max token budget")
+			solveBudgetCalls := solveFlags.Int("budget-tool-calls", 200, "Max tool calls")
+			solveBudgetWall := solveFlags.String("budget-wall-clock", "30m", "Max wall clock duration")
+			solveFlags.Parse(os.Args[2:])
+			// Allow goal as positional arg.
+			goal := *solveGoal
+			if goal == "" && solveFlags.NArg() > 0 {
+				goal = solveFlags.Arg(0)
+			}
+			if goal == "" || *solveTarget == "" {
+				fmt.Fprintln(os.Stderr, "Usage: zoidberg solve --goal <goal> --target <target> [--scope <path>] [--budget-usd N]")
+				os.Exit(1)
+			}
+			if err := runSolve(goal, *solveTarget, *solveScope, *solveBudgetUSD, *solveBudgetTokens, *solveBudgetCalls, *solveBudgetWall); err != nil {
+				log.Fatalf("Solve failed: %v", err)
+			}
+			os.Exit(0)
 		case "run":
 			runFlags := flag.NewFlagSet("run", flag.ExitOnError)
 			runTarget := runFlags.String("target", "", "Target domain, IP, or URL")
@@ -337,7 +360,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  zoidberg scope check <target> --scope <path>  Check target against scope\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg audit verify <file>              Verify audit chain integrity\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg audit export <file> [--format md]  Export audit log as markdown\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg run <skill-or-chain> [--target <t>]  Run a skill or chain\n\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg run <skill-or-chain> [--target <t>]  Run a skill or chain\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg solve --goal <goal> --target <t>    Goal-directed solver with budget\n\n")
 		fmt.Fprintf(os.Stderr, "Examples:\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"do recon on example.com and find vulnerabilities on related endpoints\"\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"See how far you can get on the Natas CTF at https://overthewire.org/wargames/natas/\"\n")

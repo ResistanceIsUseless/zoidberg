@@ -79,6 +79,11 @@ type BudgetConfig struct {
 	WarningThreshold float64 `yaml:"warning_threshold"`
 	// Critical threshold as a fraction of max_cost_per_session (0.0 to 1.0)
 	CriticalThreshold float64 `yaml:"critical_threshold"`
+
+	// Phase 2b: additional budget dimensions for solver sessions.
+	MaxTokensPerSession int    `yaml:"max_tokens_per_session"`
+	MaxToolCalls        int    `yaml:"max_tool_calls"`
+	MaxWallClock        string `yaml:"max_wall_clock"` // duration string, e.g. "30m"
 }
 
 // ToolRateLimitConfig controls how aggressively tools can run in parallel.
