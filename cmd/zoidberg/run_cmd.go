@@ -1,0 +1,162 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+
+	"github.com/ResistanceIsUseless/zoidberg/internal/launcher"
+	"github.com/ResistanceIsUseless/zoidberg/internal/skills"
+	"github.com/ResistanceIsUseless/zoidberg/pkg/audit"
+	pkgscope "github.com/ResistanceIsUseless/zoidberg/pkg/scope"
+	"github.com/resistanceisuseless/autotron"
+)
+
+// runRun handles the `zoidberg run <skill-or-chain>` command.
+// If the argument matches a skill name, it launches Claude Code with that skill.
+// If it's a path to a chain YAML, it runs it directly via autotron.
+func runRun(nameOrPath, target, scopePath, profile string) error {
+	// Load skills from built-in and user directories.
+	home, _ := os.UserHomeDir()
+	builtinDir := findSkillsDir()
+	userDir := filepath.Join(home, ".zoidberg", "skills")
+	allSkills, err := skills.LoadSkills(builtinDir, userDir)
+	if err != nil {
+		return fmt.Errorf("load skills: %w", err)
+	}
+
+	// Check if it's a skill name.
+	if skill := skills.FindSkill(allSkills, nameOrPath); skill != nil {
+		return runSkill(skill, target, scopePath, allSkills)
+	}
+
+	// Check if it's a chain file.
+	if _, err := os.Stat(nameOrPath); err == nil {
+		return runChain(nameOrPath, target, scopePath)
+	}
+
+	// Check built-in chains.
+	chainPath := filepath.Join(findChainsDir(), nameOrPath+".yaml")
+	if _, err := os.Stat(chainPath); err == nil {
+		return runChain(chainPath, target, scopePath)
+	}
+
+	return fmt.Errorf("unknown skill or chain: %q\nAvailable skills: %s", nameOrPath, skillNames(allSkills))
+}
+
+func runSkill(skill *skills.Skill, target, scopePath string, allSkills []skills.Skill) error {
+	// Always include scope-validate-before-action if available.
+	var skillContents []string
+	if scopeSkill := skills.FindSkill(allSkills, "scope-validate-before-action"); scopeSkill != nil {
+		skillContents = append(skillContents, scopeSkill.Content)
+	}
+	skillContents = append(skillContents, skill.Content)
+
+	prompt := fmt.Sprintf("Run the %s skill against target: %s", skill.Name, target)
+
+	l := &launcher.Launcher{
+		ScopePath: scopePath,
+		Skills:    skillContents,
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	fmt.Printf("Running skill %q via Claude Code...\n", skill.Name)
+	return l.Run(ctx, prompt)
+}
+
+func runChain(chainPath, target, scopePath string) error {
+	if target == "" {
+		return fmt.Errorf("--target is required for chain execution")
+	}
+
+	chain, err := autotron.LoadChain(chainPath)
+	if err != nil {
+		return fmt.Errorf("load chain: %w", err)
+	}
+
+	runner := &autotron.Runner{
+		Logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})),
+	}
+
+	// Load scope if provided.
+	if scopePath != "" {
+		scope, err := pkgscope.Load(scopePath)
+		if err != nil {
+			return fmt.Errorf("load scope: %w", err)
+		}
+		runner.Scope = scope
+	} else if chain.ScopeRequired {
+		return fmt.Errorf("chain %q requires scope but --scope was not provided", chain.Name)
+	}
+
+	// Initialize audit logger.
+	home, _ := os.UserHomeDir()
+	auditDir := filepath.Join(home, ".zoidberg", "audit")
+	al, err := audit.NewLogger(auditDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: audit logger unavailable: %v\n", err)
+	} else {
+		runner.AuditLog = al
+		defer al.Close()
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	fmt.Printf("Running chain %q against %s (%d steps)...\n", chain.Name, target, len(chain.Steps))
+
+	result, err := runner.Run(ctx, chain, target)
+	if err != nil {
+		return fmt.Errorf("chain failed: %w", err)
+	}
+
+	// Output as markdown.
+	return autotron.FormatMarkdown(os.Stdout, result)
+}
+
+func skillNames(ss []skills.Skill) string {
+	names := ""
+	for i, s := range ss {
+		if i > 0 {
+			names += ", "
+		}
+		names += s.Name
+	}
+	return names
+}
+
+// findSkillsDir returns the path to the built-in skills directory.
+func findSkillsDir() string {
+	// Try relative to executable.
+	exe, err := os.Executable()
+	if err == nil {
+		dir := filepath.Join(filepath.Dir(exe), "..", "skills")
+		if _, err := os.Stat(dir); err == nil {
+			return dir
+		}
+	}
+	// Try relative to CWD (development mode).
+	if _, err := os.Stat("skills"); err == nil {
+		return "skills"
+	}
+	return "skills"
+}
+
+// findChainsDir returns the path to autotron's chains directory.
+func findChainsDir() string {
+	if _, err := os.Stat("chains"); err == nil {
+		return "chains"
+	}
+	home, _ := os.UserHomeDir()
+	gopath := os.Getenv("GOPATH")
+	if gopath == "" {
+		gopath = filepath.Join(home, "go")
+	}
+	return filepath.Join(gopath, "src", "github.com", "resistanceisuseless", "autotron", "chains")
+}

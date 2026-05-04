@@ -1,0 +1,28 @@
+---
+name: recon-summarize
+description: Summarize reconnaissance output into structured findings
+tools_required: []
+---
+
+# Reconnaissance Summary
+
+Given reconnaissance tool output (JSONL, raw text, or structured data), produce a scoped summary:
+
+1. **Asset inventory** — List all discovered assets by type:
+   - Subdomains and their DNS records
+   - Live HTTP services with status codes and technologies
+   - IP addresses and their ASN/hosting info
+   - Open ports and services
+
+2. **Attack surface highlights** — Flag items of interest:
+   - Admin panels, login pages, API endpoints
+   - Development/staging environments
+   - Outdated technologies or frameworks
+   - Misconfigured services (open redirects, CORS, default pages)
+
+3. **Recommended next steps** — Prioritized list of follow-up actions:
+   - High-value targets for deeper investigation
+   - Suggested active scanning targets (with scope reminder)
+   - Areas where more passive enumeration could yield results
+
+Output as structured markdown with clear sections and tables where appropriate.

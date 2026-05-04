@@ -163,6 +163,120 @@ func main() {
 				log.Fatalf("Objective failed: %v", err)
 			}
 			os.Exit(0)
+		case "session":
+			if len(os.Args) < 3 {
+				fmt.Fprintln(os.Stderr, "Usage: zoidberg session <start|list|resume>")
+				os.Exit(1)
+			}
+			switch os.Args[2] {
+			case "start":
+				sessFlags := flag.NewFlagSet("session start", flag.ExitOnError)
+				sessScope := sessFlags.String("scope", "", "Path to engagement scope YAML")
+				sessDB := sessFlags.String("db", "", "SQLite database path")
+				sessFlags.Parse(os.Args[3:])
+				name := ""
+				if sessFlags.NArg() > 0 {
+					name = sessFlags.Arg(0)
+				}
+				if err := runSessionStart(name, *sessScope, *sessDB); err != nil {
+					log.Fatalf("Session start failed: %v", err)
+				}
+			case "list":
+				sessFlags := flag.NewFlagSet("session list", flag.ExitOnError)
+				sessDB := sessFlags.String("db", "", "SQLite database path")
+				sessFlags.Parse(os.Args[3:])
+				if err := runSessionList(*sessDB); err != nil {
+					log.Fatalf("Session list failed: %v", err)
+				}
+			case "resume":
+				sessFlags := flag.NewFlagSet("session resume", flag.ExitOnError)
+				sessDB := sessFlags.String("db", "", "SQLite database path")
+				sessFlags.Parse(os.Args[3:])
+				nameOrID := ""
+				if sessFlags.NArg() > 0 {
+					nameOrID = sessFlags.Arg(0)
+				}
+				if err := runSessionResume(nameOrID, *sessDB); err != nil {
+					log.Fatalf("Session resume failed: %v", err)
+				}
+			default:
+				fmt.Fprintf(os.Stderr, "Unknown session subcommand: %s\n", os.Args[2])
+				os.Exit(1)
+			}
+			os.Exit(0)
+		case "scope":
+			scopeFlags := flag.NewFlagSet("scope", flag.ExitOnError)
+			scopeFile := scopeFlags.String("scope", "", "Path to scope YAML")
+			scopeFlags.Parse(os.Args[2:])
+			if len(os.Args) > 2 && os.Args[2] == "check" {
+				checkFlags := flag.NewFlagSet("scope check", flag.ExitOnError)
+				checkScope := checkFlags.String("scope", "", "Path to scope YAML")
+				checkFlags.Parse(os.Args[3:])
+				target := ""
+				if checkFlags.NArg() > 0 {
+					target = checkFlags.Arg(0)
+				}
+				sf := *checkScope
+				if sf == "" {
+					sf = *scopeFile
+				}
+				if err := runScopeCheck(sf, target); err != nil {
+					log.Fatalf("Scope check failed: %v", err)
+				}
+				os.Exit(0)
+			}
+			fmt.Fprintln(os.Stderr, "Usage: zoidberg scope check <target> --scope <path>")
+			os.Exit(1)
+		case "audit":
+			if len(os.Args) < 3 {
+				fmt.Fprintln(os.Stderr, "Usage: zoidberg audit <verify|export>")
+				os.Exit(1)
+			}
+			switch os.Args[2] {
+			case "verify":
+				verifyFlags := flag.NewFlagSet("audit verify", flag.ExitOnError)
+				verifyFlags.Parse(os.Args[3:])
+				path := ""
+				if verifyFlags.NArg() > 0 {
+					path = verifyFlags.Arg(0)
+				}
+				if err := runAuditVerify(path); err != nil {
+					log.Fatalf("Audit verify failed: %v", err)
+				}
+			case "export":
+				exportFlags := flag.NewFlagSet("audit export", flag.ExitOnError)
+				exportFormat := exportFlags.String("format", "markdown", "Output format (markdown)")
+				exportFlags.Parse(os.Args[3:])
+				path := ""
+				if exportFlags.NArg() > 0 {
+					path = exportFlags.Arg(0)
+				}
+				if err := runAuditExport(path, *exportFormat); err != nil {
+					log.Fatalf("Audit export failed: %v", err)
+				}
+			default:
+				fmt.Fprintf(os.Stderr, "Unknown audit subcommand: %s\n", os.Args[2])
+				os.Exit(1)
+			}
+			os.Exit(0)
+		case "run":
+			runFlags := flag.NewFlagSet("run", flag.ExitOnError)
+			runTarget := runFlags.String("target", "", "Target domain, IP, or URL")
+			runScope := runFlags.String("scope", "", "Path to engagement scope YAML")
+			runProfile := runFlags.String("profile", "", "Task profile for model routing")
+			runFlags.Parse(os.Args[2:])
+			nameOrPath := ""
+			if runFlags.NArg() > 0 {
+				nameOrPath = runFlags.Arg(0)
+			}
+			if nameOrPath == "" {
+				fmt.Fprintln(os.Stderr, "Usage: zoidberg run <skill-or-chain> [--target <target>] [--scope <path>]")
+				os.Exit(1)
+			}
+			if err := runRun(nameOrPath, *runTarget, *runScope, *runProfile); err != nil {
+				log.Fatalf("Run failed: %v", err)
+			}
+			os.Exit(0)
 		}
 	}
 
@@ -216,7 +330,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  zoidberg validate [--config path]          Validate pipeline spec vs tool manifests\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg graph --cypher 'MATCH ...'        Run a Cypher query against the asset graph\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg stage --run <stage-id>            Inspect a pipeline stage (tools, assets)\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg objective [name|--file path]      Display an objective's configuration\n\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg objective [name|--file path]      Display an objective's configuration\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg session start <name> --scope <path>  Create a new engagement\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg session list                     List all sessions\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg session resume <name|id>         Resume a session\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg scope check <target> --scope <path>  Check target against scope\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg audit verify <file>              Verify audit chain integrity\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg audit export <file> [--format md]  Export audit log as markdown\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg run <skill-or-chain> [--target <t>]  Run a skill or chain\n\n")
 		fmt.Fprintf(os.Stderr, "Examples:\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"do recon on example.com and find vulnerabilities on related endpoints\"\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"See how far you can get on the Natas CTF at https://overthewire.org/wargames/natas/\"\n")
