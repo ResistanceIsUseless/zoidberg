@@ -34,21 +34,30 @@ type Config struct {
 	// AuditDir for audit logging (optional).
 	AuditDir string
 
+	// ChainsDir is the directory containing validator chains.
+	// When set, the solver auto-validates findings after completion.
+	ChainsDir string
+
+	// Findings to validate after the solver session completes.
+	// Can be populated by stream parsing or passed in directly.
+	Findings []Finding
+
 	// Logger (optional, defaults to slog.Default).
 	Logger *slog.Logger
 }
 
 // Result captures the outcome of a solver session.
 type Result struct {
-	Goal         string
-	Target       string
-	Completed    bool
-	Summary      string
-	TokensUsed   int
-	CostUSD      float64
-	ToolCalls    int
-	Elapsed      time.Duration
-	BudgetStatus budget.Status
+	Goal              string
+	Target            string
+	Completed         bool
+	Summary           string
+	TokensUsed        int
+	CostUSD           float64
+	ToolCalls         int
+	Elapsed           time.Duration
+	BudgetStatus      budget.Status
+	ValidatorResults  []ValidatorResult // populated if validator hook ran
 }
 
 // Run executes a supervised solver session. It:
@@ -142,6 +151,29 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 
 	result.Completed = true
 	result.Summary = "Session completed within budget"
+
+	// Run validator hook if chains dir and findings are available.
+	if cfg.ChainsDir != "" && len(cfg.Findings) > 0 {
+		log.Info("running validator hook", "findings", len(cfg.Findings), "chains_dir", cfg.ChainsDir)
+		vh := &ValidatorHook{
+			ChainsDir: cfg.ChainsDir,
+			ScopePath: cfg.ScopePath,
+			Logger:    log,
+		}
+		// Use parent context (not solverCtx) since Claude Code is done.
+		result.ValidatorResults = vh.Validate(ctx, cfg.Findings, cfg.Target)
+
+		confirmed := 0
+		for _, vr := range result.ValidatorResults {
+			if vr.Confirmed {
+				confirmed++
+			}
+		}
+		log.Info("validator hook complete",
+			"tested", len(result.ValidatorResults),
+			"confirmed", confirmed,
+		)
+	}
 
 	log.Info("solver complete",
 		"tokens", tokens,
