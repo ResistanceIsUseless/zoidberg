@@ -21,5 +21,11 @@ type Result struct {
 	FindingsCount int           `json:"findings_count"`
 	BytesOut      int64         `json:"bytes_out"`
 	Duration      time.Duration `json:"duration"`
+	Worker        string        `json:"worker"`           // "local", "azure-east", "local+fallback", etc.
 	Err           string        `json:"err,omitempty"`
+}
+
+// NewJobID generates a unique job identifier.
+func NewJobID() string {
+	return time.Now().UTC().Format("20060102T150405.000000000")
 }

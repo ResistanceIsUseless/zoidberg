@@ -282,6 +282,15 @@ func main() {
 				log.Fatalf("Solve failed: %v", err)
 			}
 			os.Exit(0)
+		case "fleet":
+			if len(os.Args) < 3 || os.Args[2] == "status" {
+				if err := runFleetStatus(); err != nil {
+					log.Fatalf("Fleet status failed: %v", err)
+				}
+				os.Exit(0)
+			}
+			fmt.Fprintln(os.Stderr, "Usage: zoidberg fleet status")
+			os.Exit(1)
 		case "run":
 			runFlags := flag.NewFlagSet("run", flag.ExitOnError)
 			runTarget := runFlags.String("target", "", "Target domain, IP, or URL")
@@ -361,7 +370,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  zoidberg audit verify <file>              Verify audit chain integrity\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg audit export <file> [--format md]  Export audit log as markdown\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg run <skill-or-chain> [--target <t>]  Run a skill or chain\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg solve --goal <goal> --target <t>    Goal-directed solver with budget\n\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg solve --goal <goal> --target <t>    Goal-directed solver with budget\n")
+		fmt.Fprintf(os.Stderr, "  zoidberg fleet status                       Show fleet worker health\n\n")
 		fmt.Fprintf(os.Stderr, "Examples:\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"do recon on example.com and find vulnerabilities on related endpoints\"\n")
 		fmt.Fprintf(os.Stderr, "  zoidberg \"See how far you can get on the Natas CTF at https://overthewire.org/wargames/natas/\"\n")

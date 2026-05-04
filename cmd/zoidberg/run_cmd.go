@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/ResistanceIsUseless/zoidberg/internal/fleet"
 	"github.com/ResistanceIsUseless/zoidberg/internal/launcher"
 	"github.com/ResistanceIsUseless/zoidberg/internal/skills"
 	"github.com/ResistanceIsUseless/zoidberg/pkg/audit"
@@ -29,6 +30,28 @@ func runRun(nameOrPath, target, scopePath, profile string) error {
 		return fmt.Errorf("load skills: %w", err)
 	}
 
+	// Optionally load fleet config for remote dispatch.
+	fleetConfigPath := filepath.Join(home, ".zoidberg", "fleet.yaml")
+	var fl *fleet.Fleet
+	if _, err := os.Stat(fleetConfigPath); err == nil {
+		auditDir := filepath.Join(home, ".zoidberg", "audit")
+		al, _ := audit.NewLogger(auditDir)
+		fl, err = fleet.New(fleet.Config{
+			PolicyPath: fleetConfigPath,
+			AuditLog:   al,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: fleet config invalid, using local execution: %v\n", err)
+		} else {
+			fl.Start()
+			defer fl.Stop()
+			if al != nil {
+				defer al.Close()
+			}
+			fmt.Fprintf(os.Stderr, "Fleet routing active (%d workers)\n", len(fl.Status()))
+		}
+	}
+
 	// Check if it's a skill name.
 	if skill := skills.FindSkill(allSkills, nameOrPath); skill != nil {
 		return runSkill(skill, target, scopePath, allSkills)
@@ -44,6 +67,7 @@ func runRun(nameOrPath, target, scopePath, profile string) error {
 	if _, err := os.Stat(chainPath); err == nil {
 		return runChain(chainPath, target, scopePath)
 	}
+	_ = fl // fleet dispatch is used via fieldkit-mcp's own routing for now
 
 	return fmt.Errorf("unknown skill or chain: %q\nAvailable skills: %s", nameOrPath, skillNames(allSkills))
 }

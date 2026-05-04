@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/budget"
+	"github.com/ResistanceIsUseless/zoidberg/internal/fleet"
 	"github.com/ResistanceIsUseless/zoidberg/internal/skills"
 	"github.com/ResistanceIsUseless/zoidberg/internal/solver"
+	"github.com/ResistanceIsUseless/zoidberg/pkg/audit"
 )
 
 // runSolve executes a goal-directed solver session with budget enforcement.
@@ -32,6 +34,28 @@ func runSolve(goal, target, scopePath string, budgetUSD float64, budgetTokens, b
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	// Load fleet config if present — start health checker for status display.
+	fleetConfigPath := filepath.Join(home, ".zoidberg", "fleet.yaml")
+	if _, statErr := os.Stat(fleetConfigPath); statErr == nil {
+		auditDir := filepath.Join(home, ".zoidberg", "audit")
+		al, _ := audit.NewLogger(auditDir)
+		fl, flErr := fleet.New(fleet.Config{
+			PolicyPath: fleetConfigPath,
+			AuditLog:   al,
+			Logger:     logger,
+		})
+		if flErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: fleet config invalid: %v\n", flErr)
+		} else {
+			fl.Start()
+			defer fl.Stop()
+			if al != nil {
+				defer al.Close()
+			}
+			fmt.Printf("  Fleet:   %d workers configured\n", len(fl.Status()))
+		}
+	}
 
 	cfg := solver.Config{
 		Goal:      goal,
