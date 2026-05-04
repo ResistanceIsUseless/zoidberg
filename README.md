@@ -1,11 +1,32 @@
 # Zoidberg
+
 Autonomous security agent that chains tools, detects signals in output, and pivots without human intervention.
+
 ![zoidberg](/docs/woopwoopwoop.png)
-## What It Does
 
-Zoidberg runs security reconnaissance and penetration testing autonomously. It selects tools, parses output, identifies gaps in coverage, and iterates until the attack surface is mapped or a budget limit is reached.
+## What it does
 
-The intelligence layer analyzes raw tool output for signals that structural parsers miss (exposed `.git` directories, dangling CNAMEs, default credentials) and spawns follow-up actions automatically.
+Zoidberg is the **operator interface and orchestration layer** in a three-repo architecture for autonomous security testing. It decides what to run, enforces engagement scope, routes LLM calls across providers, and maintains a hash-chained audit trail.
+
+Zoidberg **decides**; [autotron](https://github.com/ResistanceIsUseless/autotron) and [fieldkit-mcp](https://github.com/ResistanceIsUseless/fieldkit-mcp) **execute**.
+
+| Layer | What it does | Lives in |
+|-------|-------------|----------|
+| **Scanner** | Single deterministic tool invocation | fieldkit-mcp (MCP) or autotron (exec) |
+| **Technique** | Multi-step procedure with branching | autotron chain |
+| **Investigation** | Open-ended reasoning about what to try | zoidberg + Claude Code |
+
+### Exported packages
+
+Zoidberg exports three packages under `pkg/` that autotron and fieldkit-mcp import:
+
+| Package | Purpose |
+|---------|---------|
+| `pkg/scope` | Canonical engagement scope DSL — YAML parser, domain/CIDR/wildcard matching, exclusions, active-scanning gates |
+| `pkg/audit` | Hash-chained JSONL audit logger — daily file rotation, tamper-evident verification |
+| `pkg/proto` | Shared types — `Verdict`, `Session`, `Job`, `Result` |
+
+These packages have **zero imports from `internal/`** and serve as the contract between all three Go repos.
 
 ## Install
 
@@ -341,9 +362,30 @@ The `single-target` objective is designed for scanning a single domain. It exclu
 
 ## Architecture
 
+### Cross-repo overview
+
+```
+zoidberg (this repo)         — operator layer: scope, audit, LLM routing, agent loop
+  └── pkg/{scope,audit,proto}  — exported packages imported by the other two repos
+
+autotron                     — deterministic chain engine: YAML chains, step execution
+  └── imports zoidberg/pkg/scope, zoidberg/pkg/audit
+
+fieldkit-mcp                 — MCP tool server: wraps security binaries as MCP tools
+  └── imports zoidberg/pkg/scope, zoidberg/pkg/audit
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full boundary document.
+
+### Internal layout
+
 ```
 zoidberg
 ├── cmd/zoidberg/          CLI entry, eval, report, status, coverage, graph, stage, objective
+├── pkg/                   EXPORTED — imported by autotron + fieldkit-mcp
+│   ├── audit/             Hash-chained JSONL audit log
+│   ├── scope/             Engagement scope DSL parser + validator
+│   └── proto/             Shared types (Verdict, Session, Job, Result)
 ├── internal/
 │   ├── agent/             Core agent loop + intelligence layers
 │   │   ├── agent.go       Main agent: tool select → execute → parse → iterate
