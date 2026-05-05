@@ -1,6 +1,12 @@
 ---
 name: recon-summarize
-description: Summarize reconnaissance output into structured findings
+description: >-
+  Summarize raw reconnaissance output (JSONL, tool stdout, or audit log
+  entries) into a structured asset inventory with attack surface
+  highlights and prioritized next steps. Triggers on "summarize the
+  recon", "what did we find", or "give me an inventory". Do NOT use for
+  general text summarization or for drafting client-facing reports (use
+  report-draft-from-log for that).
 tools_required: []
 ---
 

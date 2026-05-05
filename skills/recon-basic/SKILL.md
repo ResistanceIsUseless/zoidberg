@@ -1,6 +1,12 @@
 ---
 name: recon-basic
-description: Run passive reconnaissance chain against a target domain
+description: >-
+  Run passive reconnaissance against a target domain whenever the user
+  asks to "do recon on", "enumerate", "map the attack surface", or
+  "scan" a domain. Triggers fieldkit-mcp passive sources only —
+  subdomain discovery, DNS resolution, HTTP probing. Do NOT use for
+  active scanning, exploitation, or single-tool invocations; use the
+  specific tool directly for those.
 tools_required: [fieldkit-mcp]
 ---
 

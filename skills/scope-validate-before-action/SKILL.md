@@ -1,6 +1,13 @@
 ---
 name: scope-validate-before-action
-description: Always validate targets against engagement scope before any external call
+description: >-
+  Validate a target against the engagement scope BEFORE every external
+  tool call, API request, or network interaction. Triggers automatically
+  before any active scanning, fuzzing, exploitation, or any tool that
+  sends bytes to a non-local host. This is a safety-critical skill —
+  invoke it whenever any new target value appears in the conversation,
+  even if the user hasn't asked. Do NOT skip for "obviously in-scope"
+  hosts; rule applies universally.
 tools_required: [fieldkit-mcp]
 ---
 

@@ -1,6 +1,11 @@
 ---
 name: dedup-findings
-description: Deduplicate findings using similarity heuristics
+description: >-
+  Deduplicate a findings list using exact-match, root-cause,
+  subdomain-variant, port-variant, and tool-overlap heuristics. Triggers
+  on "dedupe findings", "merge duplicates", "consolidate vulns", or
+  whenever a findings list exceeds 20 items before reporting. Do NOT use
+  for asset deduplication (the entity graph handles that automatically).
 tools_required: []
 ---
 

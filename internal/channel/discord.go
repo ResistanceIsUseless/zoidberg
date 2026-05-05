@@ -95,15 +95,12 @@ func (d *DiscordAdapter) Send(ctx context.Context, msg OutboundMessage) error {
 		return err
 	}
 
-	// Plain text message, split at Discord's 2000 char limit.
-	text := msg.Text
-	for len(text) > 0 {
-		chunk := text
-		if len(chunk) > 2000 {
-			chunk = text[:2000]
-			text = text[2000:]
-		} else {
-			text = ""
+	// Plain text message, split at Discord's 2000 char limit using a
+	// markdown-aware splitter so we don't break code fences, lists, or
+	// bold markers across chunks.
+	for _, chunk := range splitMarkdown(msg.Text, 2000) {
+		if chunk == "" {
+			continue
 		}
 		if _, err := d.session.ChannelMessageSend(targetID, chunk); err != nil {
 			return err
@@ -140,11 +137,7 @@ func (d *DiscordAdapter) CreateScanThread(channelID, target, sessionID string) s
 	if !d.cfg.UseThreads {
 		return ""
 	}
-	shortID := sessionID
-	if len(shortID) > 4 {
-		shortID = shortID[:4]
-	}
-	name := fmt.Sprintf("scan-%s-%s", sanitizeThreadName(target), shortID)
+	name := fmt.Sprintf("scan-%s-%s", sanitizeThreadName(target), shortID(sessionID, 4))
 	thread, err := d.session.MessageThreadStartComplex(channelID, "", &discordgo.ThreadStart{
 		Name:                name,
 		AutoArchiveDuration: 1440, // 24 hours

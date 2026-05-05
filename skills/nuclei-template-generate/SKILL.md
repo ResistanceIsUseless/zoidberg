@@ -1,6 +1,12 @@
 ---
 name: nuclei-template-generate
-description: Generate a nuclei YAML template from a vulnerability description
+description: >-
+  Generate a valid nuclei YAML template from a vulnerability
+  description, CVE, or finding. Triggers on "write a nuclei template",
+  "make a detection rule for", or "convert this CVE to nuclei". Always
+  use this skill when authoring detection logic — never hand-write nuclei
+  YAML. Do NOT use for general YAML editing or for chain definitions
+  (those live in autotron).
 tools_required: []
 ---
 

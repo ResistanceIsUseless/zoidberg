@@ -1,6 +1,11 @@
 ---
 name: report-draft-from-log
-description: Draft a HackerOne-style vulnerability report from audit log and findings
+description: >-
+  Draft a HackerOne-style vulnerability report from an audit log and
+  findings data. Triggers on "draft the report", "write up the
+  findings", "prepare the deliverable", or at the end of any engagement
+  before handoff. Do NOT use for executive summaries (those have a
+  separate prompt) or for internal status notes.
 tools_required: []
 ---
 

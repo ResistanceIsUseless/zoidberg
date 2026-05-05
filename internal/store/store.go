@@ -35,16 +35,17 @@ type Store struct {
 
 // Session represents a single agent run.
 type Session struct {
-	ID          string    `json:"id"`
-	Target      string    `json:"target"`
-	Mode        string    `json:"mode"`
-	Objective   string    `json:"objective"`
-	Status      string    `json:"status"`
-	Iteration   int       `json:"iteration"`
-	TotalCost   float64   `json:"total_cost"`
-	TotalTokens int       `json:"total_tokens"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID              string    `json:"id"`
+	Target          string    `json:"target"`
+	Mode            string    `json:"mode"`
+	Objective       string    `json:"objective"`
+	Status          string    `json:"status"`
+	Iteration       int       `json:"iteration"`
+	TotalCost       float64   `json:"total_cost"`
+	TotalTokens     int       `json:"total_tokens"`
+	ConversationKey string    `json:"conversation_key,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // Finding is a compressed piece of intelligence extracted from tool output.
@@ -222,6 +223,7 @@ func (s *Store) migrate() error {
 		iteration   INTEGER DEFAULT 0,
 		total_cost  REAL DEFAULT 0,
 		total_tokens INTEGER DEFAULT 0,
+		conversation_key TEXT DEFAULT '',
 		created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
 		updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
@@ -351,6 +353,12 @@ func (s *Store) migrate() error {
 	// Add severity column to existing databases (idempotent).
 	s.db.Exec("ALTER TABLE findings ADD COLUMN severity TEXT DEFAULT ''")
 
+	// Add conversation_key column to sessions for per-conversation
+	// scoping in chat surfaces (Discord/Slack). Default '' means
+	// "unknown conversation" — used for CLI-initiated sessions.
+	s.db.Exec("ALTER TABLE sessions ADD COLUMN conversation_key TEXT DEFAULT ''")
+	s.db.Exec("CREATE INDEX IF NOT EXISTS idx_sessions_conversation ON sessions(conversation_key, updated_at DESC)")
+
 	// Add LLM call logging columns to existing databases (idempotent).
 	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN latency_ms INTEGER DEFAULT 0")
 	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN fallback_provider TEXT DEFAULT ''")
@@ -388,19 +396,32 @@ func (s *Store) CreateSession(target, mode, objective string) (string, error) {
 func (s *Store) GetSession(id string) (*Session, error) {
 	row := s.db.QueryRow(
 		`SELECT id, target, mode, objective, status, iteration,
-		        total_cost, total_tokens, created_at, updated_at
+		        total_cost, total_tokens, COALESCE(conversation_key, ''),
+		        created_at, updated_at
 		 FROM sessions WHERE id = ?`, id,
 	)
 	var sess Session
 	err := row.Scan(
 		&sess.ID, &sess.Target, &sess.Mode, &sess.Objective,
 		&sess.Status, &sess.Iteration, &sess.TotalCost,
-		&sess.TotalTokens, &sess.CreatedAt, &sess.UpdatedAt,
+		&sess.TotalTokens, &sess.ConversationKey,
+		&sess.CreatedAt, &sess.UpdatedAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("get session %s: %w", id, err)
 	}
 	return &sess, nil
+}
+
+// SetSessionConversationKey associates a session with a conversation
+// (e.g., "discord:123456" or "slack:C012345"). Used by chat surfaces
+// to scope ListSessionsByConversation queries. Empty key means "unknown".
+func (s *Store) SetSessionConversationKey(id, key string) error {
+	_, err := s.db.Exec(
+		`UPDATE sessions SET conversation_key = ? WHERE id = ?`,
+		key, id,
+	)
+	return err
 }
 
 // ListSessions returns recent sessions, optionally filtered by status.
@@ -417,14 +438,16 @@ func (s *Store) ListSessions(status string, limit int) ([]Session, error) {
 	if status != "" {
 		rows, err = s.db.Query(
 			`SELECT id, target, mode, objective, status, iteration,
-			        total_cost, total_tokens, created_at, updated_at
+			        total_cost, total_tokens, COALESCE(conversation_key, ''),
+			        created_at, updated_at
 			 FROM sessions WHERE status = ?
 			 ORDER BY updated_at DESC LIMIT ?`, status, limit,
 		)
 	} else {
 		rows, err = s.db.Query(
 			`SELECT id, target, mode, objective, status, iteration,
-			        total_cost, total_tokens, created_at, updated_at
+			        total_cost, total_tokens, COALESCE(conversation_key, ''),
+			        created_at, updated_at
 			 FROM sessions
 			 ORDER BY updated_at DESC LIMIT ?`, limit,
 		)
@@ -440,7 +463,45 @@ func (s *Store) ListSessions(status string, limit int) ([]Session, error) {
 		if err := rows.Scan(
 			&sess.ID, &sess.Target, &sess.Mode, &sess.Objective,
 			&sess.Status, &sess.Iteration, &sess.TotalCost,
-			&sess.TotalTokens, &sess.CreatedAt, &sess.UpdatedAt,
+			&sess.TotalTokens, &sess.ConversationKey,
+			&sess.CreatedAt, &sess.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan session: %w", err)
+		}
+		sessions = append(sessions, sess)
+	}
+	return sessions, rows.Err()
+}
+
+// ListSessionsByConversation returns sessions scoped to a specific
+// conversation_key (e.g., "discord:1234"). Used by chat surfaces to
+// avoid leaking session history across channels/conversations.
+// If key is empty, returns sessions with empty conversation_key (the
+// CLI-initiated bucket).
+func (s *Store) ListSessionsByConversation(key string, limit int) ([]Session, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.Query(
+		`SELECT id, target, mode, objective, status, iteration,
+		        total_cost, total_tokens, COALESCE(conversation_key, ''),
+		        created_at, updated_at
+		 FROM sessions WHERE COALESCE(conversation_key, '') = ?
+		 ORDER BY updated_at DESC LIMIT ?`, key, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list sessions by conversation: %w", err)
+	}
+	defer rows.Close()
+
+	var sessions []Session
+	for rows.Next() {
+		var sess Session
+		if err := rows.Scan(
+			&sess.ID, &sess.Target, &sess.Mode, &sess.Objective,
+			&sess.Status, &sess.Iteration, &sess.TotalCost,
+			&sess.TotalTokens, &sess.ConversationKey,
+			&sess.CreatedAt, &sess.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan session: %w", err)
 		}
@@ -602,6 +663,30 @@ func (s *Store) GetNotableFindings(sessionID, entityType string, limit int) ([]F
 		findings = append(findings, f)
 	}
 	return findings, rows.Err()
+}
+
+// GetFindingByID returns a single finding by its primary key, or
+// sql.ErrNoRows if no row matches. Used by the chat-mode `explain`
+// handler to fetch a finding the user named by ID.
+func (s *Store) GetFindingByID(id int64) (*Finding, error) {
+	row := s.db.QueryRow(
+		`SELECT id, session_id, entity_type, value, source_tool, confidence, severity, metadata, created_at
+		 FROM findings WHERE id = ?`,
+		id,
+	)
+	var f Finding
+	var meta, sev sql.NullString
+	if err := row.Scan(&f.ID, &f.SessionID, &f.EntityType, &f.Value,
+		&f.SourceTool, &f.Confidence, &sev, &meta, &f.CreatedAt); err != nil {
+		return nil, err
+	}
+	if sev.Valid {
+		f.Severity = sev.String
+	}
+	if meta.Valid {
+		f.Metadata = meta.String
+	}
+	return &f, nil
 }
 
 // GetAllFindings returns all findings for a session, ordered by entity type then value.

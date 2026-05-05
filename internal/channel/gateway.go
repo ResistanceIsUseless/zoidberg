@@ -5,13 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/agent"
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
+	"github.com/ResistanceIsUseless/zoidberg/internal/health"
 	"github.com/ResistanceIsUseless/zoidberg/internal/llm"
+	"github.com/ResistanceIsUseless/zoidberg/internal/skills"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
 	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
 )
@@ -75,11 +78,13 @@ type OutboundMessage struct {
 // ChatIntent represents the conversation LLM's classification of user intent.
 type ChatIntent struct {
 	// Type classifies the intent:
-	//   "scan"    — start a security scan
-	//   "query"   — ask about findings from current or past session
-	//   "control" — pause, resume, or stop a running session
-	//   "explain" — request deeper explanation of a specific finding
-	//   "general" — security discussion, help, or off-topic
+	//   "scan"         — start a security scan
+	//   "query"        — ask about findings from current or past session
+	//   "control"      — pause, resume, or stop a running session
+	//   "explain"      — request deeper explanation of a specific finding
+	//   "capabilities" — ask what zoidberg can do, list skills/modes/sessions,
+	//                    or request a health check (chat-mode `doctor`)
+	//   "general"      — security discussion, help, or off-topic
 	Type string `json:"type"`
 
 	// Scan fields
@@ -96,6 +101,15 @@ type ChatIntent struct {
 
 	// Explain fields
 	FindingRef string `json:"finding_ref,omitempty"`
+
+	// Capabilities fields — narrows what handleCapabilities returns:
+	//   "skills"   — list skill catalog (name + description)
+	//   "modes"    — list scan modes (bounty/recon/pentest/ctf/code_review)
+	//   "doctor"   — full health report (LLM/tools/channels/db)
+	//   "sessions" — recent sessions across all conversations
+	//   "all"      — short overview of every above category
+	// Empty defaults to "all".
+	CapabilityScope string `json:"capability_scope,omitempty"`
 
 	// General fields — direct reply for non-scan requests
 	Response string `json:"response,omitempty"`
@@ -116,6 +130,13 @@ type ManagedSession struct {
 
 // ── SessionRouter ───────────────────────────────────────────────────────────
 
+// EventSink receives agent events from channel-triggered scans.
+// Used by the webui to display live scan activity from Discord/Slack/iMessage.
+type EventSink func(ev agent.Event, sessionID string)
+
+// ScanLifecycleSink receives notifications when channel scans start/stop.
+type ScanLifecycleSink func(ms *ManagedSession)
+
 // SessionRouter maps platform conversations to Zoidberg agent sessions.
 type SessionRouter struct {
 	db       *store.Store
@@ -126,8 +147,33 @@ type SessionRouter struct {
 	router   *llm.Router
 	cfg      *config.Config
 
-	mu     sync.RWMutex
-	active map[string]*ManagedSession // key: "platform:conversationID"
+	mu        sync.RWMutex
+	active    map[string]*ManagedSession // key: "platform:conversationID"
+	eventSink     EventSink         // optional: receives copies of agent events
+	scanStartSink ScanLifecycleSink // optional: called when a scan starts
+	scanStopSink  ScanLifecycleSink // optional: called when a scan completes
+
+	// skills is the loaded skill catalog. Populated via SetSkills() at
+	// agent-mode startup. The chat handler injects this list into the
+	// classifyIntent system prompt so the LLM knows what's available,
+	// and renders it on demand via handleCapabilities.
+	//
+	// Only frontmatter (name+description) is held here; full skill
+	// bodies are loaded lazily by skills.Skill.LoadBody() when a skill
+	// is actually executed. This keeps the chat-mode prompt budget
+	// constant regardless of how many skills are installed.
+	skills []skills.Skill
+
+	// dbPath is needed by the doctor handler to open the DB read-only.
+	// Set via SetDBPath(); empty falls back to the default path inside
+	// health.Check.
+	dbPath string
+
+	// version is the zoidberg build version string used by renderDoctor.
+	// Set via SetVersion(); empty renders as "unknown". Sourced from
+	// `const version` in cmd/zoidberg/main.go so chat-mode and CLI
+	// doctor agree on the build identity.
+	version string
 }
 
 // NewSessionRouter creates a SessionRouter with all dependencies wired.
@@ -152,6 +198,64 @@ func NewSessionRouter(
 	}
 }
 
+// SetEventSink sets a callback that receives copies of all agent events from
+// channel-triggered scans. Used to bridge events to the webui dashboard.
+func (sr *SessionRouter) SetEventSink(sink EventSink) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sr.eventSink = sink
+}
+
+// SetScanLifecycleSinks sets callbacks for scan start/stop events.
+// Used by the webui to track active channel scans on the dashboard.
+func (sr *SessionRouter) SetScanLifecycleSinks(onStart, onStop ScanLifecycleSink) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sr.scanStartSink = onStart
+	sr.scanStopSink = onStop
+}
+
+// SetSkills installs the loaded skill catalog. Call this once at agent-
+// mode startup, after skills.LoadSkills() returns. The catalog is used
+// by classifyIntent (to inform the LLM what's available) and by
+// handleCapabilities (to render the skills list on demand).
+//
+// Safe to call before or after Connect(); takes effect immediately.
+func (sr *SessionRouter) SetSkills(loaded []skills.Skill) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sr.skills = loaded
+}
+
+// SetDBPath records the database path so the chat-mode doctor handler
+// can open the DB read-only for its database section. Optional — if
+// empty, health.Check uses its default ("zoidberg.db").
+func (sr *SessionRouter) SetDBPath(path string) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sr.dbPath = path
+}
+
+// SetVersion records the zoidberg build version for renderDoctor. Call
+// once at startup with the same `const version` the CLI uses so the
+// chat-mode doctor reports the live build, not a hardcoded constant.
+func (sr *SessionRouter) SetVersion(v string) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sr.version = v
+}
+
+// ActiveSessions returns a snapshot of currently running channel-triggered scans.
+func (sr *SessionRouter) ActiveSessions() []*ManagedSession {
+	sr.mu.RLock()
+	defer sr.mu.RUnlock()
+	sessions := make([]*ManagedSession, 0, len(sr.active))
+	for _, ms := range sr.active {
+		sessions = append(sessions, ms)
+	}
+	return sessions
+}
+
 // Route handles an inbound message: authorize → classify intent → dispatch.
 func (sr *SessionRouter) Route(ctx context.Context, ch Channel, msg InboundMessage) {
 	if err := sr.authorize(ch, msg); err != nil {
@@ -166,7 +270,7 @@ func (sr *SessionRouter) Route(ctx context.Context, ch Channel, msg InboundMessa
 		log.Printf("[channel] Intent classification failed: %v", err)
 		_ = ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
-			Text:           "Sorry, I had trouble understanding that. Try: `scan example.com for vulnerabilities`",
+			Text:           sr.helpText(),
 		})
 		return
 	}
@@ -184,10 +288,21 @@ func (sr *SessionRouter) Route(ctx context.Context, ch Channel, msg InboundMessa
 		if err := sr.handleControl(ctx, ch, msg, *intent); err != nil {
 			log.Printf("[channel] handleControl failed: %v", err)
 		}
-	case "explain", "general":
+	case "capabilities":
+		if err := sr.handleCapabilities(ctx, ch, msg, *intent); err != nil {
+			log.Printf("[channel] handleCapabilities failed: %v", err)
+		}
+	case "explain":
+		if err := sr.handleExplain(ctx, ch, msg, *intent); err != nil {
+			log.Printf("[channel] handleExplain failed: %v", err)
+		}
+	case "general":
 		reply := intent.Response
 		if reply == "" {
-			reply = "I'm Zoidberg, an autonomous security recon agent. Try: `scan example.com for vulnerabilities`"
+			// LLM didn't fill a response — fall back to the
+			// capabilities overview so users always learn something
+			// instead of a "try scan" dead-end.
+			reply = sr.helpText()
 		}
 		_ = ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
@@ -196,9 +311,34 @@ func (sr *SessionRouter) Route(ctx context.Context, ch Channel, msg InboundMessa
 	default:
 		_ = ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
-			Text:           "I didn't understand that. Try: `scan example.com for vulnerabilities`",
+			Text:           sr.helpText(),
 		})
 	}
+}
+
+// helpText returns a short capabilities overview used as a fallback
+// whenever the router can't classify the user's intent. Replaces the
+// previous "Try: scan example.com" message that hid every other
+// capability behind a single example.
+func (sr *SessionRouter) helpText() string {
+	sr.mu.RLock()
+	skillCount := len(sr.skills)
+	sr.mu.RUnlock()
+
+	var b strings.Builder
+	b.WriteString("Hi — I'm Zoidberg, an autonomous security recon agent. Here's what you can ask me:\n\n")
+	b.WriteString("• **Run a scan** — e.g. `scan example.com for vulnerabilities` (modes: bounty, recon, pentest, ctf, code_review)\n")
+	b.WriteString("• **Check status** — `status`, `cost`, or `findings` for the active scan\n")
+	b.WriteString("• **Control a scan** — `pause` or `stop`\n")
+	if skillCount > 0 {
+		fmt.Fprintf(&b, "• **List skills** — `what skills do you have` (%d installed)\n", skillCount)
+	} else {
+		b.WriteString("• **List skills** — `what skills do you have` (none installed)\n")
+	}
+	b.WriteString("• **List modes** — `what modes do you support`\n")
+	b.WriteString("• **Health check** — `doctor`, `are you healthy`, or `what's broken`\n")
+	b.WriteString("• **Recent sessions** — `list recent scans` or `show history`\n")
+	return b.String()
 }
 
 // startScan validates the target, creates a session, spawns the agent loop,
@@ -232,7 +372,7 @@ func (sr *SessionRouter) startScan(ctx context.Context, ch Channel, msg InboundM
 		return ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
 			Text: fmt.Sprintf("A scan is already running in this conversation (session `%s`). "+
-				"Say `stop` to cancel it first, or wait for it to complete.", existing.SessionID[:8]),
+				"Say `stop` to cancel it first, or wait for it to complete.", shortID(existing.SessionID, 8)),
 		})
 	}
 
@@ -259,6 +399,13 @@ func (sr *SessionRouter) startScan(ctx context.Context, ch Channel, msg InboundM
 		return fmt.Errorf("create session: %w", err)
 	}
 
+	// Tag the session with its conversation key so renderRecentSessions
+	// can scope history per-channel and avoid cross-conversation leaks.
+	if err := sr.db.SetSessionConversationKey(sessionID, key); err != nil {
+		// Non-fatal: history will fall back to global view for this session.
+		log.Printf("[gateway] SetSessionConversationKey: %v", err)
+	}
+
 	// Create a dedicated agent for this session.
 	ag := agent.NewRunner(sr.router, sr.registry, sr.runner, sr.parser, sr.db, sr.writer, sr.cfg)
 
@@ -276,7 +423,14 @@ func (sr *SessionRouter) startScan(ctx context.Context, ch Channel, msg InboundM
 
 	sr.mu.Lock()
 	sr.active[key] = managed
+	startSink := sr.scanStartSink
+	stopSink := sr.scanStopSink
 	sr.mu.Unlock()
+
+	// Notify scan lifecycle sink (webui active-scans tracking).
+	if startSink != nil {
+		startSink(managed)
+	}
 
 	// Spawn event relay.
 	go sr.relayEvents(runCtx, managed)
@@ -288,11 +442,14 @@ func (sr *SessionRouter) startScan(ctx context.Context, ch Channel, msg InboundM
 			sr.mu.Lock()
 			delete(sr.active, key)
 			sr.mu.Unlock()
+			if stopSink != nil {
+				stopSink(managed)
+			}
 		}()
 
 		if runErr := ag.Run(runCtx, sessionID); runErr != nil {
 			if !errors.Is(runErr, context.Canceled) {
-				log.Printf("[channel] Agent loop error for session %s: %v", sessionID[:8], runErr)
+				log.Printf("[channel] Agent loop error for session %s: %v", shortID(sessionID, 8), runErr)
 			}
 		}
 
@@ -360,6 +517,14 @@ func (sr *SessionRouter) relayEvents(ctx context.Context, ms *ManagedSession) {
 				return
 			}
 
+			// Forward to event sink (webui) if configured.
+			sr.mu.RLock()
+			sink := sr.eventSink
+			sr.mu.RUnlock()
+			if sink != nil {
+				sink(ev, ms.SessionID)
+			}
+
 			if ev.Type == "findings_new" {
 				d, ok := ev.Data.(agent.EventFindingsNew)
 				if ok && d.Count > 0 {
@@ -416,7 +581,7 @@ func (sr *SessionRouter) handleQuery(ctx context.Context, ch Channel, msg Inboun
 		return ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
 			Text: fmt.Sprintf("Session `%s`: target=%s, mode=%s, iteration=%d, elapsed=%s, cost=$%.4f",
-				session.ID[:8], session.Target, session.Mode, session.Iteration,
+				shortID(session.ID, 8), session.Target, session.Mode, session.Iteration,
 				formatDuration(elapsed), session.TotalCost),
 		})
 
@@ -427,6 +592,38 @@ func (sr *SessionRouter) handleQuery(ctx context.Context, ch Channel, msg Inboun
 		})
 
 	default: // "findings", "history", or unspecified
+		// If the user asked for a specific entity type ("show me only
+		// the subdomains"), show the values directly instead of the
+		// per-type count summary. The classifier sets EntityType to
+		// the canonical entity name (subdomain, ip, url, …).
+		if intent.EntityType != "" {
+			values, err := sr.db.GetFindingValues(managed.SessionID, intent.EntityType, 50)
+			if err != nil {
+				return ch.Send(ctx, OutboundMessage{
+					ConversationID: msg.ConversationID,
+					Text:           fmt.Sprintf("Couldn't list %s findings: %v", intent.EntityType, err),
+				})
+			}
+			if len(values) == 0 {
+				return ch.Send(ctx, OutboundMessage{
+					ConversationID: msg.ConversationID,
+					Text:           fmt.Sprintf("No %s findings yet for `%s`.", intent.EntityType, session.Target),
+				})
+			}
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "**%d %s findings for `%s`** (showing up to 50):\n```\n",
+				len(values), intent.EntityType, session.Target)
+			for _, v := range values {
+				sb.WriteString(v)
+				sb.WriteString("\n")
+			}
+			sb.WriteString("```")
+			return ch.Send(ctx, OutboundMessage{
+				ConversationID: msg.ConversationID,
+				Text:           sb.String(),
+			})
+		}
+
 		counts, err := sr.db.GetEntityCounts(managed.SessionID)
 		if err != nil || len(counts) == 0 {
 			return ch.Send(ctx, OutboundMessage{
@@ -443,6 +640,172 @@ func (sr *SessionRouter) handleQuery(ctx context.Context, ch Channel, msg Inboun
 			ConversationID: msg.ConversationID,
 			Text:           sb.String(),
 		})
+	}
+}
+
+// handleCapabilities answers "what can you do?" questions. Switches on
+// CapabilityScope to render skills, modes, doctor, sessions, or an
+// overview. All output is markdown formatted for Discord/Slack.
+//
+// This is the chat-mode equivalent of the CLI `doctor` and `run --help`
+// — without it, users had no way to discover what skills were installed
+// or what modes the agent supports beyond "scan".
+func (sr *SessionRouter) handleCapabilities(ctx context.Context, ch Channel, msg InboundMessage, intent ChatIntent) error {
+	scope := intent.CapabilityScope
+	if scope == "" {
+		scope = "all"
+	}
+
+	var text string
+	switch scope {
+	case "skills":
+		text = sr.renderSkills()
+	case "modes":
+		text = renderModes()
+	case "doctor":
+		text = sr.renderDoctor()
+	case "sessions":
+		text = sr.renderRecentSessions(fmt.Sprintf("%s:%s", ch.Name(), msg.ConversationID))
+	case "all":
+		// Compact overview — section headings only, no full doctor probe
+		// (which hits the network). Users can drill in afterwards.
+		var b strings.Builder
+		b.WriteString(sr.helpText())
+		b.WriteString("\n")
+		b.WriteString(sr.renderSkillsCompact())
+		text = b.String()
+	default:
+		text = fmt.Sprintf("Unknown capability scope: %q. Try one of: skills, modes, doctor, sessions, all.", scope)
+	}
+
+	return ch.Send(ctx, OutboundMessage{
+		ConversationID: msg.ConversationID,
+		Text:           text,
+	})
+}
+
+// renderSkills returns a markdown-formatted skill catalog.
+func (sr *SessionRouter) renderSkills() string {
+	sr.mu.RLock()
+	loaded := sr.skills
+	sr.mu.RUnlock()
+
+	if len(loaded) == 0 {
+		return "No skills are currently installed. Skills live in `skills/<name>/SKILL.md` and are loaded at startup."
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "**Installed skills (%d)**\n\n", len(loaded))
+	for _, s := range loaded {
+		desc := s.Description
+		if desc == "" {
+			desc = "(no description)"
+		}
+		fmt.Fprintf(&b, "• **%s** — %s\n", s.Name, desc)
+	}
+	return b.String()
+}
+
+// renderSkillsCompact returns a one-line-per-skill summary, used in the
+// "all" overview where space is tight. Truncates long descriptions.
+func (sr *SessionRouter) renderSkillsCompact() string {
+	sr.mu.RLock()
+	loaded := sr.skills
+	sr.mu.RUnlock()
+
+	if len(loaded) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "**Skills available** (%d): ", len(loaded))
+	names := make([]string, 0, len(loaded))
+	for _, s := range loaded {
+		names = append(names, fmt.Sprintf("`%s`", s.Name))
+	}
+	b.WriteString(strings.Join(names, ", "))
+	b.WriteString("\n")
+	return b.String()
+}
+
+// renderModes lists the supported scan modes with short descriptions.
+// Modes are hardcoded to match the validModes set in classifyIntent.
+func renderModes() string {
+	return "**Scan modes**\n\n" +
+		"• **recon** — passive reconnaissance and attack-surface mapping (default)\n" +
+		"• **bounty** — bug-bounty oriented; aggressive recon plus light vuln checks\n" +
+		"• **pentest** — full active scanning (requires `active_enabled: true` in scope)\n" +
+		"• **ctf** — challenge-style; assumes a single in-scope target with a known goal\n" +
+		"• **code_review** — static analysis of a code repo (target must be a repo URL)\n"
+}
+
+// renderDoctor runs the health probe and returns a markdown report.
+// Skips the network LLM probe so the response stays under a few seconds.
+// Users who want the full probe can run `zoidberg doctor` from the CLI.
+func (sr *SessionRouter) renderDoctor() string {
+	sr.mu.RLock()
+	cfg := sr.cfg
+	dbPath := sr.dbPath
+	version := sr.version
+	sr.mu.RUnlock()
+
+	if version == "" {
+		// Caller forgot to wire SetVersion — degrade gracefully rather
+		// than silently report a stale version.
+		version = "unknown"
+	}
+	report := health.Check(cfg, dbPath, version, health.CheckOptions{
+		SkipLLMProbe: true, // chat-mode keeps it fast; CLI does the full probe
+	})
+	return report.Markdown() +
+		"\n\n_LLM provider live-probe was skipped for speed — run `zoidberg doctor` in a shell for the full check._"
+}
+
+// renderRecentSessions lists the most recent N sessions for the given
+// conversation key (e.g., "discord:1234"). Sessions started in other
+// channels/conversations are not visible here — this prevents the
+// multi-tenant data leak that the global ListSessions view caused.
+//
+// If conversationKey is empty, falls back to the global view (CLI use).
+func (sr *SessionRouter) renderRecentSessions(conversationKey string) string {
+	const limit = 10
+	var (
+		sessions []store.Session
+		err      error
+	)
+	if conversationKey != "" {
+		sessions, err = sr.db.ListSessionsByConversation(conversationKey, limit)
+	} else {
+		sessions, err = sr.db.ListSessions("", limit)
+	}
+	if err != nil {
+		return fmt.Sprintf("Could not list sessions: %v", err)
+	}
+	if len(sessions) == 0 {
+		return "No sessions recorded in this conversation yet. Start one with: `scan example.com for vulnerabilities`"
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "**Recent sessions in this conversation (last %d)**\n\n", len(sessions))
+	for _, s := range sessions {
+		age := formatAge(s.UpdatedAt)
+		fmt.Fprintf(&b, "• `%s` — %s on `%s` — %s — %d iter — $%.4f — %s\n",
+			shortID(s.ID, 8), s.Mode, s.Target, s.Status, s.Iteration, s.TotalCost, age)
+	}
+	return b.String()
+}
+
+// formatAge returns a coarse "Nh ago" / "Nd ago" string. Mirrors the
+// format used elsewhere in the codebase for consistency.
+func formatAge(t time.Time) string {
+	d := time.Since(t)
+	switch {
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 	}
 }
 
@@ -468,29 +831,133 @@ func (sr *SessionRouter) handleControl(ctx context.Context, ch Channel, msg Inbo
 	}
 
 	switch intent.Action {
-	case "stop", "pause":
+	case "stop":
 		managed.Cancel()
-		verb := "Stopping"
-		if intent.Action == "pause" {
-			verb = "Pausing"
-		}
 		return ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
-			Text:           fmt.Sprintf("%s scan `%s`…", verb, managed.SessionID[:8]),
+			Text:           fmt.Sprintf("Stopping scan `%s`…", shortID(managed.SessionID, 8)),
 		})
 	default:
 		return ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
-			Text:           fmt.Sprintf("Unknown action: %q. Try: stop, pause.", intent.Action),
+			Text:           fmt.Sprintf("Unknown action: %q. Try: stop. (pause/resume are not supported — the agent loop is not resumable.)", intent.Action),
 		})
 	}
 }
 
+// handleExplain answers "why is this a finding" / "what does this mean"
+// questions by looking up the actual finding row, the tool runs that
+// found it, and asking the chat LLM to walk through them. The previous
+// implementation just echoed `intent.Response`, which let the LLM
+// hallucinate from prompt context with no access to the underlying data.
+//
+// Required: intent.FindingRef set to a numeric finding ID. If the user
+// described the finding without an ID, the chat LLM should have asked
+// for one before reaching this handler.
+func (sr *SessionRouter) handleExplain(ctx context.Context, ch Channel, msg InboundMessage, intent ChatIntent) error {
+	if intent.FindingRef == "" {
+		return ch.Send(ctx, OutboundMessage{
+			ConversationID: msg.ConversationID,
+			Text:           "Which finding? Give me a finding ID (e.g. `explain finding 1234`) so I can pull the underlying tool output.",
+		})
+	}
+
+	id, err := strconv.ParseInt(strings.TrimSpace(intent.FindingRef), 10, 64)
+	if err != nil {
+		return ch.Send(ctx, OutboundMessage{
+			ConversationID: msg.ConversationID,
+			Text:           fmt.Sprintf("Couldn't parse finding ID %q. Use the numeric ID shown next to a finding.", intent.FindingRef),
+		})
+	}
+
+	finding, err := sr.db.GetFindingByID(id)
+	if err != nil {
+		return ch.Send(ctx, OutboundMessage{
+			ConversationID: msg.ConversationID,
+			Text:           fmt.Sprintf("Couldn't load finding %d: %v", id, err),
+		})
+	}
+
+	// Pull every tool run for the finding's session so the LLM has
+	// concrete evidence to point at. We don't filter by tool here — the
+	// LLM can pick the relevant one(s) from the list.
+	runs, err := sr.db.GetToolRuns(finding.SessionID)
+	if err != nil {
+		// Non-fatal: continue with finding-only context.
+		log.Printf("[channel] handleExplain: GetToolRuns: %v", err)
+	}
+
+	// Keep the prompt budget bounded — at most 8 tool runs from the
+	// session. Real recon sessions can produce 50+ runs and we don't
+	// need them all to explain a single finding.
+	const maxRuns = 8
+	if len(runs) > maxRuns {
+		runs = runs[len(runs)-maxRuns:]
+	}
+
+	var ev strings.Builder
+	for _, r := range runs {
+		fmt.Fprintf(&ev, "  - %s (run #%d): exit=%d, %d findings, %dms\n",
+			r.Tool, r.ID, r.ExitCode, r.FindingsCount, r.DurationMs)
+	}
+
+	systemPrompt := `You are Zoidberg, a security agent explaining a finding to the user. ` +
+		`Be concrete: name the tool that produced it, what the value means, why it's interesting, ` +
+		`and what the user could do next. Keep it under 250 words. Plain markdown.`
+
+	userPrompt := fmt.Sprintf(`Explain this finding:
+
+  ID:          %d
+  Type:        %s
+  Value:       %s
+  Source tool: %s
+  Confidence:  %s
+  Severity:    %s
+  Session:     %s
+  Created:     %s
+
+Tool runs in this session (recent):
+%s
+Metadata: %s`,
+		finding.ID, finding.EntityType, finding.Value, finding.SourceTool,
+		finding.Confidence, finding.Severity, finding.SessionID,
+		finding.CreatedAt.Format(time.RFC3339),
+		ev.String(),
+		truncate(finding.Metadata, 500),
+	)
+
+	resp, err := sr.router.Complete(ctx, "chat", []llm.Message{
+		{Role: "system", Content: systemPrompt},
+		{Role: "user", Content: userPrompt},
+	})
+	if err != nil {
+		return ch.Send(ctx, OutboundMessage{
+			ConversationID: msg.ConversationID,
+			Text:           fmt.Sprintf("Couldn't generate an explanation right now: %v", err),
+		})
+	}
+
+	return ch.Send(ctx, OutboundMessage{
+		ConversationID: msg.ConversationID,
+		Text:           resp.Content,
+		InThread:       true,
+	})
+}
+
 // classifyIntent calls the chat LLM to classify the user's message intent.
+//
+// The system prompt injects:
+//   - the current session state (so query/control intents make sense)
+//   - the installed skills catalog (name + description only; bodies are
+//     lazy-loaded if/when a skill actually runs)
+//   - explicit capability examples so questions like "what can you do"
+//     route to the new "capabilities" intent instead of falling through
+//     to "general" with a useless "Try: scan example.com" reply
 func (sr *SessionRouter) classifyIntent(ctx context.Context, ch Channel, msg InboundMessage) (*ChatIntent, error) {
 	key := fmt.Sprintf("%s:%s", ch.Name(), msg.ConversationID)
 	sr.mu.RLock()
 	managed, hasActive := sr.active[key]
+	loadedSkills := sr.skills
 	sr.mu.RUnlock()
 
 	sessionState := "none"
@@ -502,23 +969,39 @@ func (sr *SessionRouter) classifyIntent(ctx context.Context, ch Channel, msg Inb
 		}
 	}
 
+	// Build a compact skills index for prompt injection. We use the
+	// loader's helper to stay consistent with how the solver path
+	// presents skills. If no skills are installed we just omit the
+	// section rather than confuse the LLM with an empty list.
+	skillsBlock := ""
+	if len(loadedSkills) > 0 {
+		skillsBlock = "\n\n" + skills.SkillsIndex(loadedSkills)
+	}
+
 	systemPrompt := fmt.Sprintf(`You are Zoidberg, an autonomous security reconnaissance agent. You run CLI security tools, parse their output, and chain them together to map attack surfaces and find vulnerabilities.
 
-You are chatting with a user on %s. Your job:
+You are chatting with a user on %s. Classify the user's intent into one of these types and fill the matching fields:
 
-1. If they describe a target to scan, extract: target (domain, IP/CIDR, URL, or repo URL), mode (bounty/recon/pentest/ctf/code_review), and objective. Default mode is "recon" if unclear.
+1. "scan" — they describe a target to scan. Extract: target (domain, IP/CIDR, URL, or repo URL), mode (bounty/recon/pentest/ctf/code_review; default "recon"), objective.
 
-2. If they ask about findings, status, or cost, classify as a query. Set query_type to one of: findings, status, cost, history.
+2. "query" — they ask about findings, status, or cost of an active or past session. Set query_type to one of: findings, status, cost, history. If they ask for a specific kind of finding ("show me the subdomains", "list the IPs", "what URLs did you find"), also set entity_type to the singular canonical name (subdomain, ip, url, port, dns_record, etc.); leave empty for general "show findings" requests.
 
-3. If they say pause/stop/resume, classify as a control command with action set accordingly.
+3. "control" — they say stop or cancel. Set action to "stop". Note: pause/resume are not supported; the agent loop is not resumable.
 
-4. If they ask you to explain a finding, classify as an explain request.
+4. "explain" — they ask you to explain a specific finding. Set finding_ref to the numeric finding ID if the user mentions one (e.g. "explain finding 1234" → finding_ref="1234"). If they describe a finding without an ID, leave finding_ref empty; the handler will ask for the ID.
 
-5. For general security questions, answer briefly in the "response" field and offer to scan if relevant.
+5. "capabilities" — they ask what you can do, what skills you have, what modes you support, whether you're healthy/working, or to list past sessions. Set capability_scope to one of:
+     - "skills"   for "what skills do you have", "list your skills", "show me your abilities"
+     - "modes"    for "what modes do you support", "what kinds of scans"
+     - "doctor"   for "are you healthy", "doctor", "what's broken", "show your status", "self-test"
+     - "sessions" for "recent scans", "history", "what have you scanned", "list sessions"
+     - "all"      for vague questions like "what can you do", "help", "hi", "what are you"
 
-Current session state: %s
+6. "general" — security discussion or off-topic. Answer briefly in the "response" field. ONLY use this if none of the above types fit; prefer "capabilities" for any meta-question about Zoidberg itself.
 
-Respond as JSON matching the ChatIntent schema.`, ch.Name(), sessionState)
+Current session state: %s%s
+
+Respond as JSON matching the ChatIntent schema.`, ch.Name(), sessionState, skillsBlock)
 
 	messages := []llm.Message{
 		{Role: "system", Content: systemPrompt},
@@ -536,6 +1019,18 @@ Respond as JSON matching the ChatIntent schema.`, ch.Name(), sessionState)
 	}
 	if intent.Mode != "" && !validModes[intent.Mode] {
 		intent.Mode = "recon"
+	}
+
+	// Normalize capability_scope so the handler switch is exhaustive.
+	// Empty defaults to "all"; unknown values fall through to "all".
+	validScopes := map[string]bool{
+		"skills": true, "modes": true, "doctor": true,
+		"sessions": true, "all": true,
+	}
+	if intent.Type == "capabilities" {
+		if intent.CapabilityScope == "" || !validScopes[intent.CapabilityScope] {
+			intent.CapabilityScope = "all"
+		}
 	}
 
 	return &intent, nil
