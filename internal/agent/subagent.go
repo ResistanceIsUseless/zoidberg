@@ -640,6 +640,20 @@ func (sa *SubAgent) selectTool(agentCtx *AgentContext) (*ToolDecision, error) {
 		return nil, fmt.Errorf("no available tools for gap %q", sa.gapType)
 	}
 
+	// Subdomain-target guard (defense in depth, see agent.selectTool).
+	// Sub-agents inherit the coordinator target; same scope-expansion
+	// risk applies if the LLM tries to substitute the parent domain.
+	if isSubdomainTarget(agentCtx.Target) {
+		filtered, dropped := filterSubdomainEnumerators(available)
+		if len(dropped) > 0 {
+			log.Printf("[subagent] Subdomain target %q: excluding subdomain-enum tools: %v",
+				agentCtx.Target, dropped)
+		}
+		if len(filtered) > 0 {
+			available = filtered
+		}
+	}
+
 	// Check action queue first — discovery pivots take priority.
 	if action, ok := sa.actionQueue.Pop(); ok {
 		toolAllowed := make(map[string]bool, len(available))

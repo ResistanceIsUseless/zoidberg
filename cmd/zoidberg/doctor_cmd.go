@@ -26,6 +26,11 @@ func runDoctor(configPath, dbPath string) error {
 	// the chat-mode equivalent skips those for latency reasons.
 	report := health.Check(cfg, dbPath, version, health.CheckOptions{
 		SkipLLMProbe: false,
+		// CLI doctor is the deepest check the user runs by hand. Smoke
+		// probe each tool with --version/--help so a corrupted binary
+		// (e.g. macOS quarantine, broken dylib, partial install) is
+		// caught here instead of mid-scan.
+		SmokeProbe: true,
 	})
 
 	// Render each section to TTY using existing lipgloss styles.

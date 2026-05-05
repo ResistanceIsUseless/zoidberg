@@ -9,11 +9,14 @@
 package health
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 	"github.com/ResistanceIsUseless/zoidberg/internal/llm"
@@ -75,6 +78,7 @@ type CheckOptions struct {
 	SkipLLMProbe bool   // skip live LLM provider probes (network calls)
 	ChainsDir    string // explicit autotron chains dir; "" = auto-detect
 	FleetPath    string // explicit fleet config path; "" = ~/.zoidberg/fleet.yaml
+	SmokeProbe   bool   // exec each tool with --help to verify it actually runs
 }
 
 // Check runs every health probe against the given config and database
@@ -85,7 +89,7 @@ func Check(cfg *config.Config, dbPath, version string, opts CheckOptions) Report
 	report.Sections = append(report.Sections,
 		checkLLM(cfg, opts.SkipLLMProbe),
 		checkChains(opts.ChainsDir),
-		checkTools(),
+		checkTools(opts.SmokeProbe),
 		checkChannels(cfg),
 		checkFleet(opts.FleetPath),
 		checkDatabase(dbPath),
@@ -208,56 +212,97 @@ func checkChains(override string) Section {
 // checkTools verifies external CLI tools are on PATH. Core tools missing
 // fails the check; security tools missing only warns (zoidberg gracefully
 // skips unavailable tools at runtime).
-func checkTools() Section {
+//
+// When smokeProbe is true, also exec each found tool with its help/version
+// flag to detect "binary on PATH but actually broken" cases (corrupt
+// install, dynamic-link failure, sandboxed exec). Each probe is bounded
+// at 3s so a hung tool can't stall the doctor command.
+func checkTools(smokeProbe bool) Section {
 	sec := Section{Title: "External Tools"}
 
 	type spec struct {
-		name    string
-		install string // remediation hint shown when missing
-		core    bool   // true if missing this tool fails the section
+		name      string
+		install   string   // remediation hint shown when missing
+		core      bool     // true if missing this tool fails the section
+		probeArgs []string // args for the smoke probe (e.g. ["--version"])
 	}
 
 	tools := []spec{
 		// Core integration — required for solver / skill commands.
-		{"claude", "npm install -g @anthropic-ai/claude-code", true},
-		{"fieldkit-mcp", "go install github.com/resistanceisuseless/fieldkit-mcp@latest", true},
+		{"claude", "npm install -g @anthropic-ai/claude-code", true, []string{"--version"}},
+		{"fieldkit-mcp", "go install github.com/resistanceisuseless/fieldkit-mcp@latest", true, []string{"--help"}},
 		// Security tools — optional; scans skip missing ones.
-		{"nmap", "brew install nmap (or apt install nmap)", false},
-		{"nuclei", "go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest", false},
-		{"subfinder", "go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest", false},
-		{"httpx", "go install github.com/projectdiscovery/httpx/cmd/httpx@latest", false},
-		{"dnsx", "go install github.com/projectdiscovery/dnsx/cmd/dnsx@latest", false},
-		{"katana", "go install github.com/projectdiscovery/katana/cmd/katana@latest", false},
-		{"ffuf", "go install github.com/ffuf/ffuf/v2@latest", false},
-		{"naabu", "go install github.com/projectdiscovery/naabu/v2/cmd/naabu@latest", false},
+		{"nmap", "brew install nmap (or apt install nmap)", false, []string{"--version"}},
+		{"nuclei", "go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest", false, []string{"-version"}},
+		{"subfinder", "go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest", false, []string{"-version"}},
+		{"httpx", "go install github.com/projectdiscovery/httpx/cmd/httpx@latest", false, []string{"-version"}},
+		{"dnsx", "go install github.com/projectdiscovery/dnsx/cmd/dnsx@latest", false, []string{"-version"}},
+		{"katana", "go install github.com/projectdiscovery/katana/cmd/katana@latest", false, []string{"-version"}},
+		{"ffuf", "go install github.com/ffuf/ffuf/v2@latest", false, []string{"-V"}},
+		{"naabu", "go install github.com/projectdiscovery/naabu/v2/cmd/naabu@latest", false, []string{"-version"}},
 	}
 
 	anyCoreMissing := false
 	for _, t := range tools {
 		path, err := exec.LookPath(t.name)
-		if err == nil {
-			sec.Items = append(sec.Items, Item{
-				Status: StatusOK,
-				Label:  t.name,
-				Value:  path,
-			})
+		if err != nil {
+			if t.core {
+				sec.Items = append(sec.Items, Item{
+					Status: StatusFail, Label: t.name, Value: "NOT FOUND", Hint: t.install,
+				})
+				anyCoreMissing = true
+			} else {
+				sec.Items = append(sec.Items, Item{
+					Status: StatusWarn, Label: t.name, Value: "not found", Hint: t.install,
+				})
+			}
 			continue
 		}
 
-		if t.core {
+		// Found on PATH.
+		if !smokeProbe {
+			sec.Items = append(sec.Items, Item{Status: StatusOK, Label: t.name, Value: path})
+			continue
+		}
+
+		// Smoke-probe: exec with help/version flag and a 3s deadline.
+		// A non-zero exit is OK — many tools exit 1 on --help. We only
+		// care that the process actually ran and produced output.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		cmd := exec.CommandContext(ctx, path, t.probeArgs...)
+		out, probeErr := cmd.CombinedOutput()
+		cancel()
+
+		switch {
+		case ctx.Err() == context.DeadlineExceeded:
+			label := t.name
+			status := StatusWarn
+			if t.core {
+				status = StatusFail
+				anyCoreMissing = true
+			}
 			sec.Items = append(sec.Items, Item{
-				Status: StatusFail,
-				Label:  t.name,
-				Value:  "NOT FOUND",
-				Hint:   t.install,
+				Status: status, Label: label,
+				Value: fmt.Sprintf("hung on %s (>3s)", strings.Join(t.probeArgs, " ")),
+				Hint:  "Tool is on PATH but unresponsive — check for stuck processes or broken install",
 			})
-			anyCoreMissing = true
-		} else {
+		case probeErr != nil && len(out) == 0:
+			// Non-zero exit AND no output — likely a real failure
+			// (dyld error, missing shared library, etc).
+			status := StatusWarn
+			if t.core {
+				status = StatusFail
+				anyCoreMissing = true
+			}
 			sec.Items = append(sec.Items, Item{
-				Status: StatusWarn,
-				Label:  t.name,
-				Value:  "not found",
-				Hint:   t.install,
+				Status: status, Label: t.name,
+				Value: fmt.Sprintf("smoke probe failed: %v", probeErr),
+				Hint:  "Reinstall: " + t.install,
+			})
+		default:
+			sec.Items = append(sec.Items, Item{
+				Status: StatusOK, Label: t.name,
+				Value: fmt.Sprintf("%s (probe ok)", path),
 			})
 		}
 	}
@@ -410,7 +455,54 @@ func checkDatabase(dbPath string) Section {
 		Label:  "database",
 		Value:  fmt.Sprintf("%s (%d sessions)", dbPath, len(sessions)),
 	}}
+
+	// Free-space check on the volume hosting the DB. We refuse to run
+	// scans with <100MB free because SQLite can corrupt under ENOSPC.
+	if free, total, ok := diskFreeBytes(dbPath); ok {
+		const minFreeBytes = 100 * 1024 * 1024
+		status := StatusOK
+		hint := ""
+		if free < minFreeBytes {
+			status = StatusFail
+			sec.Status = StatusFail
+			hint = fmt.Sprintf("Free up at least %s on the volume hosting %s", humanBytes(minFreeBytes), dbPath)
+		}
+		sec.Items = append(sec.Items, Item{
+			Status: status,
+			Label:  "disk",
+			Value:  fmt.Sprintf("%s free of %s", humanBytes(free), humanBytes(total)),
+			Hint:   hint,
+		})
+	}
+
 	return sec
+}
+
+// diskFreeBytes returns free and total bytes on the filesystem hosting
+// path. Returns ok=false if the syscall fails (non-Unix, perms, etc).
+func diskFreeBytes(path string) (free, total uint64, ok bool) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return 0, 0, false
+	}
+	// Bavail is blocks available to non-root user; safer than Bfree.
+	free = uint64(st.Bavail) * uint64(st.Bsize)
+	total = uint64(st.Blocks) * uint64(st.Bsize)
+	return free, total, true
+}
+
+// humanBytes formats bytes in a short human-readable form.
+func humanBytes(n uint64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := uint64(unit), 0
+	for x := n / unit; x >= unit; x /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 // ── Markdown renderer (used by chat-mode handler) ─────────────────────────

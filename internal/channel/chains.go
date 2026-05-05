@@ -140,35 +140,50 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 		})
 	}
 
-	// 3. Active-scan / scope guards reuse the existing per-conversation
-	// concurrency cap — chains are scans for the purposes of the limit.
+	// 3. Concurrency / dedup. Single Lock covering existence check +
+	// platform cap + slot reservation prevents the TOCTOU race that
+	// startScan suffered before. See gateway.go:startScan for context.
 	key := fmt.Sprintf("%s:%s", ch.Name(), msg.ConversationID)
-	sr.mu.RLock()
-	_, hasExisting := sr.active[key]
-	sr.mu.RUnlock()
-	if hasExisting {
+	platformCfg := sr.platformConfig(ch.Name())
+
+	sr.mu.Lock()
+	if _, hasExisting := sr.active[key]; hasExisting {
+		sr.mu.Unlock()
 		return ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
 			Text: "A scan is already running in this conversation. " +
 				"Say `stop` to cancel it first.",
 		})
 	}
-
-	platformCfg := sr.platformConfig(ch.Name())
-	sr.mu.RLock()
 	platformCount := 0
 	for k := range sr.active {
 		if strings.HasPrefix(k, ch.Name()+":") {
 			platformCount++
 		}
 	}
-	sr.mu.RUnlock()
 	if platformCfg.MaxConcurrent > 0 && platformCount >= platformCfg.MaxConcurrent {
+		sr.mu.Unlock()
 		return ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
 			Text: fmt.Sprintf("Maximum concurrent scans (%d) reached. Please wait for one to finish.",
 				platformCfg.MaxConcurrent),
 		})
+	}
+	placeholder := &ManagedSession{
+		Channel:   ch,
+		ConvID:    msg.ConversationID,
+		StartedBy: msg.UserID,
+		StartedAt: time.Now(),
+	}
+	sr.active[key] = placeholder
+	sr.mu.Unlock()
+
+	rollback := func() {
+		sr.mu.Lock()
+		if sr.active[key] == placeholder {
+			delete(sr.active, key)
+		}
+		sr.mu.Unlock()
 	}
 
 	// 4. Resolve full chain path + load (catalog only stored summary).
@@ -178,10 +193,53 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 	chainPath := filepath.Join(chainsDir, summary.Name+".yaml")
 	chain, err := autotron.LoadChain(chainPath)
 	if err != nil {
+		rollback()
 		return ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
 			Text:           fmt.Sprintf("Couldn't load chain `%s`: %v", summary.Name, err),
 		})
+	}
+
+	// Refuse chains that explicitly require a scope file — chat mode
+	// has no per-conversation scope wiring yet, so passing an empty
+	// pkgscope.Scope{} would silently bypass the chain author's intent.
+	if chain.ScopeRequired {
+		rollback()
+		return ch.Send(ctx, OutboundMessage{
+			ConversationID: msg.ConversationID,
+			Text: fmt.Sprintf("Chain `%s` requires a scope file (scope_required: true). "+
+				"Chat mode cannot supply scopes yet — run it from a shell: "+
+				"`zoidberg run %s --target %s --scope path/to/scope.yaml`",
+				summary.Name, summary.Name, sanitized),
+			InThread: true,
+		})
+	}
+
+	// Refuse chains containing active steps. Active probing requires
+	// explicit scope acknowledgement (active_enabled in scope file);
+	// chat-mode has no scope, so any active step would run with neither
+	// a scope check nor user consent. CLI is the only path for active.
+	if chain.ActiveRequired {
+		rollback()
+		return ch.Send(ctx, OutboundMessage{
+			ConversationID: msg.ConversationID,
+			Text: fmt.Sprintf("Chain `%s` performs active scanning (active_required: true). "+
+				"Chat mode is passive-only — run it from a shell with a scope file that sets "+
+				"active_enabled: true: `zoidberg run %s --target %s --scope path/to/scope.yaml`",
+				summary.Name, summary.Name, sanitized),
+			InThread: true,
+		})
+	}
+	for _, step := range chain.Steps {
+		if step.Active {
+			rollback()
+			return ch.Send(ctx, OutboundMessage{
+				ConversationID: msg.ConversationID,
+				Text: fmt.Sprintf("Chain `%s` contains an active step (`%s`). "+
+					"Chat mode is passive-only.", summary.Name, step.ID),
+				InThread: true,
+			})
+		}
 	}
 
 	// 5. Create a session record so chain runs show up in history
@@ -189,6 +247,7 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 	// recent-sessions view can distinguish them.
 	sessionID, err := sr.db.CreateSession(sanitized, "chain:"+summary.Name, chain.Description)
 	if err != nil {
+		rollback()
 		return fmt.Errorf("create session: %w", err)
 	}
 	if err := sr.db.SetSessionConversationKey(sessionID, key); err != nil {
@@ -197,18 +256,11 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 
 	runCtx, cancel := context.WithCancel(ctx)
 
-	managed := &ManagedSession{
-		SessionID: sessionID,
-		Agent:     nil, // chain runs have no agent loop
-		Channel:   ch,
-		ConvID:    msg.ConversationID,
-		Cancel:    cancel,
-		StartedBy: msg.UserID,
-		StartedAt: time.Now(),
-	}
-
+	// Promote placeholder to fully-populated managed session.
 	sr.mu.Lock()
-	sr.active[key] = managed
+	placeholder.SessionID = sessionID
+	placeholder.Cancel = cancel
+	managed := placeholder
 	startSink := sr.scanStartSink
 	stopSink := sr.scanStopSink
 	sr.mu.Unlock()
@@ -244,22 +296,11 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 			Logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})),
 		}
 
-		// Chain-declared scope requirement: we don't have a per-session
-		// scope file in chat mode, so refuse rather than running with
-		// no scope at all (which the chain author marked as required).
-		if chain.ScopeRequired {
-			_ = ch.Send(context.Background(), OutboundMessage{
-				ConversationID: msg.ConversationID,
-				Text: fmt.Sprintf("Chain `%s` requires a scope file (scope_required: true). "+
-					"Chat mode cannot supply scopes yet — run it from the CLI: "+
-					"`zoidberg run %s --target %s --scope path/to/scope.yaml`",
-					summary.Name, summary.Name, sanitized),
-				InThread: true,
-			})
-			return
-		}
 		// Pre-empty scope so Runner.Run skips scope checks but still
-		// runs ValidateTarget upstream of any active step.
+		// runs ValidateTarget upstream of any active step. We've already
+		// rejected chains with ScopeRequired or any active step above,
+		// so this is safe — the empty Scope cannot enable an active
+		// probe that would otherwise have been gated.
 		runner.Scope = &pkgscope.Scope{}
 
 		// Best-effort audit log; failure is non-fatal.

@@ -314,6 +314,13 @@ type WebUIConfig struct {
 	Listen      string `yaml:"listen"`
 	AutotronURL string `yaml:"autotron_url"` // e.g. http://localhost:8090
 	ScoresDB    string `yaml:"scores_db"`    // path to LLM-Eval scores.db
+
+	// AllowedOrigins is the WebSocket Origin allowlist. Empty defaults
+	// to same-origin only (loopback variants of the listen address).
+	// Set to ["*"] to disable the check entirely (NOT recommended —
+	// any page in the user's browser could mount a websocket to the
+	// dashboard and exfiltrate scan events).
+	AllowedOrigins []string `yaml:"allowed_origins"`
 }
 
 // ToolsConfig controls tool manifest discovery.

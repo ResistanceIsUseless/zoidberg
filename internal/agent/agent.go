@@ -504,6 +504,21 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 		default:
 		}
 
+		// Hard stop on per-session cost ceiling. Without this guard the
+		// single-agent loop (the default chat path) had no spending
+		// limit — only the multi-agent coordinator enforced
+		// MaxCostPerSession. A misbehaving plan or a cost-runaway tool
+		// could rack up unbounded LLM spend before max_iterations.
+		if max := a.config.Budget.MaxCostPerSession; max > 0 {
+			if costs := a.router.GetCostSession(); costs.TotalCost >= max {
+				reason := fmt.Sprintf("reached max session cost ($%.4f >= $%.4f)", costs.TotalCost, max)
+				a.emit("done", EventDone{Reason: reason, Iterations: 0})
+				a.store.UpdateSessionStatus(sessionID, "done")
+				log.Printf("[agent] %s", reason)
+				return nil
+			}
+		}
+
 		// Refresh session state.
 		session, err = a.store.GetSession(sessionID)
 		if err != nil {
@@ -806,6 +821,21 @@ func (a *Agent) selectToolForEnrichment(ctx context.Context, gap *EnrichmentGap)
 	}
 	if len(available) == 0 {
 		return nil, fmt.Errorf("no available tools for technique %s on %s", gap.Technique, gap.Entity.Value)
+	}
+
+	// Subdomain-target guard. The "target" of an enrichment is the
+	// entity being enriched; if that entity is itself a subdomain
+	// (api.example.com), running subfinder/subscope on it produces
+	// no children and tempts the LLM to scope-expand to the parent.
+	if isSubdomainTarget(gap.Entity.Value) {
+		filtered, dropped := filterSubdomainEnumerators(available)
+		if len(dropped) > 0 {
+			log.Printf("[enrichment] Subdomain entity %q: excluding subdomain-enum tools: %v",
+				gap.Entity.Value, dropped)
+		}
+		if len(filtered) > 0 {
+			available = filtered
+		}
 	}
 
 	// Load completed enrichments for context.

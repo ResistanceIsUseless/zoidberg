@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"time"
 
 	"nhooyr.io/websocket"
 
@@ -300,13 +301,28 @@ func (h *wsHub) run() {
 
 // handleWS upgrades an HTTP connection to WebSocket and streams events.
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true, // Allow connections from any origin (dev).
-	})
+	opts := &websocket.AcceptOptions{}
+	allowed := s.config.WebUI.AllowedOrigins
+	switch {
+	case len(allowed) == 1 && allowed[0] == "*":
+		// Explicit opt-out (dev only). Honor it but warn loudly.
+		opts.InsecureSkipVerify = true
+		log.Printf("[webui] WARNING: WebSocket origin check DISABLED (allowed_origins: ['*']). " +
+			"Any page in the user's browser can stream scan events.")
+	case len(allowed) > 0:
+		opts.OriginPatterns = allowed
+	default:
+		// Default: same-origin only. nhooyr/websocket compares against r.Host.
+		// No OriginPatterns => only Origin == Host accepted.
+	}
+
+	conn, err := websocket.Accept(w, r, opts)
 	if err != nil {
-		log.Printf("[webui] WebSocket accept failed: %v", err)
+		log.Printf("[webui] WebSocket accept failed (origin=%q host=%q): %v",
+			r.Header.Get("Origin"), r.Host, err)
 		return
 	}
+	defer conn.Close(websocket.StatusInternalError, "server closing")
 
 	client := &wsClient{
 		conn: conn,
@@ -315,13 +331,48 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.hub.register(client)
 	defer s.hub.unregister(client)
 
-	// Write pump: send messages from the channel to the WebSocket.
-	ctx := r.Context()
-	for msg := range client.send {
-		err := conn.Write(ctx, websocket.MessageText, msg)
-		if err != nil {
-			log.Printf("[webui] WebSocket write error: %v", err)
+	// Read pump: drain inbound frames and watch for client disconnect.
+	// Without this, a half-open TCP connection leaks the write goroutine
+	// because nhooyr's library needs reads to detect close. We don't
+	// process inbound messages — the WS is one-way (server → client) —
+	// but we MUST read to keep the connection healthy.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go func() {
+		defer cancel()
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return // client disconnect or ctx canceled
+			}
+		}
+	}()
+
+	// Write pump with periodic ping to detect dead peers.
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
 			return
+		case msg, ok := <-client.send:
+			if !ok {
+				return
+			}
+			writeCtx, wcancel := context.WithTimeout(ctx, 10*time.Second)
+			err := conn.Write(writeCtx, websocket.MessageText, msg)
+			wcancel()
+			if err != nil {
+				log.Printf("[webui] WebSocket write error: %v", err)
+				return
+			}
+		case <-ticker.C:
+			pingCtx, pcancel := context.WithTimeout(ctx, 10*time.Second)
+			err := conn.Ping(pingCtx)
+			pcancel()
+			if err != nil {
+				log.Printf("[webui] WebSocket ping failed: %v", err)
+				return
+			}
 		}
 	}
 }

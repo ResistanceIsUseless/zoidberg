@@ -17,6 +17,19 @@ func (s *Server) SetOperator(op *operator.Operator) {
 
 // handleChat handles POST /api/chat — sends a message to the operator and
 // returns the AI response with any tools that were called.
+//
+// NOTE: This endpoint routes through operator.Operator.Chat, which bypasses
+// the SessionRouter (channel.SessionRouter) used by Slack/CLI chat. That
+// means none of the gateway-level guards apply here:
+//   - No scope/ValidateTarget pre-check (per-tool runner is the only line of defense)
+//   - No conversation_key isolation for /explain
+//   - No chain support (chains are SessionRouter-only)
+//   - No active-step refusal (relies on tool manifests being passive-tagged)
+//
+// Migration plan: route /api/chat through channel.SessionRouter via a new
+// "webui" Channel adapter so all four chat surfaces share guards. Until
+// then, treat this endpoint as a power-user surface — do not expose it
+// over the public internet without an additional auth layer.
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "use POST")

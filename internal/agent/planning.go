@@ -384,6 +384,21 @@ func (a *Agent) selectToolForStep(ctx context.Context, sessionID string, agentCt
 		return nil, fmt.Errorf("no available tools for step %q", step.Phase)
 	}
 
+	// Subdomain-target guard (defense in depth — see selectTool in agent.go).
+	// Plan-guided selection must obey the same rule: never enumerate
+	// subdomains of a target that's already a leaf hostname, which the
+	// LLM would otherwise be tempted to do by rewriting the parent.
+	if isSubdomainTarget(agentCtx.Target) {
+		filtered, dropped := filterSubdomainEnumerators(available)
+		if len(dropped) > 0 {
+			log.Printf("[planner] Subdomain target %q: excluding subdomain-enum tools: %v",
+				agentCtx.Target, dropped)
+		}
+		if len(filtered) > 0 {
+			available = filtered
+		}
+	}
+
 	// Fetch annotations for preset-aware tool selection (Change 5.3).
 	annotations, _ := a.store.GetTargetAnnotations(sessionID)
 

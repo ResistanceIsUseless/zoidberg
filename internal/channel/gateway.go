@@ -77,15 +77,11 @@ type OutboundMessage struct {
 
 // ChatIntent represents the conversation LLM's classification of user intent.
 type ChatIntent struct {
-	// Type classifies the intent:
-	//   "scan"         — start a security scan
-	//   "query"        — ask about findings from current or past session
-	//   "control"      — pause, resume, or stop a running session
-	//   "explain"      — request deeper explanation of a specific finding
-	//   "capabilities" — ask what zoidberg can do, list skills/modes/sessions,
-	//                    or request a health check (chat-mode `doctor`)
-	//   "general"      — security discussion, help, or off-topic
-	Type string `json:"type"`
+	// Type classifies the intent. The enum tag constrains the LLM to
+	// these exact strings via structured-output schema; anything else
+	// triggers a re-prompt or a hard rejection rather than a silent
+	// fallthrough to Route's default case.
+	Type string `json:"type" enum:"scan,chain,query,control,explain,capabilities,general"`
 
 	// Scan fields
 	Target    string `json:"target,omitempty"`
@@ -418,39 +414,57 @@ func (sr *SessionRouter) startScan(ctx context.Context, ch Channel, msg InboundM
 
 	key := fmt.Sprintf("%s:%s", ch.Name(), msg.ConversationID)
 
-	// Check for existing active session.
-	sr.mu.RLock()
-	existing, hasExisting := sr.active[key]
-	sr.mu.RUnlock()
-
-	if hasExisting {
+	// Single-lock dedup + concurrency check. The previous RLock-then-Lock
+	// split was a TOCTOU race: two concurrent inbound messages could both
+	// pass the existence check, both create a session, and the second
+	// goroutine's managed entry would overwrite the first — leaking the
+	// first scan's lifecycle (no stop sink, untrackable). We hold the
+	// write lock for the whole reservation so concurrent dupes serialize.
+	sr.mu.Lock()
+	if existing, hasExisting := sr.active[key]; hasExisting {
+		sr.mu.Unlock()
 		return ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
 			Text: fmt.Sprintf("A scan is already running in this conversation (session `%s`). "+
 				"Say `stop` to cancel it first, or wait for it to complete.", shortID(existing.SessionID, 8)),
 		})
 	}
-
-	// Check concurrent scan limit.
 	platformCfg := sr.platformConfig(ch.Name())
-	sr.mu.RLock()
 	platformCount := 0
 	for k := range sr.active {
 		if strings.HasPrefix(k, ch.Name()+":") {
 			platformCount++
 		}
 	}
-	sr.mu.RUnlock()
 	if platformCfg.MaxConcurrent > 0 && platformCount >= platformCfg.MaxConcurrent {
+		sr.mu.Unlock()
 		return ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
 			Text:           fmt.Sprintf("Maximum concurrent scans (%d) reached. Please wait for one to finish.", platformCfg.MaxConcurrent),
 		})
 	}
 
+	// Reserve the slot before any DB / agent setup so a slow CreateSession
+	// can't admit a second concurrent dupe through the door we just locked.
+	// We use a placeholder ManagedSession that the goroutine fills in.
+	placeholder := &ManagedSession{
+		Channel:   ch,
+		ConvID:    msg.ConversationID,
+		StartedBy: msg.UserID,
+		StartedAt: time.Now(),
+	}
+	sr.active[key] = placeholder
+	sr.mu.Unlock()
+
 	// Create session in store.
 	sessionID, err := sr.db.CreateSession(sanitized, mode, objective)
 	if err != nil {
+		// Roll back the placeholder reservation on failure.
+		sr.mu.Lock()
+		if sr.active[key] == placeholder {
+			delete(sr.active, key)
+		}
+		sr.mu.Unlock()
 		return fmt.Errorf("create session: %w", err)
 	}
 
@@ -466,18 +480,12 @@ func (sr *SessionRouter) startScan(ctx context.Context, ch Channel, msg InboundM
 
 	runCtx, cancel := context.WithCancel(ctx)
 
-	managed := &ManagedSession{
-		SessionID: sessionID,
-		Agent:     ag,
-		Channel:   ch,
-		ConvID:    msg.ConversationID,
-		Cancel:    cancel,
-		StartedBy: msg.UserID,
-		StartedAt: time.Now(),
-	}
-
+	// Promote placeholder to fully-populated managed session.
 	sr.mu.Lock()
-	sr.active[key] = managed
+	placeholder.SessionID = sessionID
+	placeholder.Agent = ag
+	placeholder.Cancel = cancel
+	managed := placeholder
 	startSink := sr.scanStartSink
 	stopSink := sr.scanStopSink
 	sr.mu.Unlock()
@@ -760,6 +768,8 @@ func (sr *SessionRouter) renderSkills() string {
 		}
 		fmt.Fprintf(&b, "• **%s** — %s\n", s.Name, desc)
 	}
+	b.WriteString("\n_Skills are guidance docs the agent consults during scans — they are not directly invokable from chat. " +
+		"To run a skill standalone, use `zoidberg run <skill>` from a shell._\n")
 	return b.String()
 }
 
@@ -931,7 +941,22 @@ func (sr *SessionRouter) handleExplain(ctx context.Context, ch Channel, msg Inbo
 	if err != nil {
 		return ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
-			Text:           fmt.Sprintf("Couldn't load finding %d: %v", id, err),
+			Text:           fmt.Sprintf("Couldn't load finding %d: not found.", id),
+		})
+	}
+
+	// Cross-conversation isolation: a finding can only be explained from
+	// the conversation it was produced in. Without this check, any
+	// authorized user in any channel could read findings from sessions
+	// started by other users / other channels just by guessing IDs.
+	requesterKey := fmt.Sprintf("%s:%s", ch.Name(), msg.ConversationID)
+	owner, ownerErr := sr.db.GetSession(finding.SessionID)
+	if ownerErr != nil || owner.ConversationKey == "" || owner.ConversationKey != requesterKey {
+		// Same response as the not-found branch — don't disclose that
+		// the ID exists in another scope.
+		return ch.Send(ctx, OutboundMessage{
+			ConversationID: msg.ConversationID,
+			Text:           fmt.Sprintf("Couldn't load finding %d: not found.", id),
 		})
 	}
 

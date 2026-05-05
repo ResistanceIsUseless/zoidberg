@@ -482,13 +482,27 @@ func (r *Runner) runInternal(ctx context.Context, manifest *ToolManifest, vars m
 		cmd.Stdin = stdinReader
 	}
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	// Cap captured stdout/stderr at 8 MiB each so a runaway tool
+	// (subfinder on a busy zone, nuclei -v, ffuf with a huge wordlist)
+	// can't OOM the agent. Anything beyond the cap is dropped and a
+	// truncation marker is appended so parsers see a clean cutoff.
+	const maxOutputBytes = 8 << 20
+	stdout := &cappedBuffer{cap: maxOutputBytes}
+	stderr := &cappedBuffer{cap: maxOutputBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	err := cmd.Run()
 	result.Stdout = stdout.Bytes()
 	result.Stderr = stderr.Bytes()
+	if stdout.truncated {
+		log.Printf("[runner] %s: stdout truncated at %d bytes (%d dropped)",
+			manifest.Name, maxOutputBytes, stdout.dropped)
+	}
+	if stderr.truncated {
+		log.Printf("[runner] %s: stderr truncated at %d bytes (%d dropped)",
+			manifest.Name, maxOutputBytes, stderr.dropped)
+	}
 	result.Duration = time.Since(start)
 
 	// If output_file was used, read the file contents as stdout for parsing.
@@ -681,3 +695,42 @@ func (r *Runner) resolveBinary(binary string) string {
 	}
 	return ""
 }
+
+// cappedBuffer is an io.Writer that buffers up to `cap` bytes and
+// silently discards anything beyond. The first time it overflows it
+// appends a single "[truncated]" marker so parsers see a clean tail.
+// Concurrent-safe is NOT required — exec.Cmd.Stdout/Stderr writes are
+// serialized inside os/exec.
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	cap       int
+	dropped   int
+	truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	remaining := c.cap - c.buf.Len()
+	if remaining <= 0 {
+		// Fully truncated.
+		if !c.truncated {
+			c.truncated = true
+			c.buf.WriteString("\n[truncated]\n")
+		}
+		c.dropped += n
+		return n, nil // pretend the write succeeded so the tool keeps running
+	}
+	if n > remaining {
+		c.buf.Write(p[:remaining])
+		if !c.truncated {
+			c.truncated = true
+			c.buf.WriteString("\n[truncated]\n")
+		}
+		c.dropped += n - remaining
+		return n, nil
+	}
+	c.buf.Write(p)
+	return n, nil
+}
+
+func (c *cappedBuffer) Bytes() []byte { return c.buf.Bytes() }
