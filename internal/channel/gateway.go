@@ -107,9 +107,16 @@ type ChatIntent struct {
 	//   "modes"    — list scan modes (bounty/recon/pentest/ctf/code_review)
 	//   "doctor"   — full health report (LLM/tools/channels/db)
 	//   "sessions" — recent sessions across all conversations
+	//   "chains"   — list available autotron chains (deterministic pipelines)
 	//   "all"      — short overview of every above category
 	// Empty defaults to "all".
 	CapabilityScope string `json:"capability_scope,omitempty"`
+
+	// Chain fields — the user wants to run a deterministic autotron
+	// pipeline (no agent loop) by name. ChainName is the filename stem
+	// of a chain YAML in the configured chains-dir. Target is reused
+	// from the scan fields above.
+	ChainName string `json:"chain_name,omitempty"`
 
 	// General fields — direct reply for non-scan requests
 	Response string `json:"response,omitempty"`
@@ -174,6 +181,21 @@ type SessionRouter struct {
 	// `const version` in cmd/zoidberg/main.go so chat-mode and CLI
 	// doctor agree on the build identity.
 	version string
+
+	// chainsDir is the directory autotron chain YAML files live in.
+	// Set via SetChainsDir(); empty disables the "run <chain>" intent
+	// (the classifier won't see any chains in its prompt and the chain
+	// handler will refuse to dispatch). The directory itself is also
+	// referenced by handleChain when loading the full chain definition
+	// from disk.
+	chainsDir string
+
+	// chainCatalog is the cached list of chain summaries built from
+	// chainsDir at SetChainsDir time. We parse YAML headers once at
+	// startup so the per-message classifier prompt and the
+	// handleCapabilities renderer can both read it without re-scanning
+	// the filesystem on every Discord message.
+	chainCatalog []ChainSummary
 }
 
 // NewSessionRouter creates a SessionRouter with all dependencies wired.
@@ -245,6 +267,31 @@ func (sr *SessionRouter) SetVersion(v string) {
 	sr.version = v
 }
 
+// SetChainsDir installs the autotron chains directory and rebuilds the
+// chain catalog. Pass the empty string to clear it (chains intent will
+// refuse to dispatch). Catalog parsing failures are logged inside
+// loadChainCatalog and never returned — a single bad chain file must
+// not break chat-mode startup.
+//
+// Call once at agent-mode startup, after resolveAutotronChainsDir.
+func (sr *SessionRouter) SetChainsDir(dir string) {
+	catalog := loadChainCatalog(dir)
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sr.chainsDir = dir
+	sr.chainCatalog = catalog
+}
+
+// ChainCatalog returns a snapshot of the current chain catalog. Used by
+// tests and by the doctor renderer.
+func (sr *SessionRouter) ChainCatalog() []ChainSummary {
+	sr.mu.RLock()
+	defer sr.mu.RUnlock()
+	out := make([]ChainSummary, len(sr.chainCatalog))
+	copy(out, sr.chainCatalog)
+	return out
+}
+
 // ActiveSessions returns a snapshot of currently running channel-triggered scans.
 func (sr *SessionRouter) ActiveSessions() []*ManagedSession {
 	sr.mu.RLock()
@@ -279,6 +326,10 @@ func (sr *SessionRouter) Route(ctx context.Context, ch Channel, msg InboundMessa
 	case "scan":
 		if err := sr.startScan(ctx, ch, msg, *intent); err != nil {
 			log.Printf("[channel] startScan failed: %v", err)
+		}
+	case "chain":
+		if err := sr.handleChain(ctx, ch, msg, *intent); err != nil {
+			log.Printf("[channel] handleChain failed: %v", err)
 		}
 	case "query":
 		if err := sr.handleQuery(ctx, ch, msg, *intent); err != nil {
@@ -323,11 +374,15 @@ func (sr *SessionRouter) Route(ctx context.Context, ch Channel, msg InboundMessa
 func (sr *SessionRouter) helpText() string {
 	sr.mu.RLock()
 	skillCount := len(sr.skills)
+	chainCount := len(sr.chainCatalog)
 	sr.mu.RUnlock()
 
 	var b strings.Builder
 	b.WriteString("Hi — I'm Zoidberg, an autonomous security recon agent. Here's what you can ask me:\n\n")
 	b.WriteString("• **Run a scan** — e.g. `scan example.com for vulnerabilities` (modes: bounty, recon, pentest, ctf, code_review)\n")
+	if chainCount > 0 {
+		fmt.Fprintf(&b, "• **Run a chain** — e.g. `run subscope-quick on example.com` (%d chains available; ask `what chains do you have`)\n", chainCount)
+	}
 	b.WriteString("• **Check status** — `status`, `cost`, or `findings` for the active scan\n")
 	b.WriteString("• **Control a scan** — `pause` or `stop`\n")
 	if skillCount > 0 {
@@ -666,6 +721,8 @@ func (sr *SessionRouter) handleCapabilities(ctx context.Context, ch Channel, msg
 		text = sr.renderDoctor()
 	case "sessions":
 		text = sr.renderRecentSessions(fmt.Sprintf("%s:%s", ch.Name(), msg.ConversationID))
+	case "chains":
+		text = sr.renderChains()
 	case "all":
 		// Compact overview — section headings only, no full doctor probe
 		// (which hits the network). Users can drill in afterwards.
@@ -977,33 +1034,37 @@ func (sr *SessionRouter) classifyIntent(ctx context.Context, ch Channel, msg Inb
 	if len(loadedSkills) > 0 {
 		skillsBlock = "\n\n" + skills.SkillsIndex(loadedSkills)
 	}
+	chainsBlock := sr.chainsBlock()
 
 	systemPrompt := fmt.Sprintf(`You are Zoidberg, an autonomous security reconnaissance agent. You run CLI security tools, parse their output, and chain them together to map attack surfaces and find vulnerabilities.
 
 You are chatting with a user on %s. Classify the user's intent into one of these types and fill the matching fields:
 
-1. "scan" — they describe a target to scan. Extract: target (domain, IP/CIDR, URL, or repo URL), mode (bounty/recon/pentest/ctf/code_review; default "recon"), objective.
+1. "scan" — they describe a target to scan with the autonomous agent loop. Extract: target (domain, IP/CIDR, URL, or repo URL), mode (bounty/recon/pentest/ctf/code_review; default "recon"), objective.
 
-2. "query" — they ask about findings, status, or cost of an active or past session. Set query_type to one of: findings, status, cost, history. If they ask for a specific kind of finding ("show me the subdomains", "list the IPs", "what URLs did you find"), also set entity_type to the singular canonical name (subdomain, ip, url, port, dns_record, etc.); leave empty for general "show findings" requests.
+2. "chain" — they want to run a specific named autotron chain (deterministic pipeline, no LLM in the loop) on a target. Triggers: "run <chain-name>", "use the <chain-name> chain", "run pipeline <name>", "kick off <name> on <target>". Extract: chain_name (the exact name from the catalog below) and target. Only classify as "chain" if chain_name matches one in the catalog; otherwise treat the request as "scan". If the user clearly wants a chain but did not name one, set type="chain" and leave chain_name empty so the handler can list options.
 
-3. "control" — ONLY when there is an ACTIVE running scan in this conversation AND the user wants to halt it. Triggers: bare "stop", "cancel", "abort", "kill the scan". Do NOT classify as control if there is no active scan in the session state above. Do NOT classify as control just because the user said "run", "go", "start" — those are scan or capabilities. Set action to "stop".
+3. "query" — they ask about findings, status, or cost of an active or past session. Set query_type to one of: findings, status, cost, history. If they ask for a specific kind of finding ("show me the subdomains", "list the IPs", "what URLs did you find"), also set entity_type to the singular canonical name (subdomain, ip, url, port, dns_record, etc.); leave empty for general "show findings" requests.
 
-4. "explain" — they ask you to explain a specific finding. Set finding_ref to the numeric finding ID if the user mentions one (e.g. "explain finding 1234" → finding_ref="1234"). If they describe a finding without an ID, leave finding_ref empty; the handler will ask for the ID.
+4. "control" — ONLY when there is an ACTIVE running scan in this conversation AND the user wants to halt it. Triggers: bare "stop", "cancel", "abort", "kill the scan". Do NOT classify as control if there is no active scan in the session state above. Do NOT classify as control just because the user said "run", "go", "start" — those are scan/chain/capabilities. Set action to "stop".
 
-5. "capabilities" — they ask what you can do, what skills you have, what modes you support, whether you're healthy/working, or to list past sessions. Set capability_scope to one of:
+5. "explain" — they ask you to explain a specific finding. Set finding_ref to the numeric finding ID if the user mentions one (e.g. "explain finding 1234" → finding_ref="1234"). If they describe a finding without an ID, leave finding_ref empty; the handler will ask for the ID.
+
+6. "capabilities" — they ask what you can do, what skills you have, what modes you support, what chains are available, whether you're healthy/working, or to list past sessions. Set capability_scope to one of:
      - "skills"   for "what skills do you have", "list your skills", "show me your abilities", "what tools can you use"
      - "modes"    for "what modes do you support", "what kinds of scans"
+     - "chains"   for "what chains do you have", "list your pipelines", "what autotron chains are available"
      - "doctor"   for ANY meta-health/diagnostic question about zoidberg itself, including: "are you healthy", "are you working", "are you ok", "doctor", "healthcheck", "health check", "self test", "self-test", "self diagnostic", "self-diagnostic", "run diagnostics", "system check", "status check", "what's broken", "show your status", "are tools available", "are your providers up"
      - "sessions" for "recent scans", "history", "what have you scanned", "list sessions"
      - "all"      for vague questions like "what can you do", "help", "hi", "what are you", "what tools do you have access to" (when asking about zoidberg's capabilities generally)
 
    IMPORTANT: any request to "run" or "do" a healthcheck/diagnostic/self-test on ZOIDBERG ITSELF is capabilities/doctor, NOT a scan and NOT control. The user is asking zoidberg to inspect itself, not to scan a target.
 
-6. "general" — security discussion or off-topic. Answer briefly in the "response" field. ONLY use this if none of the above types fit; prefer "capabilities" for any meta-question about Zoidberg itself.
+7. "general" — security discussion or off-topic. Answer briefly in the "response" field. ONLY use this if none of the above types fit; prefer "capabilities" for any meta-question about Zoidberg itself.
 
-Current session state: %s%s
+Current session state: %s%s%s
 
-Respond as JSON matching the ChatIntent schema.`, ch.Name(), sessionState, skillsBlock)
+Respond as JSON matching the ChatIntent schema.`, ch.Name(), sessionState, skillsBlock, chainsBlock)
 
 	messages := []llm.Message{
 		{Role: "system", Content: systemPrompt},
@@ -1027,7 +1088,7 @@ Respond as JSON matching the ChatIntent schema.`, ch.Name(), sessionState, skill
 	// Empty defaults to "all"; unknown values fall through to "all".
 	validScopes := map[string]bool{
 		"skills": true, "modes": true, "doctor": true,
-		"sessions": true, "all": true,
+		"sessions": true, "chains": true, "all": true,
 	}
 	if intent.Type == "capabilities" {
 		if intent.CapabilityScope == "" || !validScopes[intent.CapabilityScope] {

@@ -1101,6 +1101,16 @@ func runAgentMode(
 	sr.SetDBPath(dbPath)
 	sr.SetVersion(version)
 
+	// Wire the autotron chains directory so users can ask the bot to
+	// "run <chain> on <target>" without dropping to a shell. Resolution
+	// uses the same probe order as the operator REPL and chat.
+	if chainsDir, ok := resolveAutotronChainsDir(""); ok {
+		sr.SetChainsDir(chainsDir)
+		fmt.Println(ui.KV("Chains dir", fmt.Sprintf("%s (%d chains)", chainsDir, countChainFiles(chainsDir))))
+	} else {
+		log.Printf("[agent-mode] No autotron chains directory found; chain intents will be unavailable.")
+	}
+
 	// Determine which channels to activate: --channel flags override config.
 	var activeChs []channel.Channel
 
