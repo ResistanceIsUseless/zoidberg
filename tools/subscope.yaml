@@ -1,6 +1,6 @@
 # tools/subscope.yaml
 name: subscope
-description: "Compound subdomain enumeration — wraps subfinder+httpx+shuffledns+alterx with wildcard filtering, cloud detection, geographic DNS, and structured JSON output. Includes HTTP probing for domain validation. Best results when given a root/apex domain (e.g. 'example.com') rather than a subdomain. Preferred over individual subdomain tools."
+description: "Compound subdomain enumeration — wraps subfinder+httpx+shuffledns+alterx with wildcard filtering, cloud detection, geographic DNS, and structured JSON output. Includes HTTP probing for domain validation. Use ONLY when the target is an apex domain (e.g. 'example.com'). DO NOT use when the target is already a subdomain (e.g. 'api.example.com') — there is nothing to enumerate and rewriting the target to its parent is a scope-expansion violation. The user's target is the scope; never substitute the parent. Preferred over individual subdomain tools when a subdomain enumeration IS warranted."
 install: "go install -v github.com/resistanceisuseless/subscope/cmd/subscope@latest"
 command: "subscope -d {target} -o {output_file} -f json {flags}"
 timeout: 600  # longer timeout — runs a full pipeline internally

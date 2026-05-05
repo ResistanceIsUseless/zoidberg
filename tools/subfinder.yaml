@@ -1,13 +1,12 @@
 # tools/subfinder.yaml
 name: subfinder
-description: "Passive subdomain enumeration — queries multiple sources for subdomains of a target domain. Best results when given a root/apex domain (e.g. 'example.com') rather than a subdomain (e.g. 'www.example.com'). If the target is already a subdomain, consider passing the parent domain instead."
+description: "Passive subdomain enumeration — queries multiple sources for subdomains of a target apex domain (e.g. 'example.com'). DO NOT use when the target is already a subdomain (e.g. 'api.example.com'); there is nothing to enumerate and rewriting the target to its parent is a scope-expansion violation. The user's target is the scope; never substitute the parent."
 install: "go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest"
 command: "subfinder -d {target} -silent -json"
 timeout: 300
 
 timeout_tips:
   - "Ensure API keys are configured: subfinder is much faster with sources like SecurityTrails, Shodan, etc."
-  - "Target the apex domain: 'example.com' not 'www.example.com' for best results"
 
 requires: []
 produces:

@@ -324,3 +324,37 @@ func TestPriorityChainsExist(t *testing.T) {
 		}
 	}
 }
+
+// --- filterSubdomainEnumerators ---
+
+func TestFilterSubdomainEnumerators(t *testing.T) {
+	in := []tools.ToolSummary{
+		{Name: "subfinder", Produces: []string{"subdomain"}},
+		{Name: "subscope", Produces: []string{"subdomain", "domain", "ip"}},
+		{Name: "httpx", Produces: []string{"endpoint", "technology"}},
+		{Name: "dnsx", Produces: []string{"dns_record", "ip"}},
+		{Name: "nuclei", Produces: []string{"vulnerability"}},
+		{Name: "no_produces", Produces: nil},
+	}
+	kept, dropped := filterSubdomainEnumerators(in)
+
+	wantDropped := map[string]bool{"subfinder": true, "subscope": true}
+	if len(dropped) != len(wantDropped) {
+		t.Errorf("dropped count: got %d, want %d", len(dropped), len(wantDropped))
+	}
+	for _, name := range dropped {
+		if !wantDropped[name] {
+			t.Errorf("unexpectedly dropped %q", name)
+		}
+	}
+
+	wantKept := map[string]bool{"httpx": true, "dnsx": true, "nuclei": true, "no_produces": true}
+	if len(kept) != len(wantKept) {
+		t.Errorf("kept count: got %d, want %d", len(kept), len(wantKept))
+	}
+	for _, ts := range kept {
+		if !wantKept[ts.Name] {
+			t.Errorf("unexpected kept tool %q", ts.Name)
+		}
+	}
+}

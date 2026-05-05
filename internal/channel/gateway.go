@@ -986,16 +986,18 @@ You are chatting with a user on %s. Classify the user's intent into one of these
 
 2. "query" — they ask about findings, status, or cost of an active or past session. Set query_type to one of: findings, status, cost, history. If they ask for a specific kind of finding ("show me the subdomains", "list the IPs", "what URLs did you find"), also set entity_type to the singular canonical name (subdomain, ip, url, port, dns_record, etc.); leave empty for general "show findings" requests.
 
-3. "control" — they say stop or cancel. Set action to "stop". Note: pause/resume are not supported; the agent loop is not resumable.
+3. "control" — ONLY when there is an ACTIVE running scan in this conversation AND the user wants to halt it. Triggers: bare "stop", "cancel", "abort", "kill the scan". Do NOT classify as control if there is no active scan in the session state above. Do NOT classify as control just because the user said "run", "go", "start" — those are scan or capabilities. Set action to "stop".
 
 4. "explain" — they ask you to explain a specific finding. Set finding_ref to the numeric finding ID if the user mentions one (e.g. "explain finding 1234" → finding_ref="1234"). If they describe a finding without an ID, leave finding_ref empty; the handler will ask for the ID.
 
 5. "capabilities" — they ask what you can do, what skills you have, what modes you support, whether you're healthy/working, or to list past sessions. Set capability_scope to one of:
-     - "skills"   for "what skills do you have", "list your skills", "show me your abilities"
+     - "skills"   for "what skills do you have", "list your skills", "show me your abilities", "what tools can you use"
      - "modes"    for "what modes do you support", "what kinds of scans"
-     - "doctor"   for "are you healthy", "doctor", "what's broken", "show your status", "self-test"
+     - "doctor"   for ANY meta-health/diagnostic question about zoidberg itself, including: "are you healthy", "are you working", "are you ok", "doctor", "healthcheck", "health check", "self test", "self-test", "self diagnostic", "self-diagnostic", "run diagnostics", "system check", "status check", "what's broken", "show your status", "are tools available", "are your providers up"
      - "sessions" for "recent scans", "history", "what have you scanned", "list sessions"
-     - "all"      for vague questions like "what can you do", "help", "hi", "what are you"
+     - "all"      for vague questions like "what can you do", "help", "hi", "what are you", "what tools do you have access to" (when asking about zoidberg's capabilities generally)
+
+   IMPORTANT: any request to "run" or "do" a healthcheck/diagnostic/self-test on ZOIDBERG ITSELF is capabilities/doctor, NOT a scan and NOT control. The user is asking zoidberg to inspect itself, not to scan a target.
 
 6. "general" — security discussion or off-topic. Answer briefly in the "response" field. ONLY use this if none of the above types fit; prefer "capabilities" for any meta-question about Zoidberg itself.
 

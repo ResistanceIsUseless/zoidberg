@@ -614,6 +614,26 @@ func (a *Agent) selectTool(ctx context.Context, agentCtx *AgentContext, gap *Gap
 		return nil, fmt.Errorf("all tools are blacklisted or exhausted")
 	}
 
+	// ── Subdomain-target guard ────────────────────────────────────────────
+	// When the user's target is already a subdomain (e.g. api.example.com),
+	// running subdomain enumeration on it is meaningless: there's nothing
+	// below to enumerate, and the LLM will be tempted to rewrite the target
+	// to its parent domain — a scope-expansion violation that produces
+	// out-of-scope findings. Filter out any tool whose primary purpose is
+	// subdomain enumeration (Produces[0] == "subdomain").
+	if isSubdomainTarget(agentCtx.Target) {
+		filtered, dropped := filterSubdomainEnumerators(available)
+		if len(dropped) > 0 {
+			log.Printf("[agent] Subdomain target %q: excluding subdomain-enum tools: %v",
+				agentCtx.Target, dropped)
+		}
+		// Only apply if the filter leaves us with options; otherwise fall
+		// back to the unfiltered list so the agent doesn't deadlock.
+		if len(filtered) > 0 {
+			available = filtered
+		}
+	}
+
 	// ── Early pipeline constraint ─────────────────────────────────────────
 	// When the session is in its initial reconnaissance stages (no subdomains,
 	// ports, or endpoints discovered yet), restrict the LLM's tool selection

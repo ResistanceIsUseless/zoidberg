@@ -338,6 +338,25 @@ func isSubdomainTarget(target string) bool {
 	return len(labels) >= 3
 }
 
+// filterSubdomainEnumerators removes tools whose primary purpose is to
+// enumerate subdomains (Produces[0] == "subdomain"). Returns the kept
+// tools and the names of the dropped ones for logging.
+//
+// Used by selectTool when the user's target is already a subdomain:
+// running a subdomain enumerator on a leaf hostname is either pointless
+// (no children to find) or a scope-expansion violation (LLM rewrites
+// the target to the parent domain to "make the tool work").
+func filterSubdomainEnumerators(in []tools.ToolSummary) (kept []tools.ToolSummary, dropped []string) {
+	for _, ts := range in {
+		if len(ts.Produces) > 0 && ts.Produces[0] == "subdomain" {
+			dropped = append(dropped, ts.Name)
+			continue
+		}
+		kept = append(kept, ts)
+	}
+	return kept, dropped
+}
+
 // IdentifyGapSkipping finds the next gap in the priority chain where at least
 // one tool is neither blacklisted nor exhausted. Used when all tools for the
 // primary gap are exhausted.
