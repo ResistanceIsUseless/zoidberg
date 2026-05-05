@@ -367,6 +367,12 @@ func (ac *AgentContext) isEarlyPipeline() bool {
 	if ac.Iteration > 2 {
 		return false
 	}
+	// If the target is already a subdomain (3+ labels like api.example.com),
+	// skip the early pipeline constraint — subdomain enumeration is pointless
+	// when the user gave us a specific host to scan.
+	if isSubdomainTarget(ac.Target) {
+		return false
+	}
 	// If we already have subdomains, ports, or endpoints, the pipeline has
 	// progressed past the initial DNS stage.
 	if ac.EntityCounts["subdomain"] > 0 || ac.EntityCounts["port"] > 0 || ac.EntityCounts["endpoint"] > 0 {

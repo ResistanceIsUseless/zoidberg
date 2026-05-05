@@ -10,18 +10,24 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/agent"
 	"github.com/ResistanceIsUseless/zoidberg/internal/channel"
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
+	"github.com/ResistanceIsUseless/zoidberg/internal/fleet"
 	"github.com/ResistanceIsUseless/zoidberg/internal/llm"
+	"github.com/ResistanceIsUseless/zoidberg/internal/operator"
 	"github.com/ResistanceIsUseless/zoidberg/internal/pipeline"
 	"github.com/ResistanceIsUseless/zoidberg/internal/ratelimit"
 	"github.com/ResistanceIsUseless/zoidberg/internal/reporting"
+	"github.com/ResistanceIsUseless/zoidberg/internal/skills"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store/assetgraph"
 	"github.com/ResistanceIsUseless/zoidberg/internal/tools"
@@ -53,6 +59,15 @@ func main() {
 	// ── Subcommand handling (before flag parsing) ────────────────
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "doctor":
+			doctorFlags := flag.NewFlagSet("doctor", flag.ExitOnError)
+			doctorConfig := doctorFlags.String("config", "config.yaml", "Path to config.yaml")
+			doctorDB := doctorFlags.String("db", "", "SQLite database path")
+			doctorFlags.Parse(os.Args[2:])
+			if err := runDoctor(*doctorConfig, *doctorDB); err != nil {
+				log.Fatalf("Doctor failed: %v", err)
+			}
+			os.Exit(0)
 		case "setup", "wizard":
 			configPath := "config.yaml"
 			if len(os.Args) > 2 {
@@ -291,6 +306,16 @@ func main() {
 			}
 			fmt.Fprintln(os.Stderr, "Usage: zoidberg fleet status")
 			os.Exit(1)
+		case "chat":
+			chatFlags := flag.NewFlagSet("chat", flag.ExitOnError)
+			chatConfig := chatFlags.String("config", "config.yaml", "Path to config.yaml")
+			chatDB := chatFlags.String("db", "", "SQLite database path (default: zoidberg.db)")
+			chatChainsDir := chatFlags.String("chains-dir", "", "Path to autotron chains directory")
+			chatFlags.Parse(os.Args[2:])
+			if err := runChat(*chatConfig, *chatDB, *chatChainsDir); err != nil {
+				log.Fatalf("Chat failed: %v", err)
+			}
+			os.Exit(0)
 		case "run":
 			runFlags := flag.NewFlagSet("run", flag.ExitOnError)
 			runTarget := runFlags.String("target", "", "Target domain, IP, or URL")
@@ -347,44 +372,49 @@ func main() {
 	flag.Var(&channels, "channel", "Enable a messaging channel (discord, slack); may be repeated")
 
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Zoidberg v%s — Autonomous tool-chaining agent\n\n", version)
-		fmt.Fprintf(os.Stderr, "Usage:\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg \"<natural language prompt>\"       Describe what you want (auto-extracts target/mode)\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --target <target> [options]       Start a new scan with explicit flags\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --quick --target <target>         Quick triage: fast sweep + drill into interesting findings\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --resume <session-id|latest>      Resume a session\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --agent [--channel discord|slack|imessage]  Listen for chat commands (agent mode)\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg setup [config.yaml]               Run the setup wizard\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg report [session-id] [--db path] [--out dir]  Generate a report\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg eval [--provider X] [--quick]     Benchmark models and pick the best\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg status [session-id|latest]        Show session status, LLM stats, errors\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg coverage [session-id] [--config path]  Show pipeline stage coverage\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg validate [--config path]          Validate pipeline spec vs tool manifests\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg graph --cypher 'MATCH ...'        Run a Cypher query against the asset graph\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg stage --run <stage-id>            Inspect a pipeline stage (tools, assets)\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg objective [name|--file path]      Display an objective's configuration\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg session start <name> --scope <path>  Create a new engagement\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg session list                     List all sessions\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg session resume <name|id>         Resume a session\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg scope check <target> --scope <path>  Check target against scope\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg audit verify <file>              Verify audit chain integrity\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg audit export <file> [--format md]  Export audit log as markdown\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg run <skill-or-chain> [--target <t>]  Run a skill or chain\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg solve --goal <goal> --target <t>    Goal-directed solver with budget\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg fleet status                       Show fleet worker health\n\n")
-		fmt.Fprintf(os.Stderr, "Examples:\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg \"do recon on example.com and find vulnerabilities on related endpoints\"\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg \"See how far you can get on the Natas CTF at https://overthewire.org/wargames/natas/\"\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg \"do a network penetration test of 192.168.0.0/24\"\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg \"review the source code at https://github.com/org/repo for p0/p1 bugs\"\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --quick --target example.com\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --quick --target 192.168.0.1 --mode pentest\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --target example.com --mode recon\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --target 192.168.0.0/24 --mode pentest --webui :8080\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --resume latest\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --agent --channel discord\n")
-		fmt.Fprintf(os.Stderr, "  zoidberg --agent --channel discord --channel slack\n\n")
-		fmt.Fprintf(os.Stderr, "Options:\n")
+		w := os.Stderr
+		fmt.Fprintf(w, "Zoidberg v%s — Autonomous tool-chaining agent\n\n", version)
+
+		fmt.Fprintf(w, "Quick Start:\n")
+		fmt.Fprintf(w, "  zoidberg \"<prompt>\"                          Natural language scan (auto-extracts target/mode)\n")
+		fmt.Fprintf(w, "  zoidberg --target <t> [--mode <m>]            Explicit scan with flags\n")
+		fmt.Fprintf(w, "  zoidberg --quick --target <t>                 Fast triage scan\n")
+		fmt.Fprintf(w, "  zoidberg chat                                 Interactive AI operator (conversational)\n\n")
+
+		fmt.Fprintf(w, "Scanning:\n")
+		fmt.Fprintf(w, "  zoidberg run <skill-or-chain> --target <t>    Run a skill (via Claude Code) or autotron chain\n")
+		fmt.Fprintf(w, "  zoidberg solve --goal <g> --target <t>        Goal-directed solver with budget (requires claude + fieldkit-mcp)\n")
+		fmt.Fprintf(w, "  zoidberg --resume <id|latest>                 Resume a previous session\n")
+		fmt.Fprintf(w, "  zoidberg --agent --channel discord             Listen for chat commands on Discord/iMessage\n\n")
+
+		fmt.Fprintf(w, "Reporting:\n")
+		fmt.Fprintf(w, "  zoidberg status [session-id]                  Session status, findings, costs, errors\n")
+		fmt.Fprintf(w, "  zoidberg report [session-id]                  Generate markdown report\n")
+		fmt.Fprintf(w, "  zoidberg coverage [session-id]                Pipeline stage coverage (requires Neo4j)\n\n")
+
+		fmt.Fprintf(w, "Setup & Diagnostics:\n")
+		fmt.Fprintf(w, "  zoidberg setup                                Interactive config wizard (LLM providers + tiers)\n")
+		fmt.Fprintf(w, "  zoidberg doctor                               Check system health: LLM, tools, chains, channels\n")
+		fmt.Fprintf(w, "  zoidberg eval [--provider X] [--quick]        Benchmark LLM models\n")
+		fmt.Fprintf(w, "  zoidberg validate                             Validate pipeline spec vs tool manifests\n\n")
+
+		fmt.Fprintf(w, "Advanced:\n")
+		fmt.Fprintf(w, "  zoidberg graph --cypher 'MATCH ...'           Query the asset graph (Neo4j)\n")
+		fmt.Fprintf(w, "  zoidberg stage --run <stage-id>               Inspect a pipeline stage\n")
+		fmt.Fprintf(w, "  zoidberg objective [name|--file path]         Display objective configuration\n")
+		fmt.Fprintf(w, "  zoidberg session start|list|resume            Session management\n")
+		fmt.Fprintf(w, "  zoidberg scope check <target> --scope <path>  Check target against engagement scope\n")
+		fmt.Fprintf(w, "  zoidberg audit verify|export <file>           Audit chain integrity\n")
+		fmt.Fprintf(w, "  zoidberg fleet status                         Fleet worker health\n\n")
+
+		fmt.Fprintf(w, "Examples:\n")
+		fmt.Fprintf(w, "  zoidberg \"do recon on example.com and find vulnerabilities\"\n")
+		fmt.Fprintf(w, "  zoidberg \"do a network penetration test of 192.168.0.0/24\"\n")
+		fmt.Fprintf(w, "  zoidberg --quick --target example.com\n")
+		fmt.Fprintf(w, "  zoidberg --target example.com --mode bounty --webui :8080\n")
+		fmt.Fprintf(w, "  zoidberg --agent --channel discord\n\n")
+
+		fmt.Fprintf(w, "Options:\n")
 		flag.PrintDefaults()
 	}
 
@@ -400,7 +430,7 @@ func main() {
 	prompt := strings.TrimSpace(strings.Join(flag.Args(), " "))
 
 	if target == "" && resumeID == "" && prompt == "" && !agentMode {
-		fmt.Fprintf(os.Stderr, "Error: provide a prompt, --target, --resume, or --agent\n\n")
+		fmt.Fprintf(os.Stderr, "Error: provide a prompt, --target, --resume, --agent, or use 'zoidberg chat'\n\n")
 		flag.Usage()
 		os.Exit(1)
 	}
@@ -631,7 +661,7 @@ func main() {
 	}()
 	// ── Agent mode: listen on configured channels ──────────────────────
 	if agentMode || len(channels) > 0 {
-		runAgentMode(ctx, cfg, db, writer, registry, runner, parser, router, channels)
+		runAgentMode(ctx, cancel, cfg, db, writer, registry, runner, parser, router, channels, dbPath)
 		return
 	}
 
@@ -810,6 +840,22 @@ func main() {
 		log.Printf("[startup] Pipeline engine requires Neo4j graph store — falling back to gap heuristic")
 	}
 
+	// Initialize fleet (if fleet.yaml exists) for webui integration.
+	var fl *fleet.Fleet
+	if home, err := os.UserHomeDir(); err == nil {
+		fleetConfigPath := filepath.Join(home, ".zoidberg", "fleet.yaml")
+		if _, err := os.Stat(fleetConfigPath); err == nil {
+			fl, err = fleet.New(fleet.Config{PolicyPath: fleetConfigPath})
+			if err != nil {
+				log.Printf("[startup] Fleet config load failed: %v (fleet status unavailable)", err)
+			} else {
+				fl.Start()
+				defer fl.Stop()
+				log.Printf("[startup] Fleet initialized from %s", fleetConfigPath)
+			}
+		}
+	}
+
 	// Start web UI server or CLI event logger.
 	// Both consume the Events channel, so only one can be active.
 	if cfg.WebUI.Enabled {
@@ -818,6 +864,39 @@ func main() {
 		uiSrv.SetCancelFunc(cancel)
 		uiSrv.SetGraphStore(graphStore)
 		uiSrv.SetPipelineSpec(pipeSpec)
+		uiSrv.SetFleet(fl)
+
+		// Initialize conversational operator for webui chat.
+		var opHealthCheck operator.HealthChecker
+		if cfg.WebUI.AutotronURL != "" {
+			opUH := webui.NewUpstreamHealth(cfg.WebUI.AutotronURL)
+			opUH.Start()
+			defer opUH.Stop()
+			opHealthCheck = &upstreamAdapter{uh: opUH}
+		}
+		opChainsDir, _ := resolveAutotronChainsDir("")
+		_, opClaudeOK := exec.LookPath("claude")
+		_, opFkitOK := exec.LookPath("fieldkit-mcp")
+		opSkills, _ := skills.LoadSkills("skills", "../skills")
+		opDeps := &operator.Deps{
+			Store:       db,
+			Writer:      writer,
+			Router:      router,
+			Config:      cfg,
+			Fleet:       fl,
+			Upstream:    opHealthCheck,
+			ChainsDir:   opChainsDir,
+			Registry:    registry,
+			Runner:      runner,
+			Parser:      parser,
+			Skills:      opSkills,
+			ChainsCount: countChainFiles(opChainsDir),
+			ClaudeCLI:   opClaudeOK == nil,
+			FieldkitMCP: opFkitOK == nil,
+		}
+		op := operator.New(router, opDeps)
+		uiSrv.SetOperator(op)
+
 		uiSrv.StartAsync(cfg.WebUI.Listen)
 		fmt.Println(ui.KV("Web UI", fmt.Sprintf("http://%s", cfg.WebUI.Listen)))
 	} else {
@@ -991,6 +1070,7 @@ Rules:
 // via chat messages.
 func runAgentMode(
 	ctx context.Context,
+	cancel context.CancelFunc,
 	cfg *config.Config,
 	db *store.Store,
 	writer *store.Writer,
@@ -999,10 +1079,27 @@ func runAgentMode(
 	parser *tools.ParserEngine,
 	router *llm.Router,
 	enabledChannels channelFlags,
+	dbPath string, // passed through so the chat-mode doctor handler can probe the DB section
 ) {
 	fmt.Print(ui.AgentModeInfo(version))
 
 	sr := channel.NewSessionRouter(db, writer, registry, runner, parser, router, cfg)
+
+	// Load the skill catalog and hand it to the router so chat-mode users
+	// can ask "what skills do you have" and get a real answer instead of
+	// the previous "Try: scan example.com" dead-end. Only frontmatter is
+	// parsed here; full SKILL bodies stay on disk until a skill actually
+	// runs (progressive disclosure, see internal/skills/loader.go).
+	if loadedSkills, err := skills.LoadSkills("skills", "../skills"); err == nil {
+		sr.SetSkills(loadedSkills)
+	} else {
+		log.Printf("[agent-mode] skills.LoadSkills failed: %v (capabilities will report 0 skills)", err)
+	}
+
+	// Pass the DB path so the chat-mode `doctor` handler can probe the
+	// database section. Empty falls back to "zoidberg.db" inside health.Check.
+	sr.SetDBPath(dbPath)
+	sr.SetVersion(version)
 
 	// Determine which channels to activate: --channel flags override config.
 	var activeChs []channel.Channel
@@ -1047,6 +1144,89 @@ func runAgentMode(
 
 	if len(activeChs) == 0 {
 		log.Fatalf("No channels configured. Use --channel discord, --channel imessage, or enable channels in config.yaml")
+	}
+
+	// Start web UI alongside channel listeners if --webui was specified.
+	if cfg.WebUI.Enabled {
+		// No single scan agent in agent mode — pass nil. The webui already
+		// guards against nil in fanOutEvents. Dashboard, chat, sessions,
+		// and fleet endpoints all work without a scan agent.
+		uiSrv := webui.NewServer(db, registry, nil, cfg)
+		uiSrv.SetCancelFunc(cancel)
+
+		// Initialize fleet if available.
+		var fl *fleet.Fleet
+		if home, err := os.UserHomeDir(); err == nil {
+			fleetConfigPath := filepath.Join(home, ".zoidberg", "fleet.yaml")
+			if _, err := os.Stat(fleetConfigPath); err == nil {
+				fl, err = fleet.New(fleet.Config{PolicyPath: fleetConfigPath})
+				if err == nil {
+					fl.Start()
+					defer fl.Stop()
+				}
+			}
+		}
+		uiSrv.SetFleet(fl)
+
+		// Initialize conversational operator for webui chat.
+		var opHealthCheck operator.HealthChecker
+		if cfg.WebUI.AutotronURL != "" {
+			opUH := webui.NewUpstreamHealth(cfg.WebUI.AutotronURL)
+			opUH.Start()
+			defer opUH.Stop()
+			opHealthCheck = &upstreamAdapter{uh: opUH}
+		}
+		opChainsDir, _ := resolveAutotronChainsDir("")
+		_, opClaudeOK := exec.LookPath("claude")
+		_, opFkitOK := exec.LookPath("fieldkit-mcp")
+		opSkills, _ := skills.LoadSkills("skills", "../skills")
+		opDeps := &operator.Deps{
+			Store:       db,
+			Writer:      writer,
+			Router:      router,
+			Config:      cfg,
+			Fleet:       fl,
+			Upstream:    opHealthCheck,
+			ChainsDir:   opChainsDir,
+			Registry:    registry,
+			Runner:      runner,
+			Parser:      parser,
+			Skills:      opSkills,
+			ChainsCount: countChainFiles(opChainsDir),
+			ClaudeCLI:   opClaudeOK == nil,
+			FieldkitMCP: opFkitOK == nil,
+		}
+		op := operator.New(router, opDeps)
+		uiSrv.SetOperator(op)
+
+		// Bridge channel scan events to the webui WebSocket hub so the
+		// dashboard shows live activity from Discord/Slack/iMessage scans.
+		sr.SetEventSink(func(ev agent.Event, sessionID string) {
+			uiSrv.BroadcastEvent(ev)
+		})
+
+		// Track channel scan lifecycle for the /api/active-scans endpoint.
+		sr.SetScanLifecycleSinks(
+			func(ms *channel.ManagedSession) {
+				info := &webui.ChannelScanInfo{
+					SessionID: ms.SessionID,
+					Platform:  ms.Channel.Name(),
+					StartedBy: ms.StartedBy,
+					StartedAt: ms.StartedAt.Format(time.RFC3339),
+				}
+				if session, err := db.GetSession(ms.SessionID); err == nil {
+					info.Target = session.Target
+					info.Mode = session.Mode
+				}
+				uiSrv.RegisterChannelScan(info)
+			},
+			func(ms *channel.ManagedSession) {
+				uiSrv.UnregisterChannelScan(ms.SessionID)
+			},
+		)
+
+		uiSrv.StartAsync(cfg.WebUI.Listen)
+		fmt.Println(ui.KV("Web UI", fmt.Sprintf("http://%s", cfg.WebUI.Listen)))
 	}
 
 	fmt.Println(ui.HeaderStyle.Render("Waiting for messages..."))
@@ -1206,6 +1386,129 @@ func logEvents(events chan agent.Event, sb *ui.StatusBar) {
 			}
 		}
 	}
+}
+
+// runChat starts the conversational operator REPL.
+func runChat(configPath, dbPath, chainsDir string) error {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	router, err := llm.NewRouter(cfg)
+	if err != nil {
+		return fmt.Errorf("init LLM router: %w", err)
+	}
+
+	if dbPath == "" {
+		dbPath = "zoidberg.db"
+	}
+	db, err := store.New(dbPath, &cfg.GraphStore)
+	if err != nil {
+		return fmt.Errorf("init database: %w", err)
+	}
+	defer db.Close()
+
+	// Resolve chains directory.
+	if chainsDir == "" {
+		chainsDir, _ = resolveAutotronChainsDir("")
+	}
+
+	// Initialize fleet if available.
+	var fl *fleet.Fleet
+	if home, err := os.UserHomeDir(); err == nil {
+		fleetConfigPath := filepath.Join(home, ".zoidberg", "fleet.yaml")
+		if _, err := os.Stat(fleetConfigPath); err == nil {
+			fl, err = fleet.New(fleet.Config{PolicyPath: fleetConfigPath})
+			if err == nil {
+				fl.Start()
+				defer fl.Stop()
+			}
+		}
+	}
+
+	// Initialize upstream health if autotron is configured.
+	var healthCheck operator.HealthChecker
+	if cfg.WebUI.AutotronURL != "" {
+		uh := webui.NewUpstreamHealth(cfg.WebUI.AutotronURL)
+		uh.Start()
+		defer uh.Stop()
+		healthCheck = &upstreamAdapter{uh: uh}
+	}
+
+	// Probe LLM providers before starting.
+	router.ProbeProviders()
+
+	// Initialize tool registry and runner for direct tool execution.
+	registry, err := tools.NewRegistry(cfg.Tools.Dir)
+	if err != nil {
+		log.Printf("[chat] Tool registry init failed: %v (direct tool execution unavailable)", err)
+	}
+	runner := tools.NewRunner(cfg.Tools.AutoInstall)
+	parser := tools.NewParserEngine()
+
+	// Initialize store writer for scan sessions.
+	writer := store.NewWriter(db, nil) // no graph store in chat mode
+
+	// Load skills.
+	var loadedSkills []skills.Skill
+	loadedSkills, _ = skills.LoadSkills("skills", "../skills")
+
+	// Detect capabilities for startup diagnostics.
+	chainsCount := countChainFiles(chainsDir)
+	_, claudeOK := exec.LookPath("claude")
+	_, fkitOK := exec.LookPath("fieldkit-mcp")
+
+	deps := &operator.Deps{
+		Store:       db,
+		Writer:      writer,
+		Router:      router,
+		Config:      cfg,
+		Fleet:       fl,
+		Upstream:    healthCheck,
+		ChainsDir:   chainsDir,
+		Registry:    registry,
+		Runner:      runner,
+		Parser:      parser,
+		Skills:      loadedSkills,
+		ChainsCount: chainsCount,
+		ClaudeCLI:   claudeOK == nil,
+		FieldkitMCP: fkitOK == nil,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Handle Ctrl+C gracefully.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		fmt.Println("\nShutting down...")
+		cancel()
+	}()
+
+	op := operator.New(router, deps)
+	return operator.REPL(ctx, op, deps, version)
+}
+
+// upstreamAdapter wraps *webui.UpstreamHealth to satisfy operator.HealthChecker.
+type upstreamAdapter struct {
+	uh *webui.UpstreamHealth
+}
+
+func (a *upstreamAdapter) StatusAll() map[string]operator.ServiceHealth {
+	statuses := a.uh.StatusAll()
+	result := make(map[string]operator.ServiceHealth, len(statuses))
+	for name, st := range statuses {
+		result[name] = operator.ServiceHealth{
+			Name:      st.Name,
+			Healthy:   st.Healthy,
+			LatencyMs: st.Latency.Milliseconds(),
+			Error:     st.Error,
+		}
+	}
+	return result
 }
 
 // convertReconTreeNodes converts store.ReconTreeNode to ui.TreeNode for display.

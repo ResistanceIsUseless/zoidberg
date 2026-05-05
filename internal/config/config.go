@@ -310,8 +310,10 @@ func (c *Config) ApplyQuickOverrides() {
 
 // WebUIConfig controls the embedded web dashboard.
 type WebUIConfig struct {
-	Enabled bool   `yaml:"enabled"`
-	Listen  string `yaml:"listen"`
+	Enabled     bool   `yaml:"enabled"`
+	Listen      string `yaml:"listen"`
+	AutotronURL string `yaml:"autotron_url"` // e.g. http://localhost:8090
+	ScoresDB    string `yaml:"scores_db"`    // path to LLM-Eval scores.db
 }
 
 // ToolsConfig controls tool manifest discovery.

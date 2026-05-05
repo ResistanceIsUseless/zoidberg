@@ -341,9 +341,10 @@ prompts:
 # Chat channel configuration (agent mode)
 channels:
   discord:
-    enabled: false
+    enabled: true
     bot_token: "${DISCORD_BOT_TOKEN}"
-    allowed_channels: []       # empty = DMs only; list channel IDs to allow
+    allowed_channels:
+      - "876983555123740685"       # empty = DMs only; list channel IDs to allow
     allowed_users: []          # empty = all users in allowed channels
     use_threads: true
     max_concurrent: 3

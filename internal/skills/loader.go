@@ -1,4 +1,10 @@
 // Package skills loads SKILL.md files from skill directories.
+//
+// Skills use progressive disclosure: at load time only the name and
+// description (from YAML frontmatter) are parsed. The full skill body
+// is loaded on demand via Skill.LoadBody(). This keeps the system prompt
+// small when many skills are registered — only the skills index is
+// injected by default, and individual bodies are fetched when needed.
 package skills
 
 import (
@@ -8,17 +14,35 @@ import (
 	"strings"
 )
 
-// Skill is a loaded skill definition.
+// Skill is a loaded skill definition. Content is empty until LoadBody()
+// is called; Name, Description, and Path are always populated.
 type Skill struct {
 	Name        string // directory name (e.g. "recon-basic")
-	Description string // from frontmatter or first heading
-	Content     string // full markdown content
+	Description string // from YAML frontmatter
+	Content     string // full markdown content (empty until LoadBody)
 	Path        string // file path for debugging
+}
+
+// LoadBody reads the full SKILL.md file into Content. Safe to call
+// multiple times — subsequent calls are no-ops.
+func (s *Skill) LoadBody() error {
+	if s.Content != "" {
+		return nil
+	}
+	data, err := os.ReadFile(s.Path)
+	if err != nil {
+		return fmt.Errorf("skills: read %s: %w", s.Path, err)
+	}
+	s.Content = string(data)
+	return nil
 }
 
 // LoadSkills scans directories for skill definitions (SKILL.md files).
 // Each skill is expected at <dir>/<name>/SKILL.md.
 // Multiple directories are scanned in order; later dirs override earlier ones.
+//
+// Only frontmatter (name, description) is parsed at load time. Call
+// Skill.LoadBody() to read the full content when needed.
 func LoadSkills(dirs ...string) ([]Skill, error) {
 	seen := make(map[string]int) // name → index in result
 	var skills []Skill
@@ -44,12 +68,12 @@ func LoadSkills(dirs ...string) ([]Skill, error) {
 			}
 
 			skill := Skill{
-				Name:    entry.Name(),
-				Content: string(data),
-				Path:    skillPath,
+				Name: entry.Name(),
+				Path: skillPath,
 			}
 
-			// Extract description from frontmatter or first line.
+			// Extract description from frontmatter. Content is NOT
+			// populated here — lazy-loaded via LoadBody().
 			skill.Description = extractDescription(string(data))
 
 			if idx, ok := seen[skill.Name]; ok {
@@ -74,21 +98,59 @@ func FindSkill(skills []Skill, name string) *Skill {
 	return nil
 }
 
+// SkillsIndex returns a formatted skills index suitable for injection into
+// a system prompt. Lists each skill name and description so the LLM knows
+// what's available without loading full bodies.
+func SkillsIndex(skills []Skill) string {
+	if len(skills) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString("## Available Skills\n\n")
+	b.WriteString("The following skills are available. Each skill provides specialized " +
+		"guidance for a specific task. Follow the triggering conditions in each " +
+		"description to decide when to apply a skill's guidance.\n\n")
+
+	for _, s := range skills {
+		desc := s.Description
+		if desc == "" {
+			desc = "(no description)"
+		}
+		fmt.Fprintf(&b, "- **%s** — %s\n", s.Name, desc)
+	}
+
+	return b.String()
+}
+
 // extractDescription pulls the description from YAML frontmatter or uses
-// the first non-empty line as a fallback.
+// the first non-empty line as a fallback. Handles multi-line YAML scalar
+// syntax (>-, |-, >, |, and continuation lines).
 func extractDescription(content string) string {
 	// Try frontmatter.
 	if strings.HasPrefix(content, "---\n") {
 		end := strings.Index(content[4:], "\n---")
 		if end >= 0 {
 			fm := content[4 : 4+end]
-			for _, line := range strings.Split(fm, "\n") {
-				line = strings.TrimSpace(line)
-				if strings.HasPrefix(line, "description:") {
-					desc := strings.TrimPrefix(line, "description:")
-					desc = strings.TrimSpace(desc)
-					desc = strings.Trim(desc, `"'`)
-					return desc
+			lines := strings.Split(fm, "\n")
+			for i, line := range lines {
+				trimmed := strings.TrimSpace(line)
+				if !strings.HasPrefix(trimmed, "description:") {
+					continue
+				}
+
+				after := strings.TrimPrefix(trimmed, "description:")
+				after = strings.TrimSpace(after)
+
+				// Block/folded scalar indicator (>-, |-, >, |).
+				if after == ">-" || after == "|-" || after == ">" || after == "|" {
+					return collectIndentedLines(lines[i+1:])
+				}
+
+				// Inline value (possibly quoted).
+				after = strings.Trim(after, `"'`)
+				if after != "" {
+					return after
 				}
 			}
 		}
@@ -106,4 +168,21 @@ func extractDescription(content string) string {
 	}
 
 	return ""
+}
+
+// collectIndentedLines joins YAML continuation lines (indented relative to
+// the key) into a single string, stopping at the first non-indented line.
+func collectIndentedLines(lines []string) string {
+	var parts []string
+	for _, line := range lines {
+		if line == "" {
+			continue
+		}
+		// Continuation lines must be indented (start with space/tab).
+		if line[0] != ' ' && line[0] != '\t' {
+			break
+		}
+		parts = append(parts, strings.TrimSpace(line))
+	}
+	return strings.Join(parts, " ")
 }

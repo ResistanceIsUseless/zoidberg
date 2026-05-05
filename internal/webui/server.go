@@ -15,6 +15,8 @@ import (
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/agent"
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
+	"github.com/ResistanceIsUseless/zoidberg/internal/fleet"
+	"github.com/ResistanceIsUseless/zoidberg/internal/operator"
 	"github.com/ResistanceIsUseless/zoidberg/internal/pipeline"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store"
 	"github.com/ResistanceIsUseless/zoidberg/internal/store/assetgraph"
@@ -37,12 +39,33 @@ type Server struct {
 	graphStore *assetgraph.Store
 	pipeSpec   *pipeline.Spec
 
+	// Unified dashboard dependencies.
+	fleet    *fleet.Fleet
+	upstream *UpstreamHealth
+
 	// Session tracking — set when the agent starts.
 	mu        sync.RWMutex
 	sessionID string
 
 	// Agent control.
 	cancelFn context.CancelFunc
+
+	// Conversational operator.
+	operator *operator.Operator
+
+	// Channel scans — tracked for the /api/active-scans endpoint.
+	channelScansMu sync.RWMutex
+	channelScans   map[string]*ChannelScanInfo // session ID → info
+}
+
+// ChannelScanInfo tracks a channel-triggered scan for the webui dashboard.
+type ChannelScanInfo struct {
+	SessionID string `json:"session_id"`
+	Platform  string `json:"platform"`
+	Target    string `json:"target"`
+	Mode      string `json:"mode"`
+	StartedBy string `json:"started_by"`
+	StartedAt string `json:"started_at"`
 }
 
 // NewServer creates a web UI server with all routes registered.
@@ -89,6 +112,11 @@ func (s *Server) SetPipelineSpec(spec *pipeline.Spec) {
 	s.pipeSpec = spec
 }
 
+// SetFleet sets the fleet dispatcher for fleet status endpoints.
+func (s *Server) SetFleet(f *fleet.Fleet) {
+	s.fleet = f
+}
+
 // getSessionID returns the active session ID.
 func (s *Server) getSessionID() string {
 	s.mu.RLock()
@@ -103,6 +131,10 @@ func (s *Server) Start(addr string) error {
 
 	// Start event fan-out from agent to WebSocket clients.
 	go s.fanOutEvents()
+
+	// Start upstream health checker if autotron is configured.
+	s.upstream = NewUpstreamHealth(s.config.WebUI.AutotronURL)
+	s.upstream.Start()
 
 	log.Printf("[webui] Starting on %s", addr)
 	return http.ListenAndServe(addr, corsMiddleware(s.mux))
@@ -145,6 +177,22 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/graph", s.handleGraph)
 	s.mux.HandleFunc("/api/report-preview", s.handleReportPreview)
 
+	// Unified dashboard endpoints.
+	s.mux.HandleFunc("/api/upstream/health", s.handleUpstreamHealth)
+	s.mux.HandleFunc("/api/fleet/status", s.handleFleetStatus)
+	s.mux.HandleFunc("/api/scores/models", s.handleScoresModels)
+	s.mux.HandleFunc("/api/dashboard/summary", s.handleDashboardSummary)
+
+	// Conversational operator (chat) endpoints.
+	s.mux.HandleFunc("/api/chat", s.handleChat)
+	s.mux.HandleFunc("/api/chat/reset", s.handleChatReset)
+
+	// Channel scan tracking.
+	s.mux.HandleFunc("/api/active-scans", s.handleActiveScans)
+
+	// Reverse proxy routes for autotron/jsrecon.
+	s.registerProxyRoutes()
+
 	// WebSocket.
 	s.mux.HandleFunc("/ws", s.handleWS)
 
@@ -164,6 +212,39 @@ func (s *Server) registerRoutes() {
 		}
 		w.Write(data)
 	})
+}
+
+// handleActiveScans returns all channel-triggered scans currently running,
+// enriched with live session data from the database.
+func (s *Server) handleActiveScans(w http.ResponseWriter, r *http.Request) {
+	s.channelScansMu.RLock()
+	scans := make([]*ChannelScanInfo, 0, len(s.channelScans))
+	for _, info := range s.channelScans {
+		scans = append(scans, info)
+	}
+	s.channelScansMu.RUnlock()
+
+	type enrichedScan struct {
+		*ChannelScanInfo
+		Status    string  `json:"status,omitempty"`
+		Iteration int     `json:"iteration,omitempty"`
+		CostUSD   float64 `json:"cost_usd,omitempty"`
+	}
+
+	results := make([]enrichedScan, 0, len(scans))
+	for _, info := range scans {
+		es := enrichedScan{ChannelScanInfo: info}
+		if s.store != nil {
+			if session, err := s.store.GetSession(info.SessionID); err == nil {
+				es.Status = session.Status
+				es.Iteration = session.Iteration
+				es.CostUSD = session.TotalCost
+			}
+		}
+		results = append(results, es)
+	}
+
+	writeJSON(w, 200, results)
 }
 
 // ── WebSocket Hub (fan-out to multiple clients) ────────────────────────────
@@ -259,6 +340,35 @@ func (s *Server) fanOutEvents() {
 		}
 		s.hub.broadcast(data)
 	}
+}
+
+// RegisterChannelScan tracks a channel-triggered scan for the dashboard.
+func (s *Server) RegisterChannelScan(info *ChannelScanInfo) {
+	s.channelScansMu.Lock()
+	defer s.channelScansMu.Unlock()
+	if s.channelScans == nil {
+		s.channelScans = make(map[string]*ChannelScanInfo)
+	}
+	s.channelScans[info.SessionID] = info
+}
+
+// UnregisterChannelScan removes a completed channel scan from tracking.
+func (s *Server) UnregisterChannelScan(sessionID string) {
+	s.channelScansMu.Lock()
+	defer s.channelScansMu.Unlock()
+	delete(s.channelScans, sessionID)
+}
+
+// BroadcastEvent pushes an agent event to all connected WebSocket clients.
+// This is used by the channel gateway to relay Discord/Slack scan events to the
+// web dashboard without coupling the webui to a specific agent instance.
+func (s *Server) BroadcastEvent(ev agent.Event) {
+	data, err := json.Marshal(ev)
+	if err != nil {
+		log.Printf("[webui] Failed to marshal external event: %v", err)
+		return
+	}
+	s.hub.broadcast(data)
 }
 
 // ── JSON helpers ───────────────────────────────────────────────────────────

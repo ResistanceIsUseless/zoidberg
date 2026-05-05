@@ -9,15 +9,15 @@
 :root {
   --bg: #0d1117; --bg2: #161b22; --bg3: #21262d; --border: #30363d;
   --text: #c9d1d9; --text2: #8b949e; --accent: #58a6ff; --green: #3fb950;
-  --red: #f85149; --yellow: #d29922; --purple: #bc8cff;
+  --red: #f85149; --yellow: #d29922; --purple: #bc8cff; --orange: #d18616;
   font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace;
   font-size: 13px;
 }
 * { margin: 0; padding: 0; box-sizing: border-box; }
-body { background: var(--bg); color: var(--text); min-height: 100vh; }
+body { background: var(--bg); color: var(--text); min-height: 100vh; display: flex; flex-direction: column; }
 
-/* Layout */
-.header { background: var(--bg2); border-bottom: 1px solid var(--border); padding: 10px 20px; display: flex; align-items: center; justify-content: space-between; }
+/* Header */
+.header { background: var(--bg2); border-bottom: 1px solid var(--border); padding: 10px 20px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
 .header h1 { font-size: 16px; color: var(--accent); font-weight: 600; }
 .header .controls { display: flex; gap: 8px; }
 .header .status { padding: 3px 10px; border-radius: 12px; font-size: 11px; text-transform: uppercase; font-weight: 600; }
@@ -26,37 +26,55 @@ body { background: var(--bg); color: var(--text); min-height: 100vh; }
 .status-done { background: rgba(88,166,255,0.15); color: var(--accent); }
 .status-failed { background: rgba(248,81,73,0.15); color: var(--red); }
 
-.grid { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: auto 1fr; gap: 1px; background: var(--border); margin: 1px; height: calc(100vh - 46px); }
+/* Top nav tabs */
+.nav-tabs { display: flex; gap: 0; background: var(--bg2); border-bottom: 1px solid var(--border); flex-shrink: 0; padding: 0 12px; }
+.nav-tab { padding: 8px 16px; cursor: pointer; color: var(--text2); font-size: 12px; font-weight: 500; border-bottom: 2px solid transparent; display: flex; align-items: center; gap: 6px; }
+.nav-tab:hover { color: var(--text); }
+.nav-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+.health-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
+.health-dot.up { background: var(--green); }
+.health-dot.down { background: var(--red); }
+.health-dot.unknown { background: var(--text2); }
+
+/* Main content area */
+.content { flex: 1; overflow: hidden; }
+
+/* Agent view: 4-panel grid */
+.grid { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 1px; background: var(--border); height: 100%; }
 .panel { background: var(--bg); overflow: hidden; display: flex; flex-direction: column; }
 .panel-header { background: var(--bg2); padding: 8px 14px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text2); border-bottom: 1px solid var(--border); flex-shrink: 0; display: flex; justify-content: space-between; align-items: center; }
 .panel-body { flex: 1; overflow-y: auto; padding: 10px 14px; }
 .panel-body::-webkit-scrollbar { width: 6px; }
 .panel-body::-webkit-scrollbar-thumb { background: var(--bg3); border-radius: 3px; }
 
-/* Tabs */
+/* Tabs within panels */
 .tabs { display: flex; gap: 0; border-bottom: 1px solid var(--border); background: var(--bg2); flex-shrink: 0; }
 .tab { padding: 6px 14px; cursor: pointer; color: var(--text2); font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 2px solid transparent; }
 .tab:hover { color: var(--text); }
 .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
 
-/* Session info */
+/* Full-page view container */
+.view { padding: 20px; overflow-y: auto; height: 100%; }
+
+/* KPI cards */
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 20px; }
+.kpi-card { background: var(--bg2); border: 1px solid var(--border); border-radius: 6px; padding: 16px; }
+.kpi-card .label { font-size: 10px; color: var(--text2); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 4px; }
+.kpi-card .value { font-size: 24px; font-weight: 600; }
+.kpi-card .sub { font-size: 11px; color: var(--text2); margin-top: 2px; }
+
+/* Info grid */
 .info-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .info-item { padding: 8px 10px; background: var(--bg2); border-radius: 4px; }
 .info-item .label { font-size: 10px; color: var(--text2); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 2px; }
 .info-item .value { font-size: 14px; color: var(--text); }
 .info-item .value.big { font-size: 20px; font-weight: 600; }
 
-/* Live feed */
-.feed-item { padding: 4px 0; border-bottom: 1px solid var(--bg3); font-size: 12px; line-height: 1.4; }
-.feed-item .time { color: var(--text2); margin-right: 8px; }
-.feed-item .tag { padding: 1px 6px; border-radius: 3px; font-size: 10px; margin-right: 6px; }
-.tag-tool { background: rgba(88,166,255,0.15); color: var(--accent); }
-.tag-finding { background: rgba(63,185,80,0.15); color: var(--green); }
-.tag-analysis { background: rgba(188,140,255,0.15); color: var(--purple); }
-.tag-error { background: rgba(248,81,73,0.15); color: var(--red); }
-.tag-done { background: rgba(210,153,34,0.15); color: var(--yellow); }
+/* Section */
+.section { margin-bottom: 20px; }
+.section-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text2); margin-bottom: 10px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
 
-/* Findings table */
+/* Tables */
 table { width: 100%; border-collapse: collapse; font-size: 12px; }
 th { text-align: left; padding: 6px 8px; color: var(--text2); font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--bg); }
 td { padding: 5px 8px; border-bottom: 1px solid var(--bg3); }
@@ -65,6 +83,19 @@ tr:hover td { background: var(--bg2); }
 .confidence-high { color: var(--green); }
 .confidence-medium { color: var(--yellow); }
 .confidence-low { color: var(--text2); }
+
+/* Severity badges */
+.sev-critical { color: var(--red); font-weight: 600; }
+.sev-high { color: var(--orange); font-weight: 600; }
+.sev-medium { color: var(--yellow); }
+.sev-low { color: var(--text2); }
+.sev-info { color: var(--accent); }
+
+/* Worker/service cards */
+.card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+.card { background: var(--bg2); border: 1px solid var(--border); border-radius: 6px; padding: 14px; }
+.card-title { font-weight: 600; margin-bottom: 6px; display: flex; align-items: center; gap: 8px; }
+.card-meta { font-size: 11px; color: var(--text2); }
 
 /* Buttons */
 .btn { padding: 4px 12px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg2); color: var(--text); cursor: pointer; font-size: 11px; font-family: inherit; }
@@ -78,6 +109,16 @@ tr:hover td { background: var(--bg2); }
 .cost-total { font-size: 22px; font-weight: 600; color: var(--green); }
 .cost-detail { font-size: 11px; color: var(--text2); }
 
+/* Live feed */
+.feed-item { padding: 4px 0; border-bottom: 1px solid var(--bg3); font-size: 12px; line-height: 1.4; }
+.feed-item .time { color: var(--text2); margin-right: 8px; }
+.feed-item .tag { padding: 1px 6px; border-radius: 3px; font-size: 10px; margin-right: 6px; }
+.tag-tool { background: rgba(88,166,255,0.15); color: var(--accent); }
+.tag-finding { background: rgba(63,185,80,0.15); color: var(--green); }
+.tag-analysis { background: rgba(188,140,255,0.15); color: var(--purple); }
+.tag-error { background: rgba(248,81,73,0.15); color: var(--red); }
+.tag-done { background: rgba(210,153,34,0.15); color: var(--yellow); }
+
 /* Tool runs */
 .run-item { padding: 8px 10px; margin-bottom: 6px; background: var(--bg2); border-radius: 4px; border-left: 3px solid var(--accent); }
 .run-item.exit-error { border-left-color: var(--red); }
@@ -85,7 +126,6 @@ tr:hover td { background: var(--bg2); }
 .run-tool { font-weight: 600; color: var(--accent); }
 .run-meta { font-size: 11px; color: var(--text2); }
 .run-stats { display: flex; gap: 12px; font-size: 11px; color: var(--text2); }
-.run-stats span { display: flex; align-items: center; gap: 3px; }
 
 /* Filter bar */
 .filter-bar { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
@@ -93,12 +133,19 @@ tr:hover td { background: var(--bg2); }
 .filter-chip:hover { color: var(--text); border-color: var(--border); }
 .filter-chip.active { background: rgba(88,166,255,0.15); color: var(--accent); border-color: var(--accent); }
 
-/* Editor panel */
+/* Editor */
 .editor-wrap { height: 100%; display: flex; flex-direction: column; }
 .editor-toolbar { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; }
 .editor-area { flex: 1; width: 100%; background: var(--bg2); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 10px; font-family: inherit; font-size: 12px; resize: none; outline: none; }
 .editor-area:focus { border-color: var(--accent); }
 .editor-status { font-size: 11px; color: var(--text2); padding: 4px 0; }
+
+/* Progress bar */
+.progress { height: 6px; background: var(--bg3); border-radius: 3px; overflow: hidden; }
+.progress-fill { height: 100%; background: var(--accent); border-radius: 3px; transition: width 0.3s; }
+
+/* Empty state */
+.empty { color: var(--text2); padding: 20px; text-align: center; }
 
 /* WS indicator */
 .ws-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 6px; }
@@ -127,180 +174,501 @@ tr:hover td { background: var(--bg2); }
   </div>
 </div>
 
-<!-- Main Grid -->
-<div class="grid">
+<!-- Top Navigation -->
+<div class="nav-tabs">
+  <div class="nav-tab" :class="activeView === 'agent' && 'active'" @click="setView('agent')">Agent</div>
+  <div class="nav-tab" :class="activeView === 'dashboard' && 'active'" @click="setView('dashboard')">Dashboard</div>
+  <div class="nav-tab" :class="activeView === 'asm' && 'active'" @click="setView('asm')">
+    ASM
+    <span class="health-dot" :class="upstreamDot('autotron')"></span>
+  </div>
+  <div class="nav-tab" :class="activeView === 'jsanalysis' && 'active'" @click="setView('jsanalysis')">
+    JS Analysis
+    <span class="health-dot" :class="upstreamDot('jsrecon')"></span>
+  </div>
+  <div class="nav-tab" :class="activeView === 'fleet' && 'active'" @click="setView('fleet')">Fleet</div>
+  <div class="nav-tab" :class="activeView === 'scores' && 'active'" @click="setView('scores')">LLM Profiles</div>
+  <div class="nav-tab" :class="activeView === 'chat' && 'active'" @click="setView('chat')" style="margin-left:auto;border-left:1px solid var(--border);padding-left:16px">
+    Chat
+    <span style="font-size:10px;padding:1px 6px;border-radius:8px;background:rgba(188,140,255,0.15);color:var(--purple)">AI</span>
+  </div>
+</div>
 
-  <!-- Top Left: Session + Cost -->
-  <div class="panel">
-    <div class="tabs">
-      <div class="tab" :class="leftTab === 'session' && 'active'" @click="leftTab = 'session'">Session</div>
-      <div class="tab" :class="leftTab === 'cost' && 'active'" @click="leftTab = 'cost'">Cost</div>
-      <div class="tab" :class="leftTab === 'editor' && 'active'" @click="leftTab = 'editor'">Editor</div>
-    </div>
-    <div class="panel-body">
+<!-- Content -->
+<div class="content">
 
-      <!-- Session tab -->
-      <template x-if="leftTab === 'session'">
-        <div>
-          <div class="info-grid" style="margin-bottom:12px">
-            <div class="info-item">
-              <div class="label">Target</div>
-              <div class="value" x-text="session?.target || '—'"></div>
-            </div>
-            <div class="info-item">
-              <div class="label">Mode</div>
-              <div class="value" x-text="session?.mode || '—'"></div>
-            </div>
-            <div class="info-item">
-              <div class="label">Iteration</div>
-              <div class="value big" x-text="session?.iteration || 0"></div>
-            </div>
-            <div class="info-item">
-              <div class="label">Objective</div>
-              <div class="value" style="font-size:11px" x-text="session?.objective || '—'"></div>
-            </div>
-          </div>
+  <!-- ═══════════════ AGENT VIEW (original 4-panel) ═══════════════ -->
+  <template x-if="activeView === 'agent'">
+    <div class="grid">
 
-          <!-- Entity counts -->
-          <div class="panel-header" style="margin: 0 -14px; padding: 6px 14px">Entity Counts</div>
-          <div style="padding-top:8px">
+      <!-- Top Left: Session + Cost + Editor -->
+      <div class="panel">
+        <div class="tabs">
+          <div class="tab" :class="leftTab === 'session' && 'active'" @click="leftTab = 'session'">Session</div>
+          <div class="tab" :class="leftTab === 'cost' && 'active'" @click="leftTab = 'cost'">Cost</div>
+          <div class="tab" :class="leftTab === 'editor' && 'active'" @click="leftTab = 'editor'">Editor</div>
+        </div>
+        <div class="panel-body">
+          <template x-if="leftTab === 'session'">
+            <div>
+              <div class="info-grid" style="margin-bottom:12px">
+                <div class="info-item">
+                  <div class="label">Target</div>
+                  <div class="value" x-text="session?.target || '\u2014'"></div>
+                </div>
+                <div class="info-item">
+                  <div class="label">Mode</div>
+                  <div class="value" x-text="session?.mode || '\u2014'"></div>
+                </div>
+                <div class="info-item">
+                  <div class="label">Iteration</div>
+                  <div class="value big" x-text="session?.iteration || 0"></div>
+                </div>
+                <div class="info-item">
+                  <div class="label">Objective</div>
+                  <div class="value" style="font-size:11px" x-text="session?.objective || '\u2014'"></div>
+                </div>
+              </div>
+              <div class="panel-header" style="margin: 0 -14px; padding: 6px 14px">Entity Counts</div>
+              <div style="padding-top:8px">
+                <template x-for="ec in entityCounts" :key="ec.entity_type">
+                  <div style="display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid var(--bg3)">
+                    <span class="entity-badge" x-text="ec.entity_type"></span>
+                    <span style="font-weight:600" x-text="ec.count"></span>
+                  </div>
+                </template>
+                <div x-show="entityCounts.length === 0" style="color:var(--text2);padding:8px 0">No findings yet</div>
+              </div>
+            </div>
+          </template>
+          <template x-if="leftTab === 'cost'">
+            <div>
+              <div class="cost-bar" style="margin-bottom:16px">
+                <span class="cost-total">$<span x-text="costData.total_cost?.toFixed(4) || '0.0000'"></span></span>
+                <span class="cost-detail" x-text="(costData.total_tokens || 0).toLocaleString() + ' tokens'"></span>
+                <span class="cost-detail" x-text="(costData.call_count || 0) + ' calls'"></span>
+              </div>
+              <div class="panel-header" style="margin: 0 -14px; padding: 6px 14px">By Tier</div>
+              <div style="padding-top:8px">
+                <template x-for="(cost, tier) in (costData.by_tier?.costs || {})" :key="tier">
+                  <div style="display:flex;justify-content:space-between;padding:4px 0">
+                    <span x-text="tier" style="text-transform:capitalize"></span>
+                    <span>$<span x-text="cost.toFixed(4)"></span></span>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </template>
+          <template x-if="leftTab === 'editor'">
+            <div class="editor-wrap">
+              <div class="editor-toolbar">
+                <div class="filter-bar">
+                  <div class="filter-chip" :class="editorTarget === 'config' && 'active'" @click="loadEditor('config')">config.yaml</div>
+                  <template x-for="t in editorTools" :key="t">
+                    <div class="filter-chip" :class="editorTarget === 'tool:'+t && 'active'" @click="loadEditor('tool:'+t)" x-text="t+'.yaml'"></div>
+                  </template>
+                  <template x-for="p in editorPrompts" :key="p">
+                    <div class="filter-chip" :class="editorTarget === 'prompt:'+p && 'active'" @click="loadEditor('prompt:'+p)" x-text="p+'.md'"></div>
+                  </template>
+                </div>
+                <button class="btn btn-primary" @click="saveEditor()">Save</button>
+              </div>
+              <textarea class="editor-area" x-model="editorContent"></textarea>
+              <div class="editor-status" x-text="editorStatus"></div>
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <!-- Top Right: Live Feed -->
+      <div class="panel">
+        <div class="panel-header">
+          Live Feed
+          <span style="font-size:10px" x-text="feed.length + ' events'"></span>
+        </div>
+        <div class="panel-body" x-ref="feedContainer">
+          <template x-for="(item, i) in feed" :key="i">
+            <div class="feed-item">
+              <span class="time" x-text="formatTime(item.timestamp)"></span>
+              <span class="tag" :class="tagClass(item.type)" x-text="item.type"></span>
+              <span x-text="feedText(item)"></span>
+            </div>
+          </template>
+          <div x-show="feed.length === 0" class="empty">Waiting for events...</div>
+        </div>
+      </div>
+
+      <!-- Bottom Left: Findings -->
+      <div class="panel">
+        <div class="panel-header">
+          Findings
+          <span style="font-size:10px" x-text="findings.length + ' shown'"></span>
+        </div>
+        <div style="padding:6px 14px 0">
+          <div class="filter-bar">
+            <div class="filter-chip" :class="findingsFilter === '' && 'active'" @click="findingsFilter = ''; loadFindings()">All</div>
             <template x-for="ec in entityCounts" :key="ec.entity_type">
-              <div style="display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid var(--bg3)">
-                <span class="entity-badge" x-text="ec.entity_type"></span>
-                <span style="font-weight:600" x-text="ec.count"></span>
-              </div>
-            </template>
-            <div x-show="entityCounts.length === 0" style="color:var(--text2);padding:8px 0">No findings yet</div>
-          </div>
-        </div>
-      </template>
-
-      <!-- Cost tab -->
-      <template x-if="leftTab === 'cost'">
-        <div>
-          <div class="cost-bar" style="margin-bottom:16px">
-            <span class="cost-total">$<span x-text="costData.total_cost?.toFixed(4) || '0.0000'"></span></span>
-            <span class="cost-detail" x-text="(costData.total_tokens || 0).toLocaleString() + ' tokens'"></span>
-            <span class="cost-detail" x-text="(costData.call_count || 0) + ' calls'"></span>
-          </div>
-          <div class="panel-header" style="margin: 0 -14px; padding: 6px 14px">By Tier</div>
-          <div style="padding-top:8px">
-            <template x-for="(cost, tier) in (costData.by_tier?.costs || {})" :key="tier">
-              <div style="display:flex;justify-content:space-between;padding:4px 0">
-                <span x-text="tier" style="text-transform:capitalize"></span>
-                <span>$<span x-text="cost.toFixed(4)"></span></span>
-              </div>
+              <div class="filter-chip" :class="findingsFilter === ec.entity_type && 'active'" @click="findingsFilter = ec.entity_type; loadFindings()" x-text="ec.entity_type + ' (' + ec.count + ')'"></div>
             </template>
           </div>
         </div>
-      </template>
+        <div class="panel-body" style="padding-top:0">
+          <table>
+            <thead><tr><th>Type</th><th>Value</th><th>Tool</th><th>Confidence</th></tr></thead>
+            <tbody>
+              <template x-for="f in findings" :key="f.id">
+                <tr>
+                  <td><span class="entity-badge" x-text="f.entity_type"></span></td>
+                  <td style="word-break:break-all" x-text="f.value"></td>
+                  <td style="color:var(--text2)" x-text="f.source_tool"></td>
+                  <td :class="'confidence-' + f.confidence" x-text="f.confidence"></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+          <div x-show="findings.length === 0" class="empty">No findings yet</div>
+        </div>
+      </div>
 
-      <!-- Editor tab -->
-      <template x-if="leftTab === 'editor'">
-        <div class="editor-wrap">
-          <div class="editor-toolbar">
-            <div class="filter-bar">
-              <div class="filter-chip" :class="editorTarget === 'config' && 'active'" @click="loadEditor('config')">config.yaml</div>
-              <template x-for="t in editorTools" :key="t">
-                <div class="filter-chip" :class="editorTarget === 'tool:'+t && 'active'" @click="loadEditor('tool:'+t)" x-text="t+'.yaml'"></div>
-              </template>
-              <template x-for="p in editorPrompts" :key="p">
-                <div class="filter-chip" :class="editorTarget === 'prompt:'+p && 'active'" @click="loadEditor('prompt:'+p)" x-text="p+'.md'"></div>
-              </template>
+      <!-- Bottom Right: Tool Runs -->
+      <div class="panel">
+        <div class="panel-header">
+          Tool Runs
+          <span style="font-size:10px" x-text="runs.length + ' runs'"></span>
+        </div>
+        <div class="panel-body">
+          <template x-for="run in runs.slice().reverse()" :key="run.id">
+            <div class="run-item" :class="run.exit_code !== 0 && 'exit-error'">
+              <div class="run-header">
+                <span class="run-tool" x-text="run.tool"></span>
+                <span class="run-meta" x-text="formatTime(run.created_at)"></span>
+              </div>
+              <div class="run-stats">
+                <span>&#9201; <span x-text="run.duration_ms + 'ms'"></span></span>
+                <span>&#128270; <span x-text="run.findings_count + ' findings'"></span></span>
+                <span>Exit: <span :style="run.exit_code !== 0 ? 'color:var(--red)' : ''" x-text="run.exit_code"></span></span>
+              </div>
+              <div style="margin-top:4px;font-size:11px;color:var(--text2);word-break:break-all" x-text="run.command"></div>
             </div>
-            <button class="btn btn-primary" @click="saveEditor()">Save</button>
-          </div>
-          <textarea class="editor-area" x-model="editorContent"></textarea>
-          <div class="editor-status" x-text="editorStatus"></div>
+          </template>
+          <div x-show="runs.length === 0" class="empty">No tool runs yet</div>
         </div>
-      </template>
+      </div>
 
     </div>
-  </div>
+  </template>
 
-  <!-- Top Right: Live Feed -->
-  <div class="panel">
-    <div class="panel-header">
-      Live Feed
-      <span style="font-size:10px" x-text="feed.length + ' events'"></span>
-    </div>
-    <div class="panel-body" x-ref="feedContainer">
-      <template x-for="(item, i) in feed" :key="i">
-        <div class="feed-item">
-          <span class="time" x-text="formatTime(item.timestamp)"></span>
-          <span class="tag" :class="tagClass(item.type)" x-text="item.type"></span>
-          <span x-text="feedText(item)"></span>
+  <!-- ═══════════════ DASHBOARD VIEW ═══════════════ -->
+  <template x-if="activeView === 'dashboard'">
+    <div class="view">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="label">Agent Status</div>
+          <div class="value" :style="session?.status === 'running' ? 'color:var(--green)' : ''" x-text="session?.status || 'inactive'"></div>
+          <div class="sub" x-text="session ? 'Iteration ' + session.iteration : 'No active session'"></div>
         </div>
-      </template>
-      <div x-show="feed.length === 0" style="color:var(--text2);padding:12px 0;text-align:center">Waiting for events...</div>
-    </div>
-  </div>
+        <div class="kpi-card">
+          <div class="label">ASM Findings</div>
+          <div class="value" x-text="dashAsm.findings ?? '\u2014'"></div>
+          <div class="sub" x-text="dashAsm.domains ? dashAsm.domains + ' domains, ' + dashAsm.services + ' services' : upstreamHealth.autotron ? 'Loading...' : 'ASM unavailable'"></div>
+        </div>
+        <div class="kpi-card">
+          <div class="label">JS Sources</div>
+          <div class="value" x-text="dashJs.sources ?? '\u2014'"></div>
+          <div class="sub" x-text="dashJs.findings != null ? dashJs.findings + ' findings' : upstreamHealth.jsrecon ? 'Loading...' : 'jsrecon unavailable'"></div>
+        </div>
+        <div class="kpi-card">
+          <div class="label">Fleet Workers</div>
+          <div class="value" x-text="fleetData.configured ? fleetHealthy + '/' + fleetTotal + ' up' : 'not configured'"></div>
+          <div class="sub" x-text="fleetData.configured ? 'Fleet active' : ''"></div>
+        </div>
+      </div>
 
-  <!-- Bottom Left: Findings -->
-  <div class="panel">
-    <div class="panel-header">
-      Findings
-      <span style="font-size:10px" x-text="findings.length + ' shown'"></span>
-    </div>
-    <div style="padding:6px 14px 0">
-      <div class="filter-bar">
-        <div class="filter-chip" :class="findingsFilter === '' && 'active'" @click="findingsFilter = ''; loadFindings()">All</div>
-        <template x-for="ec in entityCounts" :key="ec.entity_type">
-          <div class="filter-chip" :class="findingsFilter === ec.entity_type && 'active'" @click="findingsFilter = ec.entity_type; loadFindings()" x-text="ec.entity_type + ' (' + ec.count + ')'"></div>
-        </template>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+        <div class="section">
+          <div class="section-title">Recent Activity</div>
+          <template x-for="(item, i) in dashActivity.slice(0, 15)" :key="i">
+            <div class="feed-item">
+              <span class="time" x-text="formatTime(item.timestamp || item.created_at)"></span>
+              <span x-text="item.description || item.type || JSON.stringify(item)"></span>
+            </div>
+          </template>
+          <div x-show="dashActivity.length === 0" class="empty">No recent activity</div>
+        </div>
+        <div class="section">
+          <div class="section-title">Top Findings</div>
+          <template x-for="(f, i) in dashTopFindings.slice(0, 15)" :key="i">
+            <div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--bg3)">
+              <span style="word-break:break-all;flex:1" x-text="f.title || f.description || f.value"></span>
+              <span class="entity-badge" :class="'sev-' + (f.severity || 'info')" x-text="f.severity || 'info'" style="margin-left:8px;flex-shrink:0"></span>
+            </div>
+          </template>
+          <div x-show="dashTopFindings.length === 0" class="empty">No findings</div>
+        </div>
       </div>
     </div>
-    <div class="panel-body" style="padding-top:0">
-      <table>
-        <thead>
-          <tr><th>Type</th><th>Value</th><th>Tool</th><th>Confidence</th></tr>
-        </thead>
-        <tbody>
-          <template x-for="f in findings" :key="f.id">
-            <tr>
-              <td><span class="entity-badge" x-text="f.entity_type"></span></td>
-              <td style="word-break:break-all" x-text="f.value"></td>
-              <td style="color:var(--text2)" x-text="f.source_tool"></td>
-              <td :class="'confidence-' + f.confidence" x-text="f.confidence"></td>
-            </tr>
-          </template>
-        </tbody>
-      </table>
-      <div x-show="findings.length === 0" style="color:var(--text2);padding:16px 0;text-align:center">No findings yet</div>
-    </div>
-  </div>
+  </template>
 
-  <!-- Bottom Right: Tool Runs -->
-  <div class="panel">
-    <div class="panel-header">
-      Tool Runs
-      <span style="font-size:10px" x-text="runs.length + ' runs'"></span>
-    </div>
-    <div class="panel-body">
-      <template x-for="run in runs.slice().reverse()" :key="run.id">
-        <div class="run-item" :class="run.exit_code !== 0 && 'exit-error'">
-          <div class="run-header">
-            <span class="run-tool" x-text="run.tool"></span>
-            <span class="run-meta" x-text="formatTime(run.created_at)"></span>
+  <!-- ═══════════════ ASM VIEW ═══════════════ -->
+  <template x-if="activeView === 'asm'">
+    <div class="view">
+      <template x-if="!upstreamHealth.autotron">
+        <div class="empty" style="padding:40px">ASM (autotron) is not connected. Configure <code>webui.autotron_url</code> and ensure autotron is running.</div>
+      </template>
+      <template x-if="upstreamHealth.autotron">
+        <div>
+          <div class="kpi-grid">
+            <div class="kpi-card" x-show="asmSummary.domains != null">
+              <div class="label">Domains</div>
+              <div class="value" x-text="asmSummary.domains || 0"></div>
+            </div>
+            <div class="kpi-card" x-show="asmSummary.subdomains != null">
+              <div class="label">Subdomains</div>
+              <div class="value" x-text="asmSummary.subdomains || 0"></div>
+            </div>
+            <div class="kpi-card" x-show="asmSummary.services != null">
+              <div class="label">Services</div>
+              <div class="value" x-text="asmSummary.services || 0"></div>
+            </div>
+            <div class="kpi-card" x-show="asmSummary.findings != null">
+              <div class="label">Findings</div>
+              <div class="value" x-text="asmSummary.findings || 0"></div>
+            </div>
           </div>
-          <div class="run-stats">
-            <span>&#9201; <span x-text="run.duration_ms + 'ms'"></span></span>
-            <span>&#128270; <span x-text="run.findings_count + ' findings'"></span></span>
-            <span>Exit: <span :style="run.exit_code !== 0 ? 'color:var(--red)' : ''" x-text="run.exit_code"></span></span>
+
+          <div class="section">
+            <div class="section-title">Services</div>
+            <table>
+              <thead><tr><th>Host</th><th>Port</th><th>Technology</th><th>Findings</th></tr></thead>
+              <tbody>
+                <template x-for="svc in asmServices" :key="svc.id || svc.host + ':' + svc.port">
+                  <tr>
+                    <td x-text="svc.host || svc.subdomain"></td>
+                    <td x-text="svc.port"></td>
+                    <td x-text="svc.technology || svc.tech || '\u2014'"></td>
+                    <td x-text="svc.finding_count ?? '\u2014'"></td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+            <div x-show="asmServices.length === 0" class="empty">No services discovered</div>
           </div>
-          <div style="margin-top:4px;font-size:11px;color:var(--text2);word-break:break-all" x-text="run.command"></div>
+
+          <div class="section">
+            <div class="section-title">Top Findings</div>
+            <template x-for="f in asmTopFindings" :key="f.id || f.title">
+              <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--bg3)">
+                <span style="flex:1" x-text="f.title || f.description"></span>
+                <span class="entity-badge" :class="'sev-' + (f.severity || 'info')" x-text="f.severity || 'info'"></span>
+              </div>
+            </template>
+            <div x-show="asmTopFindings.length === 0" class="empty">No findings</div>
+          </div>
+
+          <div class="section">
+            <div class="section-title">Enricher Progress</div>
+            <template x-for="(pct, name) in asmEnricherProgress" :key="name">
+              <div style="margin-bottom:8px">
+                <div style="display:flex;justify-content:space-between;margin-bottom:3px">
+                  <span x-text="name"></span>
+                  <span style="color:var(--text2)" x-text="Math.round(pct * 100) + '%'"></span>
+                </div>
+                <div class="progress"><div class="progress-fill" :style="'width:' + (pct * 100) + '%'"></div></div>
+              </div>
+            </template>
+          </div>
         </div>
       </template>
-      <div x-show="runs.length === 0" style="color:var(--text2);padding:16px 0;text-align:center">No tool runs yet</div>
     </div>
-  </div>
+  </template>
+
+  <!-- ═══════════════ JS ANALYSIS VIEW ═══════════════ -->
+  <template x-if="activeView === 'jsanalysis'">
+    <div class="view">
+      <template x-if="!upstreamHealth.jsrecon">
+        <div class="empty" style="padding:40px">JS Analysis (jsrecon) is not connected. Ensure autotron is running and jsrecon is available.</div>
+      </template>
+      <template x-if="upstreamHealth.jsrecon">
+        <div>
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="label">Sources</div>
+              <div class="value" x-text="jsStats.sources || 0"></div>
+            </div>
+            <div class="kpi-card">
+              <div class="label">Findings</div>
+              <div class="value" x-text="jsStats.findings || 0"></div>
+            </div>
+            <div class="kpi-card">
+              <div class="label">Changes</div>
+              <div class="value" x-text="jsStats.changes || 0"></div>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-title">Findings</div>
+            <table>
+              <thead><tr><th>Type</th><th>Value</th><th>Source</th><th>Severity</th></tr></thead>
+              <tbody>
+                <template x-for="f in jsFindings.slice(0, 100)" :key="f.id">
+                  <tr>
+                    <td><span class="entity-badge" x-text="f.type || f.finding_type"></span></td>
+                    <td style="word-break:break-all" x-text="f.value || f.description"></td>
+                    <td style="color:var(--text2);max-width:200px;overflow:hidden;text-overflow:ellipsis" x-text="f.source_url || f.source"></td>
+                    <td :class="'sev-' + (f.severity || 'info')" x-text="f.severity || 'info'"></td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+            <div x-show="jsFindings.length === 0" class="empty">No JS findings</div>
+          </div>
+
+          <div class="section">
+            <div class="section-title">Sources</div>
+            <table>
+              <thead><tr><th>URL</th><th>Status</th><th>Findings</th></tr></thead>
+              <tbody>
+                <template x-for="s in jsSources.slice(0, 50)" :key="s.id || s.url">
+                  <tr>
+                    <td style="word-break:break-all" x-text="s.url"></td>
+                    <td x-text="s.status || 'unknown'"></td>
+                    <td x-text="s.finding_count ?? '\u2014'"></td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+            <div x-show="jsSources.length === 0" class="empty">No sources tracked</div>
+          </div>
+        </div>
+      </template>
+    </div>
+  </template>
+
+  <!-- ═══════════════ FLEET VIEW ═══════════════ -->
+  <template x-if="activeView === 'fleet'">
+    <div class="view">
+      <template x-if="!fleetData.configured">
+        <div class="empty" style="padding:40px">Fleet is not configured. Create <code>~/.zoidberg/fleet.yaml</code> to define remote workers.</div>
+      </template>
+      <template x-if="fleetData.configured">
+        <div>
+          <div class="section-title">Workers</div>
+          <div class="card-grid">
+            <template x-for="(ws, name) in fleetData.workers" :key="name">
+              <div class="card">
+                <div class="card-title">
+                  <span class="health-dot" :class="ws.healthy ? 'up' : 'down'"></span>
+                  <span x-text="name"></span>
+                </div>
+                <div class="card-meta">
+                  <div x-text="ws.healthy ? 'Healthy' : 'Unhealthy'" :style="ws.healthy ? 'color:var(--green)' : 'color:var(--red)'"></div>
+                  <div x-show="ws.last_check" x-text="'Last check: ' + formatTime(ws.last_check)"></div>
+                  <div x-show="ws.error" style="color:var(--red)" x-text="ws.error"></div>
+                </div>
+              </div>
+            </template>
+          </div>
+        </div>
+      </template>
+    </div>
+  </template>
+
+  <!-- ═══════════════ LLM PROFILES VIEW ═══════════════ -->
+  <template x-if="activeView === 'scores'">
+    <div class="view">
+      <template x-if="!scoresData.configured">
+        <div class="empty" style="padding:40px">LLM scores not configured. Set <code>webui.scores_db</code> to the path of your LLM-Eval results JSON file.</div>
+      </template>
+      <template x-if="scoresData.configured">
+        <div>
+          <div class="section">
+            <div class="section-title">Model Scores</div>
+            <template x-if="scoresData.data?.models">
+              <div>
+                <template x-for="(mdata, mid) in scoresData.data.models" :key="mid">
+                  <div class="card" style="margin-bottom:12px">
+                    <div class="card-title" x-text="mid"></div>
+                    <div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:6px">
+                      <template x-for="(val, key) in mdata" :key="key">
+                        <div x-show="key !== 'model_id' && typeof val === 'number'" style="text-align:center">
+                          <div style="font-size:10px;color:var(--text2);text-transform:uppercase" x-text="key"></div>
+                          <div style="font-size:16px;font-weight:600" x-text="typeof val === 'number' ? (val > 1 ? val : (val * 100).toFixed(1) + '%') : val"></div>
+                        </div>
+                      </template>
+                    </div>
+                  </div>
+                </template>
+              </div>
+            </template>
+          </div>
+          <div class="section" x-show="scoresData.data?.benchmark">
+            <div class="section-title">Benchmark Info</div>
+            <div class="card-meta">
+              <div>Benchmark: <span x-text="scoresData.data?.benchmark"></span></div>
+              <div>Generated: <span x-text="scoresData.data?.generated_at"></span></div>
+              <div>Challenges: <span x-text="scoresData.data?.n_challenges"></span></div>
+            </div>
+          </div>
+        </div>
+      </template>
+    </div>
+  </template>
+
+  <!-- ═══════════════ CHAT VIEW ═══════════════ -->
+  <template x-if="activeView === 'chat'">
+    <div style="display:flex;flex-direction:column;height:100%">
+      <!-- Chat messages -->
+      <div x-ref="chatMessages" style="flex:1;overflow-y:auto;padding:16px 20px">
+        <template x-if="chatMessages.length === 0">
+          <div style="text-align:center;padding:60px 20px;color:var(--text2)">
+            <div style="font-size:32px;margin-bottom:12px">(V)</div>
+            <div style="font-size:14px;margin-bottom:6px">Zoidberg Operator</div>
+            <div style="font-size:12px;max-width:400px;margin:0 auto;line-height:1.6">
+              Ask me to run recon chains, query findings, check service health, or manage scans. Try:
+              <div style="margin-top:8px;text-align:left;display:inline-block">
+                <div style="color:var(--accent);cursor:pointer;margin:3px 0" @click="chatInput='List all available chains';sendChat()">&bull; "List all available chains"</div>
+                <div style="color:var(--accent);cursor:pointer;margin:3px 0" @click="chatInput='Show me findings from the latest session';sendChat()">&bull; "Show me findings from the latest session"</div>
+                <div style="color:var(--accent);cursor:pointer;margin:3px 0" @click="chatInput='Check the status of all services';sendChat()">&bull; "Check the status of all services"</div>
+              </div>
+            </div>
+          </div>
+        </template>
+        <template x-for="(msg, i) in chatMessages" :key="i">
+          <div style="margin-bottom:14px">
+            <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:4px"
+              :style="msg.role === 'user' ? 'color:var(--accent)' : 'color:var(--purple)'"
+              x-text="msg.role === 'user' ? 'You' : 'Zoidberg'"></div>
+            <div style="white-space:pre-wrap;line-height:1.5;font-size:12px" x-text="msg.content"></div>
+            <template x-if="msg.tools && msg.tools.length">
+              <div style="margin-top:4px;font-size:10px;color:var(--text2);font-style:italic" x-text="'Tools: ' + msg.tools.join(', ')"></div>
+            </template>
+          </div>
+        </template>
+        <template x-if="chatLoading">
+          <div style="color:var(--text2);font-size:12px;font-style:italic">Thinking...</div>
+        </template>
+      </div>
+      <!-- Chat input -->
+      <div style="border-top:1px solid var(--border);padding:12px 20px;background:var(--bg2);display:flex;gap:8px">
+        <input type="text" x-model="chatInput" @keydown.enter="sendChat()"
+          placeholder="Ask Zoidberg anything... (e.g. 'run recon-basic on example.com')"
+          style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:8px 12px;color:var(--text);font-family:inherit;font-size:12px;outline:none"
+          :disabled="chatLoading">
+        <button class="btn btn-primary" @click="sendChat()" :disabled="chatLoading || !chatInput.trim()" style="padding:8px 16px">Send</button>
+        <button class="btn" @click="resetChat()" title="Clear conversation">Clear</button>
+      </div>
+    </div>
+  </template>
 
 </div>
 
 <script>
 function app() {
   return {
-    // State
+    // Navigation
+    activeView: location.hash?.slice(1) || 'agent',
+
+    // Agent state
     session: null,
     entityCounts: [],
     findings: [],
@@ -310,24 +678,172 @@ function app() {
     wsConnected: false,
     leftTab: 'session',
     findingsFilter: '',
-
-    // Editor state
     editorTarget: 'config',
     editorContent: '',
     editorStatus: '',
     editorTools: [],
     editorPrompts: [],
 
+    // Dashboard state
+    dashAsm: {},
+    dashJs: {},
+    dashActivity: [],
+    dashTopFindings: [],
+
+    // ASM state
+    asmSummary: {},
+    asmServices: [],
+    asmTopFindings: [],
+    asmEnricherProgress: {},
+
+    // JS Analysis state
+    jsStats: {},
+    jsFindings: [],
+    jsSources: [],
+
+    // Fleet state
+    fleetData: { configured: false, workers: {} },
+
+    // Scores state
+    scoresData: { configured: false },
+
+    // Upstream health
+    upstreamHealth: {},
+
+    // Chat state
+    chatMessages: [],
+    chatInput: '',
+    chatLoading: false,
+
     // WebSocket
     ws: null,
-    reconnectTimer: null,
+
+    setView(v) {
+      this.activeView = v;
+      location.hash = v;
+      this.loadViewData(v);
+    },
+
+    get fleetHealthy() {
+      if (!this.fleetData.workers) return 0;
+      return Object.values(this.fleetData.workers).filter(w => w.healthy).length;
+    },
+
+    get fleetTotal() {
+      if (!this.fleetData.workers) return 0;
+      return Object.keys(this.fleetData.workers).length;
+    },
+
+    upstreamDot(name) {
+      if (this.upstreamHealth[name] === true) return 'up';
+      if (this.upstreamHealth[name] === false) return 'down';
+      return 'unknown';
+    },
 
     async init() {
       await this.refresh();
+      await this.loadUpstreamHealth();
       this.connectWS();
-      // Poll every 5s as fallback.
+      this.loadViewData(this.activeView);
       setInterval(() => this.refresh(), 5000);
+      setInterval(() => this.loadUpstreamHealth(), 15000);
+      setInterval(() => { if (this.activeView !== 'agent') this.loadViewData(this.activeView); }, 30000);
     },
+
+    async loadUpstreamHealth() {
+      try {
+        const data = await this.api('/api/upstream/health');
+        if (data?.services) {
+          const h = {};
+          for (const [name, svc] of Object.entries(data.services)) {
+            h[name] = svc.healthy;
+          }
+          this.upstreamHealth = h;
+        }
+      } catch(e) { /* silent */ }
+    },
+
+    async loadViewData(view) {
+      switch(view) {
+        case 'dashboard': await this.loadDashboard(); break;
+        case 'asm': await this.loadAsm(); break;
+        case 'jsanalysis': await this.loadJsAnalysis(); break;
+        case 'fleet': await this.loadFleet(); break;
+        case 'scores': await this.loadScores(); break;
+      }
+    },
+
+    async loadDashboard() {
+      try {
+        const [asmSummary, topFindings, activity, jsStats, fleetStatus] = await Promise.allSettled([
+          this.api('/api/asm/summary'),
+          this.api('/api/asm/top-findings'),
+          this.api('/api/asm/activity'),
+          this.api('/api/jsrecon/stats'),
+          this.api('/api/fleet/status'),
+        ]);
+        if (asmSummary.status === 'fulfilled' && asmSummary.value) {
+          const s = asmSummary.value;
+          this.dashAsm = { domains: s.domains, services: s.services, findings: s.findings };
+        }
+        if (topFindings.status === 'fulfilled' && topFindings.value) {
+          this.dashTopFindings = Array.isArray(topFindings.value) ? topFindings.value : (topFindings.value.findings || []);
+        }
+        if (activity.status === 'fulfilled' && activity.value) {
+          this.dashActivity = Array.isArray(activity.value) ? activity.value : (activity.value.events || []);
+        }
+        if (jsStats.status === 'fulfilled' && jsStats.value) {
+          this.dashJs = jsStats.value;
+        }
+        if (fleetStatus.status === 'fulfilled' && fleetStatus.value) {
+          this.fleetData = fleetStatus.value;
+        }
+      } catch(e) { /* silent */ }
+    },
+
+    async loadAsm() {
+      try {
+        const [summary, services, topFindings, enricher] = await Promise.allSettled([
+          this.api('/api/asm/summary'),
+          this.api('/api/asm/data/services'),
+          this.api('/api/asm/top-findings'),
+          this.api('/api/asm/enricher-progress'),
+        ]);
+        if (summary.status === 'fulfilled' && summary.value) this.asmSummary = summary.value;
+        if (services.status === 'fulfilled' && services.value) this.asmServices = Array.isArray(services.value) ? services.value : (services.value.services || []);
+        if (topFindings.status === 'fulfilled' && topFindings.value) this.asmTopFindings = Array.isArray(topFindings.value) ? topFindings.value : (topFindings.value.findings || []);
+        if (enricher.status === 'fulfilled' && enricher.value) this.asmEnricherProgress = enricher.value.progress || enricher.value || {};
+      } catch(e) { /* silent */ }
+    },
+
+    async loadJsAnalysis() {
+      try {
+        const [stats, findings, sources] = await Promise.allSettled([
+          this.api('/api/jsrecon/stats'),
+          this.api('/api/jsrecon/findings'),
+          this.api('/api/jsrecon/sources'),
+        ]);
+        if (stats.status === 'fulfilled' && stats.value) this.jsStats = stats.value;
+        if (findings.status === 'fulfilled' && findings.value) this.jsFindings = Array.isArray(findings.value) ? findings.value : (findings.value.findings || []);
+        if (sources.status === 'fulfilled' && sources.value) this.jsSources = Array.isArray(sources.value) ? sources.value : (sources.value.sources || []);
+      } catch(e) { /* silent */ }
+    },
+
+    async loadFleet() {
+      try {
+        const data = await this.api('/api/fleet/status');
+        if (data) this.fleetData = data;
+      } catch(e) { /* silent */ }
+    },
+
+    async loadScores() {
+      try {
+        const data = await this.api('/api/scores/models');
+        if (data) this.scoresData = data;
+      } catch(e) { /* silent */ }
+    },
+
+    // ── Agent methods (unchanged) ──
 
     async refresh() {
       try {
@@ -347,7 +863,6 @@ function app() {
         if (cost) this.costData = cost;
       } catch(e) { /* silent */ }
 
-      // Load editor file list.
       try {
         const [tools, prompts] = await Promise.all([
           this.api('/api/tools'),
@@ -364,18 +879,12 @@ function app() {
           ? `/api/findings?type=${this.findingsFilter}&limit=200`
           : '/api/findings?limit=200';
         const data = await this.api(url);
-
         if (this.findingsFilter && data?.findings) {
           this.findings = data.findings;
         } else if (data?.entities) {
-          // Flatten notable items from all entity types.
           this.findings = [];
           for (const e of data.entities) {
-            if (e.notable) {
-              for (const f of e.notable) {
-                this.findings.push(f);
-              }
-            }
+            if (e.notable) for (const f of e.notable) this.findings.push(f);
           }
         }
       } catch(e) { /* silent */ }
@@ -389,37 +898,29 @@ function app() {
         this.ws.onopen = () => { this.wsConnected = true; };
         this.ws.onclose = () => {
           this.wsConnected = false;
-          this.reconnectTimer = setTimeout(() => this.connectWS(), 3000);
+          setTimeout(() => this.connectWS(), 3000);
         };
         this.ws.onerror = () => { this.wsConnected = false; };
         this.ws.onmessage = (e) => this.handleEvent(JSON.parse(e.data));
       } catch(e) {
         this.wsConnected = false;
-        this.reconnectTimer = setTimeout(() => this.connectWS(), 3000);
+        setTimeout(() => this.connectWS(), 3000);
       }
     },
 
     handleEvent(ev) {
-      // Add to feed (keep last 200).
       this.feed.push(ev);
       if (this.feed.length > 200) this.feed.shift();
-
-      // Auto-scroll feed.
       this.$nextTick(() => {
         const c = this.$refs.feedContainer;
         if (c) c.scrollTop = c.scrollHeight;
       });
-
-      // Update state based on event type.
       const d = ev.data;
       switch(ev.type) {
         case 'iteration_start':
           if (this.session) this.session.iteration = d?.iteration || this.session.iteration;
           break;
-        case 'findings_new':
-          // Refresh findings on next tick.
-          this.refresh();
-          break;
+        case 'findings_new': this.refresh(); break;
         case 'cost_update':
           this.costData.total_cost = d?.session_total || this.costData.total_cost;
           this.costData.total_tokens = d?.tokens || this.costData.total_tokens;
@@ -427,9 +928,7 @@ function app() {
         case 'done':
           if (this.session) this.session.status = 'done';
           break;
-        case 'tool_complete':
-          this.refresh();
-          break;
+        case 'tool_complete': this.refresh(); break;
       }
     },
 
@@ -445,45 +944,61 @@ function app() {
       this.editorStatus = 'Loading...';
       try {
         let data;
-        if (target === 'config') {
-          data = await this.api('/api/config');
-        } else if (target.startsWith('tool:')) {
-          data = await this.api('/api/tools/' + target.slice(5));
-        } else if (target.startsWith('prompt:')) {
-          data = await this.api('/api/prompts/' + target.slice(7));
-        }
+        if (target === 'config') data = await this.api('/api/config');
+        else if (target.startsWith('tool:')) data = await this.api('/api/tools/' + target.slice(5));
+        else if (target.startsWith('prompt:')) data = await this.api('/api/prompts/' + target.slice(7));
         this.editorContent = data?.content || '';
         this.editorStatus = 'Loaded';
-      } catch(e) {
-        this.editorStatus = 'Error: ' + e.message;
-      }
+      } catch(e) { this.editorStatus = 'Error: ' + e.message; }
     },
 
     async saveEditor() {
       this.editorStatus = 'Saving...';
       try {
         let url;
-        if (this.editorTarget === 'config') {
-          url = '/api/config';
-        } else if (this.editorTarget.startsWith('tool:')) {
-          url = '/api/tools/' + this.editorTarget.slice(5);
-        } else if (this.editorTarget.startsWith('prompt:')) {
-          url = '/api/prompts/' + this.editorTarget.slice(7);
-        }
+        if (this.editorTarget === 'config') url = '/api/config';
+        else if (this.editorTarget.startsWith('tool:')) url = '/api/tools/' + this.editorTarget.slice(5);
+        else if (this.editorTarget.startsWith('prompt:')) url = '/api/prompts/' + this.editorTarget.slice(7);
         const res = await fetch(url, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ content: this.editorContent }),
         });
         const data = await res.json();
+        this.editorStatus = data.error ? 'Error: ' + data.error : 'Saved';
+      } catch(e) { this.editorStatus = 'Error: ' + e.message; }
+    },
+
+    // Chat
+    async sendChat() {
+      const msg = this.chatInput.trim();
+      if (!msg || this.chatLoading) return;
+      this.chatMessages.push({ role: 'user', content: msg });
+      this.chatInput = '';
+      this.chatLoading = true;
+      this.$nextTick(() => { if (this.$refs.chatMessages) this.$refs.chatMessages.scrollTop = this.$refs.chatMessages.scrollHeight; });
+      try {
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: msg }),
+        });
+        const data = await res.json();
         if (data.error) {
-          this.editorStatus = 'Error: ' + data.error;
+          this.chatMessages.push({ role: 'assistant', content: 'Error: ' + data.error });
         } else {
-          this.editorStatus = 'Saved';
+          this.chatMessages.push({ role: 'assistant', content: data.response, tools: data.tools_called });
         }
       } catch(e) {
-        this.editorStatus = 'Error: ' + e.message;
+        this.chatMessages.push({ role: 'assistant', content: 'Connection error: ' + e.message });
       }
+      this.chatLoading = false;
+      this.$nextTick(() => { if (this.$refs.chatMessages) this.$refs.chatMessages.scrollTop = this.$refs.chatMessages.scrollHeight; });
+    },
+
+    async resetChat() {
+      try { await fetch('/api/chat/reset', { method: 'POST' }); } catch(e) { /* silent */ }
+      this.chatMessages = [];
     },
 
     // Helpers
@@ -512,8 +1027,8 @@ function app() {
       const d = item.data;
       if (!d) return '';
       switch(item.type) {
-        case 'iteration_start': return `Iteration ${d.iteration} — gap: ${d.gap}`;
-        case 'tool_selected': return `${d.tool} — ${d.reason}`;
+        case 'iteration_start': return `Iteration ${d.iteration} \u2014 gap: ${d.gap}`;
+        case 'tool_selected': return `${d.tool} \u2014 ${d.reason}`;
         case 'tool_complete': return `${d.tool} done in ${d.duration_ms}ms (exit ${d.exit_code})`;
         case 'findings_new': return `${d.count} new findings`;
         case 'analysis': return d.done ? `DONE: ${d.reason}` : `Continue: ${d.reason}`;

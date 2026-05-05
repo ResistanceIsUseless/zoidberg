@@ -200,6 +200,48 @@ func TestIdentifyGap_EmptyRegistry(t *testing.T) {
 	}
 }
 
+func TestIsSubdomainTarget(t *testing.T) {
+	tests := []struct {
+		target string
+		want   bool
+	}{
+		{"example.com", false},
+		{"co.uk", false},
+		{"api.example.com", true},
+		{"dev.api.example.com", true},
+		{"example.com.", false}, // trailing dot, 2 labels after trim
+		{"api.example.com.", true},
+	}
+	for _, tt := range tests {
+		if got := isSubdomainTarget(tt.target); got != tt.want {
+			t.Errorf("isSubdomainTarget(%q) = %v, want %v", tt.target, got, tt.want)
+		}
+	}
+}
+
+func TestIdentifyGap_SubdomainTarget_SkipsSubdomainEnumeration(t *testing.T) {
+	// When the target IS a subdomain (e.g. api.example.com), the gap heuristic
+	// should skip "subdomain" and move to the next entity type (ip/port).
+	reg := setupGapRegistry(t)
+	ctx := &AgentContext{
+		Target:       "api.example.com",
+		EntityCounts: map[string]int{}, // nothing discovered yet
+	}
+
+	gap := IdentifyGap(ctx, reg)
+	if gap == nil {
+		t.Fatal("expected non-nil gap")
+	}
+	// Both "domain" and "subdomain" should be implicitly satisfied.
+	// The gap should NOT be "subdomain" or "domain".
+	if gap.GapType == "subdomain" {
+		t.Errorf("GapType = 'subdomain' — should skip subdomain enumeration when target IS a subdomain")
+	}
+	if gap.GapType == "domain" {
+		t.Errorf("GapType = 'domain' — should skip domain when target IS a domain")
+	}
+}
+
 // --- ShouldEvaluateDone ---
 
 func TestShouldEvaluateDone(t *testing.T) {

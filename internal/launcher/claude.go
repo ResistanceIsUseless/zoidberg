@@ -5,6 +5,7 @@ package launcher
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -41,7 +42,14 @@ type Launcher struct {
 	AuditDir string
 
 	// Skills are skill markdown contents to inject as system context.
+	// When using progressive disclosure, this should contain only the
+	// bodies of specifically-requested skills (not all skills).
 	Skills []string
+
+	// SkillsIndex is a formatted list of all available skills (name +
+	// description). Injected into the prompt so the LLM knows what skills
+	// exist without paying the token cost of every body.
+	SkillsIndex string
 
 	// Budget tracks token/cost/call consumption. Optional.
 	Budget *budget.Tracker
@@ -56,6 +64,11 @@ type Launcher struct {
 
 // Run spawns `claude` with the given prompt and waits for completion.
 func (l *Launcher) Run(ctx context.Context, prompt string) error {
+	// Pre-flight: verify required binaries are on PATH.
+	if err := l.preflight(); err != nil {
+		return err
+	}
+
 	// Build MCP config with fieldkit-mcp.
 	bin := l.FieldkitBin
 	if bin == "" {
@@ -186,13 +199,47 @@ func (l *Launcher) buildPrompt(prompt string) string {
 			"Validate targets before any external calls.\n\n", l.ScopePath)
 	}
 
-	// Inject skills.
+	// Inject skills index (lightweight: names + descriptions only).
+	if l.SkillsIndex != "" {
+		full += l.SkillsIndex + "\n\n"
+	}
+
+	// Inject specific skill bodies (only the ones relevant to this invocation).
 	for _, skill := range l.Skills {
 		full += skill + "\n\n"
 	}
 
 	full += prompt
 	return full
+}
+
+// preflight checks that required binaries (claude CLI, fieldkit-mcp) are
+// available on PATH before attempting to launch. Returns an actionable error
+// if anything is missing.
+func (l *Launcher) preflight() error {
+	var errs []error
+
+	if _, err := exec.LookPath("claude"); err != nil {
+		errs = append(errs, fmt.Errorf(
+			"\"claude\" CLI not found on PATH\n"+
+				"  Install: npm install -g @anthropic-ai/claude-code\n"+
+				"  Docs:    https://docs.anthropic.com/en/docs/claude-code"))
+	}
+
+	bin := l.FieldkitBin
+	if bin == "" {
+		bin = "fieldkit-mcp"
+	}
+	if _, err := exec.LookPath(bin); err != nil {
+		errs = append(errs, fmt.Errorf(
+			"%q not found on PATH\n"+
+				"  Install: go install github.com/resistanceisuseless/fieldkit-mcp@latest", bin))
+	}
+
+	if len(errs) > 0 {
+		return fmt.Errorf("launcher: missing prerequisites:\n\n%w", errors.Join(errs...))
+	}
+	return nil
 }
 
 func (l *Launcher) stdout() io.Writer {

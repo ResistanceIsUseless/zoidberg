@@ -268,6 +268,40 @@ Set `supports_tool_use: false` if your model doesn't support function calling �
 
 ## Usage
 
+### Conversational Operator (Chat Mode)
+
+```bash
+zoidberg chat
+```
+
+Drops into an interactive AI-powered REPL that acts as your gateway into the entire scanning ecosystem. Talk to Zoidberg in natural language — it can list and execute autotron chains, query findings from previous sessions, check service health, and manage scans on your behalf.
+
+```
+zoidberg> Run a basic recon scan on campuscloud.io
+  [tools: list_chains, run_chain]
+
+I'll run the recon-basic chain against campuscloud.io. This chain performs:
+1. Subdomain enumeration (subfinder)
+2. DNS resolution (dnsx)
+3. HTTP probing (httpx)
+...
+```
+
+The operator uses LLM tool calling (smart tier) to decide which tools to invoke. Available tools:
+
+| Tool | Description |
+|------|-------------|
+| `list_chains` | List all available autotron chains with descriptions |
+| `run_chain` | Execute a chain against a target (confirms with you first) |
+| `query_findings` | Query findings by session, severity, or entity type |
+| `check_services` | Check health of autotron, jsrecon, fleet workers, LLM providers |
+| `list_sessions` | List recent scan sessions |
+| `session_details` | Detailed session info (entity counts, cost, tools run) |
+
+Slash commands for direct access without going through the LLM: `/chains`, `/sessions`, `/services`, `/tier <name>`.
+
+Also available in the web UI as the "Chat AI" tab when running with `--webui`.
+
 ### Natural Language
 
 ```bash
@@ -288,6 +322,7 @@ zoidberg --target example.com --quick                        # Fast triage scan
 ### Commands
 
 ```bash
+zoidberg chat                                       # Interactive AI operator (conversational REPL)
 zoidberg report <session-id|latest> [output-dir]   # Generate markdown report
 zoidberg eval [--provider X] [--quick]              # Benchmark LLM models
 zoidberg status [session-id|latest]                 # Session status: findings, cost, errors
@@ -301,6 +336,25 @@ zoidberg setup                                      # Interactive config wizard
 zoidberg --resume <session-id|latest>               # Resume a session
 zoidberg --agent --channel discord                  # Listen on chat channels
 ```
+
+### Run a Skill or Chain
+
+```bash
+zoidberg run recon-basic --target example.com --scope scope.yaml
+zoidberg run technique-ssrf-deep --target https://example.com/api
+zoidberg run chains/custom-chain.yaml --target 10.0.0.1
+```
+
+`zoidberg run` accepts either a skill name or a chain file/name. Skills launch Claude Code with the skill's guidance injected; chains run directly via autotron.
+
+### Goal-Directed Solver
+
+```bash
+zoidberg solve --goal "find all exposed admin panels" --target example.com --scope scope.yaml
+zoidberg solve --goal "validate the SSRF on api.example.com" --target api.example.com --budget-usd 2
+```
+
+The solver wraps Claude Code in a supervised loop with budget enforcement. It injects the skills index (names + descriptions) so the LLM knows what guidance is available, along with scope context and the goal prompt. Budget limits cover tokens, USD, tool calls, and wall clock time.
 
 ### Modes
 
@@ -424,11 +478,20 @@ zoidberg
 │   │   ├── entities.go    Enrichment tracking + gap analysis
 │   │   ├── recontree.go   Hierarchical recon tree visualization
 │   │   └── memory.go      Cross-session intelligence queries
+│   ├── operator/          Conversational AI operator (chat mode + webui chat)
+│   │   ├── operator.go    Core conversation loop with LLM tool calling
+│   │   ├── tools.go       Operator tool definitions + dispatch
+│   │   └── repl.go        Interactive CLI REPL with styled output
+│   ├── skills/            Skill loader (progressive disclosure, lazy body loading)
+│   ├── solver/            Goal-directed solver with budget enforcement
+│   ├── launcher/          Claude Code subprocess launcher (MCP config, prompt builder)
+│   ├── budget/            Budget tracking (tokens, USD, tool calls, wall clock)
 │   ├── fleet/             Remote worker dispatch, routing policy, health checking
 │   ├── config/            YAML config loading with env var expansion + .env auto-load
 │   ├── channel/           Chat adapters (Discord, Slack, iMessage)
-│   ├── webui/             Web dashboard + REST API + WebSocket events
+│   ├── webui/             Web dashboard + REST API + WebSocket events + reverse proxy
 │   └── ratelimit/         Tool execution rate limiting
+├── skills/                10 SKILL.md files (Agent Skills open standard)
 ├── tools/                 17 YAML tool manifests
 ├── objectives/            7 scan objectives (recon, bounty, pentest, ctf, etc.)
 ├── prompts/               LLM prompt templates with per-mode overlays
@@ -536,6 +599,28 @@ pipeline:
   objective_path: "objectives/recon.yaml"
 ```
 
+### Skills
+
+Skills are markdown files (`SKILL.md`) that provide specialized guidance to the LLM for specific tasks. They follow the [Agent Skills open standard](https://platform.claude.com/docs/en/agents-and-tools/agent-skills/overview) — compatible with Claude Code, Codex CLI, Cursor, Gemini CLI, and all 32+ spec adopters.
+
+**Progressive disclosure:** At startup, only skill names and descriptions are loaded (frontmatter parsing). Full skill bodies are loaded on demand when a skill is explicitly invoked via `zoidberg run`. The solver and launcher inject a lightweight skills index into the prompt so the LLM knows what's available without paying the token cost of every body.
+
+```
+skills/
+├── recon-basic/                Passive reconnaissance workflow
+├── recon-summarize/            Structure raw recon into asset inventory
+├── dedup-findings/             Deduplicate findings before reporting
+├── nuclei-template-generate/   Author nuclei YAML from CVE/finding
+├── report-draft-from-log/      Draft HackerOne-style vulnerability report
+├── scope-validate-before-action/  Pre-flight scope check (safety-critical)
+├── scope-expand-on-discovery/  Evaluate mid-session asset scope decisions
+├── finding-triage-by-impact/   Prioritize findings by likelihood × impact
+├── handoff-technique-to-autotron/  Recognize multi-step techniques → autotron chain
+└── session-bootstrap-from-memory/  Bootstrap from cross-session memory
+```
+
+Skill descriptions use third-person voice with explicit trigger phrases and negative bounds for reliable auto-triggering. User skills in `~/.zoidberg/skills/` override built-in ones by name.
+
 ### Guardrails
 
 Two layers of guardrails run before every tool execution:
@@ -582,7 +667,31 @@ The agent loads `prompts/{mode}/{filename}` first, falling back to `prompts/{fil
 
 ### Web UI
 
-Enable with `--webui :8080`. Provides a REST API and real-time WebSocket event stream:
+Enable with `--webui :8080`. Provides a tabbed dashboard with 7 views, a REST API, and real-time WebSocket event stream.
+
+**Views:** Agent (original 4-panel) | Dashboard (unified KPIs) | ASM (autotron data) | JS Analysis (jsrecon data) | Fleet (worker health) | LLM Profiles (model scores) | Chat (AI operator)
+
+The dashboard aggregates data from all services through a single proxy hop:
+
+```
+Browser → zoidberg :8080
+            ├── /api/*              (zoidberg endpoints)
+            ├── /api/asm/*          → autotron :8090/api/*
+            ├── /api/jsrecon/*      → autotron :8090/api/jsrecon/*  → jsrecon :37232
+            ├── /api/fleet/status   (local fleet health)
+            ├── /api/chat           (conversational operator)
+            └── /ws                 (WebSocket events)
+```
+
+Configure the autotron URL in `config.yaml`:
+
+```yaml
+webui:
+  enabled: true
+  listen: ":8080"
+  autotron_url: "http://localhost:8090"  # enables ASM + JS Analysis tabs
+  scores_db: "path/to/llm-eval-results.json"  # enables LLM Profiles tab
+```
 
 | Endpoint | Description |
 |----------|-------------|
@@ -596,6 +705,14 @@ Enable with `--webui :8080`. Provides a REST API and real-time WebSocket event s
 | `POST /api/session/{pause,resume,stop}` | Session control |
 | `GET /api/coverage` | Per-stage pipeline coverage (Neo4j) |
 | `GET /api/graph?cypher=...` | Raw Cypher queries |
+| `GET /api/upstream/health` | Upstream service health (autotron, jsrecon) |
+| `GET /api/fleet/status` | Fleet worker health |
+| `GET /api/dashboard/summary` | Aggregated dashboard KPIs |
+| `GET /api/scores/models` | LLM-Eval model scores |
+| `POST /api/chat` | Send message to AI operator |
+| `POST /api/chat/reset` | Clear operator conversation |
+| `GET /api/asm/*` | Reverse proxy to autotron |
+| `GET /api/jsrecon/*` | Reverse proxy to jsrecon (via autotron) |
 | `WS /ws` | Real-time agent events |
 
 ## Fleet — Remote Worker Dispatch
@@ -667,7 +784,7 @@ Key config sections:
 | `pipeline` | Pipeline engine + objective path (requires Neo4j) |
 | `scope` | In-scope/out-of-scope target constraints |
 | `graph_store` | Entity store backend (`sqlite` or `neo4j`) + Neo4j connection |
-| `webui` | Web dashboard listen address |
+| `webui` | Web dashboard listen address, autotron proxy URL, scores path |
 | `channels` | Discord, Slack, iMessage adapter config |
 
 ## Tools

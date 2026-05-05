@@ -207,13 +207,12 @@ func IdentifyGap(ctx *AgentContext, registry *tools.Registry) *GapAnalysis {
 		EntityCounts: ctx.EntityCounts,
 	}
 
-	// The target itself implicitly satisfies the first entity type in its
-	// chain. E.g., if the target is "example.com" (TargetDomain), the chain
-	// starts with "domain" — but we already *have* a domain. Similarly for
-	// TargetURL→"endpoint" and TargetIP→"host"/"ip". Without this, the gap
-	// heuristic gets stuck demanding findings for an entity type that the
-	// target already represents.
-	implicitEntity := implicitEntityForTarget(targetType)
+	// The target itself implicitly satisfies one or more entity types in the
+	// chain. E.g., "example.com" (TargetDomain) satisfies "domain", while
+	// "api.example.com" satisfies both "domain" AND "subdomain" — we already
+	// have the subdomain, so the gap heuristic shouldn't demand subdomain
+	// enumeration. Similarly TargetURL→"endpoint" and TargetIP→"ip".
+	implicitEntities := implicitEntitiesForTarget(targetType, ctx.Target)
 
 	// Walk the priority chain. The first entity type with zero count
 	// (or significantly under-explored) is the gap.
@@ -222,7 +221,7 @@ func IdentifyGap(ctx *AgentContext, registry *tools.Registry) *GapAnalysis {
 
 		// If this entity type is implicitly satisfied by the target itself,
 		// treat it as having at least 1 finding.
-		if count == 0 && entityType == implicitEntity {
+		if count == 0 && implicitEntities[entityType] {
 			count = 1
 		}
 
@@ -254,7 +253,7 @@ func IdentifyGap(ctx *AgentContext, registry *tools.Registry) *GapAnalysis {
 					prevType := chain[idx-1]
 					prevCount := ctx.EntityCounts[prevType]
 					// Also apply the implicit entity boost to prev count.
-					if prevCount == 0 && prevType == implicitEntity {
+					if prevCount == 0 && implicitEntities[prevType] {
 						prevCount = 1
 					}
 					if prevCount > 0 && count > 0 && prevCount >= count*10 {
@@ -309,6 +308,34 @@ func implicitEntityForTarget(tt TargetType) string {
 	default:
 		return ""
 	}
+}
+
+// implicitEntitiesForTarget returns all entity types that the target itself
+// already satisfies. A subdomain target (e.g. api.example.com) implicitly
+// satisfies both "domain" and "subdomain", so the gap heuristic won't waste
+// iterations on subdomain enumeration when the target IS a subdomain.
+func implicitEntitiesForTarget(tt TargetType, target string) map[string]bool {
+	m := make(map[string]bool)
+	switch tt {
+	case TargetDomain:
+		m["domain"] = true
+		if isSubdomainTarget(target) {
+			m["subdomain"] = true
+		}
+	case TargetIP:
+		m["ip"] = true
+	case TargetURL:
+		m["endpoint"] = true
+	}
+	return m
+}
+
+// isSubdomainTarget returns true if the target looks like a subdomain (3+
+// labels, e.g. "api.example.com") rather than an apex domain ("example.com").
+func isSubdomainTarget(target string) bool {
+	target = strings.TrimRight(target, ".")
+	labels := strings.Split(target, ".")
+	return len(labels) >= 3
 }
 
 // IdentifyGapSkipping finds the next gap in the priority chain where at least

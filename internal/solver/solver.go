@@ -101,11 +101,9 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 		}
 	})
 
-	// Build skill contents for injection.
-	var skillContents []string
-	for _, s := range cfg.Skills {
-		skillContents = append(skillContents, s.Content)
-	}
+	// Build skills index for the prompt (progressive disclosure:
+	// only names + descriptions, not full bodies).
+	skillsIndex := skills.SkillsIndex(cfg.Skills)
 
 	// Build goal-directed prompt.
 	prompt := buildGoalPrompt(cfg.Goal, cfg.Target)
@@ -115,7 +113,7 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 		FieldkitBin: cfg.FieldkitBin,
 		ScopePath:   cfg.ScopePath,
 		AuditDir:    cfg.AuditDir,
-		Skills:      skillContents,
+		SkillsIndex: skillsIndex,
 		Budget:      tracker,
 		Stdout:      os.Stdout,
 		Stderr:      os.Stderr,

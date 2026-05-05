@@ -63,9 +63,11 @@ func runRun(nameOrPath, target, scopePath, profile string) error {
 	}
 
 	// Check built-in chains.
-	chainPath := filepath.Join(findChainsDir(), nameOrPath+".yaml")
-	if _, err := os.Stat(chainPath); err == nil {
-		return runChain(chainPath, target, scopePath)
+	if chainsDir, ok := resolveAutotronChainsDir(""); ok {
+		chainPath := filepath.Join(chainsDir, nameOrPath+".yaml")
+		if _, err := os.Stat(chainPath); err == nil {
+			return runChain(chainPath, target, scopePath)
+		}
 	}
 	_ = fl // fleet dispatch is used via fieldkit-mcp's own routing for now
 
@@ -73,18 +75,29 @@ func runRun(nameOrPath, target, scopePath, profile string) error {
 }
 
 func runSkill(skill *skills.Skill, target, scopePath string, allSkills []skills.Skill) error {
-	// Always include scope-validate-before-action if available.
+	// Load the requested skill's body on demand (progressive disclosure).
+	if err := skill.LoadBody(); err != nil {
+		return fmt.Errorf("load skill body: %w", err)
+	}
+
 	var skillContents []string
+
+	// Always include scope-validate-before-action if available.
 	if scopeSkill := skills.FindSkill(allSkills, "scope-validate-before-action"); scopeSkill != nil {
-		skillContents = append(skillContents, scopeSkill.Content)
+		if err := scopeSkill.LoadBody(); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not load scope-validate skill: %v\n", err)
+		} else {
+			skillContents = append(skillContents, scopeSkill.Content)
+		}
 	}
 	skillContents = append(skillContents, skill.Content)
 
 	prompt := fmt.Sprintf("Run the %s skill against target: %s", skill.Name, target)
 
 	l := &launcher.Launcher{
-		ScopePath: scopePath,
-		Skills:    skillContents,
+		ScopePath:   scopePath,
+		SkillsIndex: skills.SkillsIndex(allSkills),
+		Skills:      skillContents,
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -172,15 +185,3 @@ func findSkillsDir() string {
 	return "skills"
 }
 
-// findChainsDir returns the path to autotron's chains directory.
-func findChainsDir() string {
-	if _, err := os.Stat("chains"); err == nil {
-		return "chains"
-	}
-	home, _ := os.UserHomeDir()
-	gopath := os.Getenv("GOPATH")
-	if gopath == "" {
-		gopath = filepath.Join(home, "go")
-	}
-	return filepath.Join(gopath, "src", "github.com", "resistanceisuseless", "autotron", "chains")
-}
