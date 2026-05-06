@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
@@ -126,6 +127,14 @@ func (s *Store) UpsertNode(ctx context.Context, n NodeUpsert) error {
 	now := time.Now().UTC()
 	props := make(map[string]interface{})
 	for k, v := range n.Properties {
+		// Skip the merge-key field: MERGE already sets it from KeyValue
+		// (which is always a string). Letting props overwrite it can
+		// install a different-typed value (e.g. int64) under the same
+		// key, breaking subsequent string-keyed MATCH lookups for
+		// relationships and unique-constraint upserts on rerun.
+		if k == n.Key {
+			continue
+		}
 		props[k] = v
 	}
 	if n.ScanID != "" {
@@ -178,6 +187,10 @@ func (s *Store) UpsertNodes(ctx context.Context, nodes []NodeUpsert) error {
 		for i, n := range batch {
 			props := make(map[string]interface{})
 			for k, v := range n.Properties {
+				// See UpsertNode for why the merge-key is excluded.
+				if k == n.Key {
+					continue
+				}
 				props[k] = v
 			}
 			if n.ScanID != "" {
@@ -259,8 +272,10 @@ func (s *Store) AttachFinding(ctx context.Context, targetLabel, targetKey, targe
 		MERGE (f:Finding {id: $fid})
 		ON CREATE SET f.severity = $sev, f.title = $title, f.attached_to = $attached,
 		              f.validated = $validated, f.details = $details,
+		              f.scan_id = $scan_id,
 		              f.first_seen = $now, f.last_seen = $now
-		ON MATCH SET f.last_seen = $now
+		ON MATCH SET f.last_seen = $now,
+		             f.scan_id = CASE WHEN $scan_id <> '' THEN $scan_id ELSE f.scan_id END
 		MERGE (t)-[:HAS_FINDING]->(f)
 	`, targetLabel, targetKey)
 
@@ -272,6 +287,7 @@ func (s *Store) AttachFinding(ctx context.Context, targetLabel, targetKey, targe
 		"attached":  f.AttachedTo,
 		"validated": f.Validated,
 		"details":   f.Details,
+		"scan_id":   f.ScanID,
 		"now":       now,
 	})
 	return err
@@ -418,9 +434,7 @@ func (s *Store) GetHostSubtree(ctx context.Context, subdomain string) (*HostSubt
 
 	// ASN
 	if v, ok := rec.Get("asn_number"); ok && v != nil {
-		if n, ok := v.(int64); ok {
-			ht.ASNNumber = int(n)
-		}
+		ht.ASNNumber = parseASN(v)
 	}
 	ht.ASNOrg = recString(rec, "asn_org")
 
@@ -914,6 +928,27 @@ func (s *Store) CountStageCoverage(ctx context.Context, label, key, stageID, sca
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
+
+// parseASN coerces a Neo4j-returned ASN number into a Go int. Accepts
+// int64 (the schema's intended type) or numeric string (a fallback for
+// nodes whose `number` property was set by MERGE from a string KeyValue
+// before UpsertNode learned to skip merge-key fields in the props
+// overlay). Returns 0 for non-numeric or unrecognised types.
+func parseASN(v interface{}) int {
+	switch n := v.(type) {
+	case int64:
+		return int(n)
+	case int:
+		return n
+	case float64:
+		return int(n)
+	case string:
+		if i, err := strconv.Atoi(n); err == nil {
+			return i
+		}
+	}
+	return 0
+}
 
 func recString(rec *neo4j.Record, key string) string {
 	v, ok := rec.Get(key)

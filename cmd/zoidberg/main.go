@@ -868,8 +868,8 @@ func main() {
 
 		// Initialize conversational operator for webui chat.
 		var opHealthCheck operator.HealthChecker
-		if cfg.WebUI.AutotronURL != "" {
-			opUH := webui.NewUpstreamHealth(cfg.WebUI.AutotronURL)
+		if cfg.WebUI.JsreconURL != "" {
+			opUH := webui.NewUpstreamHealth(cfg.WebUI.JsreconURL)
 			opUH.Start()
 			defer opUH.Stop()
 			opHealthCheck = &upstreamAdapter{uh: opUH}
@@ -1184,8 +1184,8 @@ func runAgentMode(
 
 		// Initialize conversational operator for webui chat.
 		var opHealthCheck operator.HealthChecker
-		if cfg.WebUI.AutotronURL != "" {
-			opUH := webui.NewUpstreamHealth(cfg.WebUI.AutotronURL)
+		if cfg.WebUI.JsreconURL != "" {
+			opUH := webui.NewUpstreamHealth(cfg.WebUI.JsreconURL)
 			opUH.Start()
 			defer opUH.Stop()
 			opHealthCheck = &upstreamAdapter{uh: opUH}
@@ -1451,10 +1451,10 @@ func runChat(configPath, dbPath, chainsDir string) error {
 		}
 	}
 
-	// Initialize upstream health if autotron is configured.
+	// Initialize upstream health if jsrecon is configured.
 	var healthCheck operator.HealthChecker
-	if cfg.WebUI.AutotronURL != "" {
-		uh := webui.NewUpstreamHealth(cfg.WebUI.AutotronURL)
+	if cfg.WebUI.JsreconURL != "" {
+		uh := webui.NewUpstreamHealth(cfg.WebUI.JsreconURL)
 		uh.Start()
 		defer uh.Stop()
 		healthCheck = &upstreamAdapter{uh: uh}

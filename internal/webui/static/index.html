@@ -180,7 +180,6 @@ tr:hover td { background: var(--bg2); }
   <div class="nav-tab" :class="activeView === 'dashboard' && 'active'" @click="setView('dashboard')">Dashboard</div>
   <div class="nav-tab" :class="activeView === 'asm' && 'active'" @click="setView('asm')">
     ASM
-    <span class="health-dot" :class="upstreamDot('autotron')"></span>
   </div>
   <div class="nav-tab" :class="activeView === 'jsanalysis' && 'active'" @click="setView('jsanalysis')">
     JS Analysis
@@ -481,7 +480,7 @@ tr:hover td { background: var(--bg2); }
   <template x-if="activeView === 'jsanalysis'">
     <div class="view">
       <template x-if="!upstreamHealth.jsrecon">
-        <div class="empty" style="padding:40px">JS Analysis (jsrecon) is not connected. Ensure autotron is running and jsrecon is available.</div>
+        <div class="empty" style="padding:40px">JS Analysis (jsrecon) is not connected. Set <code>webui.jsrecon_url</code> in your config to point at a running jsRecon API server.</div>
       </template>
       <template x-if="upstreamHealth.jsrecon">
         <div>

@@ -164,6 +164,7 @@ type FindingInfo struct {
 	AttachedTo string // node value this is attached to (host IP, URL path, service)
 	Validated  bool
 	Details    string
+	ScanID     string // session scope; required for scan-scoped queries to find this node
 }
 
 // ── Pipeline coverage types ──────────────────────────────────────────────

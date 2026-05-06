@@ -310,10 +310,25 @@ func (c *Config) ApplyQuickOverrides() {
 
 // WebUIConfig controls the embedded web dashboard.
 type WebUIConfig struct {
-	Enabled     bool   `yaml:"enabled"`
-	Listen      string `yaml:"listen"`
-	AutotronURL string `yaml:"autotron_url"` // e.g. http://localhost:8090
-	ScoresDB    string `yaml:"scores_db"`    // path to LLM-Eval scores.db
+	Enabled bool   `yaml:"enabled"`
+	Listen  string `yaml:"listen"`
+
+	// JsreconURL is the optional remote jsRecon HTTP API the dashboard's
+	// "JS Analysis" tab proxies to. Empty disables the proxy (the tab
+	// shows an inline "not connected" notice). Format: "http://host:port".
+	JsreconURL string `yaml:"jsrecon_url"`
+
+	// AutotronURL is the legacy YAML key for the same upstream. The
+	// "ASM" view used to proxy here too, but is now served from the
+	// local SQLite store (see internal/webui/asm.go), so this key only
+	// affects the JS Analysis proxy. Kept for backward compatibility:
+	// if jsrecon_url is unset and autotron_url is set, the value is
+	// migrated and a deprecation warning is logged at load time.
+	//
+	// Deprecated: use jsrecon_url instead.
+	AutotronURL string `yaml:"autotron_url"`
+
+	ScoresDB string `yaml:"scores_db"` // path to LLM-Eval scores.db
 
 	// AllowedOrigins is the WebSocket Origin allowlist. Empty defaults
 	// to same-origin only (loopback variants of the listen address).
@@ -828,6 +843,14 @@ func (c *Config) applyDefaults() {
 	}
 	if c.WebUI.Listen == "" {
 		c.WebUI.Listen = ":8080"
+	}
+	// Migrate the deprecated webui.autotron_url key onto the canonical
+	// jsrecon_url field. Only fires if the new key is empty so an
+	// explicit jsrecon_url always wins. Logged once at load time so
+	// users notice and update their configs.
+	if c.WebUI.JsreconURL == "" && c.WebUI.AutotronURL != "" {
+		c.WebUI.JsreconURL = c.WebUI.AutotronURL
+		log.Printf("[config] webui.autotron_url is deprecated; rename it to webui.jsrecon_url (using value %q)", c.WebUI.AutotronURL)
 	}
 	if c.Tools.Dir == "" {
 		c.Tools.Dir = "tools"

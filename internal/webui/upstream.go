@@ -20,10 +20,14 @@ type ServiceStatus struct {
 }
 
 // UpstreamHealth periodically pings upstream services and tracks their status.
+//
+// Currently only jsrecon is checked. ASM data is served from the local
+// SQLite store (see asm.go), so there is no autotron HTTP service to
+// probe — autotron runs as an in-process Go library.
 type UpstreamHealth struct {
-	autotronURL string
-	interval    time.Duration
-	client      *http.Client
+	jsreconURL string
+	interval   time.Duration
+	client     *http.Client
 
 	mu       sync.RWMutex
 	services map[string]*ServiceStatus
@@ -32,27 +36,26 @@ type UpstreamHealth struct {
 	done   chan struct{}
 }
 
-// NewUpstreamHealth creates a health checker for upstream services.
-// If autotronURL is empty, the checker is a no-op.
-func NewUpstreamHealth(autotronURL string) *UpstreamHealth {
+// NewUpstreamHealth creates a health checker for the optional jsrecon
+// HTTP API. If jsreconURL is empty, the checker is a no-op.
+func NewUpstreamHealth(jsreconURL string) *UpstreamHealth {
 	services := make(map[string]*ServiceStatus)
-	if autotronURL != "" {
-		services["autotron"] = &ServiceStatus{Name: "autotron"}
+	if jsreconURL != "" {
 		services["jsrecon"] = &ServiceStatus{Name: "jsrecon"}
 	}
 
 	return &UpstreamHealth{
-		autotronURL: autotronURL,
-		interval:    15 * time.Second,
-		client:      &http.Client{Timeout: 5 * time.Second},
-		services:    services,
-		done:        make(chan struct{}),
+		jsreconURL: jsreconURL,
+		interval:   15 * time.Second,
+		client:     &http.Client{Timeout: 5 * time.Second},
+		services:   services,
+		done:       make(chan struct{}),
 	}
 }
 
 // Start begins periodic health checking in a background goroutine.
 func (u *UpstreamHealth) Start() {
-	if u.autotronURL == "" {
+	if u.jsreconURL == "" {
 		return
 	}
 
@@ -107,21 +110,10 @@ func (u *UpstreamHealth) IsHealthy(name string) bool {
 }
 
 func (u *UpstreamHealth) checkAll(ctx context.Context) {
-	var wg sync.WaitGroup
-
-	if u.autotronURL != "" {
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			u.checkOne(ctx, "autotron", u.autotronURL+"/api/summary")
-		}()
-		go func() {
-			defer wg.Done()
-			u.checkOne(ctx, "jsrecon", u.autotronURL+"/api/jsrecon/stats")
-		}()
+	if u.jsreconURL == "" {
+		return
 	}
-
-	wg.Wait()
+	u.checkOne(ctx, "jsrecon", u.jsreconURL+"/api/jsrecon/stats")
 }
 
 func (u *UpstreamHealth) checkOne(ctx context.Context, name, url string) {

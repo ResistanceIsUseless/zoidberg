@@ -689,9 +689,18 @@ Configure the autotron URL in `config.yaml`:
 webui:
   enabled: true
   listen: ":8080"
-  autotron_url: "http://localhost:8090"  # enables ASM + JS Analysis tabs
+  jsrecon_url: "http://localhost:8090"  # optional: enables the JS Analysis tab proxy
   scores_db: "path/to/llm-eval-results.json"  # enables LLM Profiles tab
 ```
+
+The ASM tab is always available — its data is served directly from the
+local SQLite store (no external service required). `jsrecon_url`
+is the only remote upstream the dashboard talks to, and it's optional;
+without it the JS Analysis tab shows an inline notice.
+
+> **Migration note:** `webui.autotron_url` is the deprecated YAML key
+> for the same setting. It still works (a warning is logged at load
+> time) but should be renamed to `webui.jsrecon_url`.
 
 | Endpoint | Description |
 |----------|-------------|

@@ -13,23 +13,23 @@ import (
 
 // registerProxyRoutes sets up reverse proxy routes for upstream services.
 func (s *Server) registerProxyRoutes() {
-	autotronURL := s.config.WebUI.AutotronURL
-	if autotronURL == "" {
+	jsreconURL := s.config.WebUI.JsreconURL
+	if jsreconURL == "" {
 		return
 	}
 
-	target, err := url.Parse(autotronURL)
+	target, err := url.Parse(jsreconURL)
 	if err != nil {
-		log.Printf("[webui] Invalid autotron_url %q: %v", autotronURL, err)
+		log.Printf("[webui] Invalid jsrecon_url %q: %v", jsreconURL, err)
 		return
 	}
 
-	// /api/jsrecon/* → autotron /api/jsrecon/*
-	// Note: /api/asm/* is now served locally from the SQLite store (see asm.go).
+	// /api/jsrecon/* → <jsrecon_url>/api/jsrecon/*
+	// Note: /api/asm/* is served locally from the SQLite store (see asm.go).
 	jsreconProxy := newStripProxy(target, "/api/jsrecon/", "/api/jsrecon/")
 	s.mux.Handle("/api/jsrecon/", jsreconProxy)
 
-	log.Printf("[webui] Proxy routes registered: /api/jsrecon/* → %s", autotronURL)
+	log.Printf("[webui] Proxy routes registered: /api/jsrecon/* → %s", jsreconURL)
 }
 
 // newStripProxy creates a reverse proxy that rewrites the URL path from

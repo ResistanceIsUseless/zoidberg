@@ -19,12 +19,9 @@ func TestUpstreamHealth_NoURL(t *testing.T) {
 }
 
 func TestUpstreamHealth_HealthyUpstream(t *testing.T) {
-	// Mock autotron server.
+	// Mock jsrecon server.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/summary":
-			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(`{"domains":5}`))
 		case "/api/jsrecon/stats":
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte(`{"sources":10}`))
@@ -43,18 +40,15 @@ func TestUpstreamHealth_HealthyUpstream(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	statuses := u.StatusAll()
-	if len(statuses) != 2 {
-		t.Fatalf("expected 2 services, got %d", len(statuses))
+	if len(statuses) != 1 {
+		t.Fatalf("expected 1 service, got %d", len(statuses))
 	}
 
-	if !statuses["autotron"].Healthy {
-		t.Error("expected autotron to be healthy")
-	}
 	if !statuses["jsrecon"].Healthy {
 		t.Error("expected jsrecon to be healthy")
 	}
-	if !u.IsHealthy("autotron") {
-		t.Error("IsHealthy should return true for autotron")
+	if !u.IsHealthy("jsrecon") {
+		t.Error("IsHealthy should return true for jsrecon")
 	}
 }
 
@@ -72,16 +66,13 @@ func TestUpstreamHealth_UnhealthyUpstream(t *testing.T) {
 
 	time.Sleep(200 * time.Millisecond)
 
-	if u.IsHealthy("autotron") {
-		t.Error("expected autotron to be unhealthy")
-	}
 	if u.IsHealthy("jsrecon") {
 		t.Error("expected jsrecon to be unhealthy")
 	}
 
 	statuses := u.StatusAll()
-	if statuses["autotron"].Error == "" {
-		t.Error("expected error message for unhealthy autotron")
+	if statuses["jsrecon"].Error == "" {
+		t.Error("expected error message for unhealthy jsrecon")
 	}
 }
 
@@ -94,7 +85,7 @@ func TestUpstreamHealth_UnreachableUpstream(t *testing.T) {
 
 	time.Sleep(200 * time.Millisecond)
 
-	if u.IsHealthy("autotron") {
-		t.Error("expected autotron to be unhealthy when unreachable")
+	if u.IsHealthy("jsrecon") {
+		t.Error("expected jsrecon to be unhealthy when unreachable")
 	}
 }

@@ -6,34 +6,45 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ResistanceIsUseless/zoidberg/pkg/proto"
 )
 
-// mockWorker implements Worker for testing.
+// mockWorker implements Worker for testing. healthy and callCount are
+// accessed concurrently by the HealthChecker goroutine and the test
+// driver, so they need to be atomic to satisfy -race.
 type mockWorker struct {
 	name      string
 	result    *proto.Result
 	err       error
-	healthy   bool
-	callCount int
+	healthy   atomic.Bool
+	callCount atomic.Int64
 }
 
 func (m *mockWorker) Name() string { return m.name }
 func (m *mockWorker) Run(_ context.Context, tool string, args []string, target string) (*proto.Result, error) {
-	m.callCount++
+	m.callCount.Add(1)
 	if m.err != nil {
 		return nil, m.err
 	}
 	return m.result, nil
 }
 func (m *mockWorker) Health(_ context.Context) error {
-	if !m.healthy {
+	if !m.healthy.Load() {
 		return fmt.Errorf("unhealthy")
 	}
 	return nil
+}
+
+// newMockWorker is the constructor needed because atomic.Bool can't be
+// initialised in a struct literal.
+func newMockWorker(name string, result *proto.Result, err error, healthy bool) *mockWorker {
+	m := &mockWorker{name: name, result: result, err: err}
+	m.healthy.Store(healthy)
+	return m
 }
 
 func TestPolicyRouteToolOverride(t *testing.T) {
@@ -77,18 +88,16 @@ func TestPolicyRouteNilPolicy(t *testing.T) {
 }
 
 func TestFleetDispatchRemote(t *testing.T) {
-	remote := &mockWorker{
-		name:    "azure-east",
-		result:  &proto.Result{JobID: "test-1", ExitCode: 0, Worker: "azure-east"},
-		healthy: true,
-	}
+	remote := newMockWorker("azure-east",
+		&proto.Result{JobID: "test-1", ExitCode: 0, Worker: "azure-east"},
+		nil, true)
 
 	f := &Fleet{
 		policy: &Policy{
 			ToolOverrides: map[string]string{"nuclei": "azure-east"},
 		},
 		workers: map[string]Worker{"azure-east": remote},
-		local:   &mockWorker{name: "local", result: &proto.Result{Worker: "local"}, healthy: true},
+		local:   newMockWorker("local", &proto.Result{Worker: "local"}, nil, true),
 		health:  NewHealthChecker(map[string]Worker{"azure-east": remote}, time.Hour, nil),
 	}
 	// Mark healthy manually.
@@ -101,22 +110,16 @@ func TestFleetDispatchRemote(t *testing.T) {
 	if result.Worker != "azure-east" {
 		t.Errorf("expected azure-east worker, got %s", result.Worker)
 	}
-	if remote.callCount != 1 {
-		t.Errorf("expected 1 remote call, got %d", remote.callCount)
+	if remote.callCount.Load() != 1 {
+		t.Errorf("expected 1 remote call, got %d", remote.callCount.Load())
 	}
 }
 
 func TestFleetDispatchFallbackOnError(t *testing.T) {
-	remote := &mockWorker{
-		name:    "azure-east",
-		err:     fmt.Errorf("connection refused"),
-		healthy: true,
-	}
-	local := &mockWorker{
-		name:    "local",
-		result:  &proto.Result{JobID: "local-1", ExitCode: 0, Worker: "local"},
-		healthy: true,
-	}
+	remote := newMockWorker("azure-east", nil, fmt.Errorf("connection refused"), true)
+	local := newMockWorker("local",
+		&proto.Result{JobID: "local-1", ExitCode: 0, Worker: "local"},
+		nil, true)
 
 	f := &Fleet{
 		policy: &Policy{
@@ -138,12 +141,10 @@ func TestFleetDispatchFallbackOnError(t *testing.T) {
 }
 
 func TestFleetDispatchFallbackOnUnhealthy(t *testing.T) {
-	remote := &mockWorker{name: "azure-east", healthy: false}
-	local := &mockWorker{
-		name:    "local",
-		result:  &proto.Result{JobID: "local-1", ExitCode: 0, Worker: "local"},
-		healthy: true,
-	}
+	remote := newMockWorker("azure-east", nil, nil, false)
+	local := newMockWorker("local",
+		&proto.Result{JobID: "local-1", ExitCode: 0, Worker: "local"},
+		nil, true)
 
 	f := &Fleet{
 		policy: &Policy{
@@ -163,17 +164,15 @@ func TestFleetDispatchFallbackOnUnhealthy(t *testing.T) {
 		t.Errorf("expected local+fallback, got %s", result.Worker)
 	}
 	// Remote should NOT have been called.
-	if remote.callCount != 0 {
-		t.Errorf("expected 0 remote calls, got %d", remote.callCount)
+	if remote.callCount.Load() != 0 {
+		t.Errorf("expected 0 remote calls, got %d", remote.callCount.Load())
 	}
 }
 
 func TestFleetDispatchLocal(t *testing.T) {
-	local := &mockWorker{
-		name:    "local",
-		result:  &proto.Result{JobID: "local-1", ExitCode: 0, Worker: "local"},
-		healthy: true,
-	}
+	local := newMockWorker("local",
+		&proto.Result{JobID: "local-1", ExitCode: 0, Worker: "local"},
+		nil, true)
 
 	f := &Fleet{
 		policy:  &Policy{Default: "local"},
@@ -244,8 +243,8 @@ func TestHTTPWorkerRoundTrip(t *testing.T) {
 }
 
 func TestHealthChecker(t *testing.T) {
-	healthy := &mockWorker{name: "good", healthy: true}
-	unhealthy := &mockWorker{name: "bad", healthy: false}
+	healthy := newMockWorker("good", nil, nil, true)
+	unhealthy := newMockWorker("bad", nil, nil, false)
 
 	workers := map[string]Worker{
 		"good": healthy,
@@ -267,7 +266,7 @@ func TestHealthChecker(t *testing.T) {
 	}
 
 	// Fix the unhealthy worker and wait for recovery.
-	unhealthy.healthy = true
+	unhealthy.healthy.Store(true)
 	time.Sleep(200 * time.Millisecond)
 
 	if !hc.IsHealthy("bad") {

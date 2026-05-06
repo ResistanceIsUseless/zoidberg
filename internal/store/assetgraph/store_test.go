@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/config"
+	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 )
 
 // testStore creates a Store connected to a local Neo4j instance.
@@ -41,13 +42,25 @@ func testStore(t *testing.T) *Store {
 		t.Skipf("Neo4j not available: %v", err)
 	}
 
-	// Clean up after the test.
-	t.Cleanup(func() {
+	// Pre-test wipe: remove any leftovers from prior runs that were
+	// killed before t.Cleanup could fire (Ctrl+C, panic, etc.).
+	// Scoped to nodes carrying a `test-*` scan_id so non-test data is
+	// untouched. Without this, unique-constraint violations from
+	// orphaned ASN/etc. nodes break the suite on rerun.
+	wipeTestNodes := func(stage string) {
 		ctx := context.Background()
-		sess := s.session(ctx, 1) // write mode
+		sess := s.session(ctx, neo4j.AccessModeWrite)
 		defer sess.Close(ctx)
-		// Delete all test nodes.
-		sess.Run(ctx, `MATCH (n) WHERE n.scan_id STARTS WITH 'test-' DETACH DELETE n`, nil)
+		if _, err := sess.Run(ctx,
+			`MATCH (n) WHERE n.scan_id STARTS WITH 'test-' DETACH DELETE n`,
+			nil); err != nil {
+			t.Logf("%s wipe failed (non-fatal, may cause downstream errors): %v", stage, err)
+		}
+	}
+	wipeTestNodes("pre-test")
+
+	t.Cleanup(func() {
+		wipeTestNodes("post-test")
 		s.Close()
 	})
 
@@ -171,7 +184,7 @@ func TestHostSubtreeQuery(t *testing.T) {
 				"host": "exchange-alpha.campuscloud.io",
 			}, ScanID: scanID},
 		{Label: LabelASN, Key: "number", KeyValue: "64500",
-			Properties: map[string]interface{}{"number": int64(64500), "org": "CAMPUSCLOUD-NET"}, ScanID: scanID},
+			Properties: map[string]interface{}{"org": "CAMPUSCLOUD-NET"}, ScanID: scanID},
 	}
 	if err := s.UpsertNodes(ctx, nodes); err != nil {
 		t.Fatalf("UpsertNodes: %v", err)
@@ -209,6 +222,7 @@ func TestHostSubtreeQuery(t *testing.T) {
 		Title:      "Exchange OWA exposes version banner",
 		AttachedTo: "203.0.113.45",
 		Validated:  true,
+		ScanID:     scanID,
 	})
 	if err != nil {
 		t.Fatalf("AttachFinding: %v", err)
@@ -275,9 +289,11 @@ func TestAttachFinding(t *testing.T) {
 	// Attach two findings.
 	s.AttachFinding(ctx, LabelHost, "ip", "10.0.0.1", FindingInfo{
 		ID: "F-001", Severity: "high", Title: "RCE via deserialization",
+		ScanID: scanID,
 	})
 	s.AttachFinding(ctx, LabelHost, "ip", "10.0.0.1", FindingInfo{
 		ID: "F-002", Severity: "low", Title: "Missing HSTS header",
+		ScanID: scanID,
 	})
 
 	// Query validated findings.
@@ -294,6 +310,7 @@ func TestAttachFinding(t *testing.T) {
 	s.AttachFinding(ctx, LabelHost, "ip", "10.0.0.1", FindingInfo{
 		ID: "F-003", Severity: "critical", Title: "Default admin creds",
 		Validated: true,
+		ScanID:    scanID,
 	})
 
 	findings, err = s.GetValidatedFindings(ctx, scanID)

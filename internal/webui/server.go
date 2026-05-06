@@ -133,8 +133,8 @@ func (s *Server) Start(addr string) error {
 	// Start event fan-out from agent to WebSocket clients.
 	go s.fanOutEvents()
 
-	// Start upstream health checker if autotron is configured.
-	s.upstream = NewUpstreamHealth(s.config.WebUI.AutotronURL)
+	// Start upstream health checker if jsrecon is configured.
+	s.upstream = NewUpstreamHealth(s.config.WebUI.JsreconURL)
 	s.upstream.Start()
 
 	log.Printf("[webui] Starting on %s", addr)
@@ -198,7 +198,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/asm/data/services", s.handleASMServices)
 	s.mux.HandleFunc("/api/asm/enricher-progress", s.handleASMEnricherProgress)
 
-	// Reverse proxy routes for autotron/jsrecon.
+	// Reverse proxy routes for the optional remote jsRecon API.
 	s.registerProxyRoutes()
 
 	// WebSocket.
