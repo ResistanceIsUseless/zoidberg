@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -388,6 +389,7 @@ func (sr *SessionRouter) helpText() string {
 	}
 	b.WriteString("• **List modes** — `what modes do you support`\n")
 	b.WriteString("• **Health check** — `doctor`, `are you healthy`, or `what's broken`\n")
+	b.WriteString("• **LLM probe** — `probe llm`, `test the providers`, or `are LLMs working` (live API calls)\n")
 	b.WriteString("• **Recent sessions** — `list recent scans` or `show history`\n")
 	return b.String()
 }
@@ -799,6 +801,8 @@ func (sr *SessionRouter) handleCapabilities(ctx context.Context, ch Channel, msg
 		text = renderModes()
 	case "doctor":
 		text = sr.renderDoctor()
+	case "llm":
+		text = sr.renderLLMProbe(ctx)
 	case "sessions":
 		text = sr.renderRecentSessions(fmt.Sprintf("%s:%s", ch.Name(), msg.ConversationID))
 	case "chains":
@@ -812,7 +816,7 @@ func (sr *SessionRouter) handleCapabilities(ctx context.Context, ch Channel, msg
 		b.WriteString(sr.renderSkillsCompact())
 		text = b.String()
 	default:
-		text = fmt.Sprintf("Unknown capability scope: %q. Try one of: skills, modes, doctor, sessions, all.", scope)
+		text = fmt.Sprintf("Unknown capability scope: %q. Try one of: skills, modes, doctor, llm, sessions, chains, all.", scope)
 	}
 
 	return ch.Send(ctx, OutboundMessage{
@@ -897,7 +901,106 @@ func (sr *SessionRouter) renderDoctor() string {
 		SkipLLMProbe: true, // chat-mode keeps it fast; CLI does the full probe
 	})
 	return report.Markdown() +
-		"\n\n_LLM provider live-probe was skipped for speed — run `zoidberg doctor` in a shell for the full check._"
+		"\n\n_LLM provider live-probe was skipped for speed — say `probe llm` (or run `zoidberg doctor` in a shell) for the full check._"
+}
+
+// renderLLMProbe sends a minimal completion to every configured LLM
+// provider in parallel and reports per-provider OK/error status with
+// latencies, plus the post-probe effective tier assignments. This is
+// the chat-mode equivalent of `zoidberg doctor` — useful when the
+// operator suspects an API key has rotated, a provider is down, or
+// fallbacks aren't kicking in. Slower than renderDoctor (15s timeout
+// per provider, parallel) so it lives behind capability_scope="llm"
+// rather than being part of the default doctor output.
+func (sr *SessionRouter) renderLLMProbe(ctx context.Context) string {
+	sr.mu.RLock()
+	router := sr.router
+	sr.mu.RUnlock()
+
+	if router == nil {
+		return "LLM router not configured. (This zoidberg build was started without --agent, or the operator wired chat without an LLM router.)"
+	}
+
+	// ProbeProviders is synchronous and can take up to 15s per
+	// provider (parallel). Bound the wait with the request's context
+	// so a slow provider doesn't hold the chat handler indefinitely.
+	type result struct {
+		probes []llm.ProbeResult
+		tiers  []llm.TierInfo
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		probes := router.ProbeProviders()
+		tiers := router.GetEffectiveTierInfo()
+		resCh <- result{probes: probes, tiers: tiers}
+	}()
+
+	// Cap the wait at 30s — generous enough for parallel 15s probes
+	// to all complete, tight enough to avoid a wedged chat handler.
+	wait := 30 * time.Second
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	var res result
+	select {
+	case res = <-resCh:
+	case <-timer.C:
+		return "LLM probe timed out after 30s. At least one provider is unreachable or extremely slow; run `zoidberg doctor` from the CLI for a more detailed view."
+	case <-ctx.Done():
+		return fmt.Sprintf("LLM probe cancelled: %v", ctx.Err())
+	}
+
+	var b strings.Builder
+	b.WriteString("**LLM provider probe** — live API calls, parallel\n\n")
+
+	if len(res.probes) == 0 {
+		b.WriteString("_No providers configured._\n")
+		return b.String()
+	}
+
+	// Per-provider results. Sort by provider name for stable output
+	// (ProbeProviders iterates a map internally and order can drift).
+	probes := make([]llm.ProbeResult, len(res.probes))
+	copy(probes, res.probes)
+	sort.Slice(probes, func(i, j int) bool { return probes[i].Provider < probes[j].Provider })
+
+	okCount := 0
+	for _, p := range probes {
+		latency := p.Latency.Round(time.Millisecond)
+		if p.OK {
+			fmt.Fprintf(&b, "• ✅ `%s` (%s) — %s\n", p.Provider, p.Model, latency)
+			okCount++
+			continue
+		}
+		errMsg := "no error captured"
+		if p.Error != nil {
+			errMsg = p.Error.Error()
+		}
+		fmt.Fprintf(&b, "• ❌ `%s` (%s) — %s\n    └─ %s\n",
+			p.Provider, p.Model, latency, truncate(errMsg, 200))
+	}
+	fmt.Fprintf(&b, "\n_%d/%d providers healthy._\n", okCount, len(probes))
+
+	// Effective tier assignments — shows which provider/model each
+	// tier is *actually* using post-probe (failed providers get
+	// promoted via the fallback chain, so the assignment can differ
+	// from the static config when a probe fails).
+	if len(res.tiers) > 0 {
+		b.WriteString("\n**Effective tier assignments** (post-probe)\n")
+		tiers := make([]llm.TierInfo, len(res.tiers))
+		copy(tiers, res.tiers)
+		sort.Slice(tiers, func(i, j int) bool { return tiers[i].Tier < tiers[j].Tier })
+		for _, t := range tiers {
+			fallbackTag := ""
+			if t.Fallback {
+				fallbackTag = " _(fallback)_"
+			}
+			fmt.Fprintf(&b, "• **%s** → `%s` / %s%s\n",
+				t.Tier, t.Provider, t.Model, fallbackTag)
+		}
+	}
+
+	return b.String()
 }
 
 // renderRecentSessions lists the most recent N sessions for the given
@@ -1152,6 +1255,7 @@ You are chatting with a user on %s. Classify the user's intent into one of these
      - "modes"    for "what modes do you support", "what kinds of scans"
      - "chains"   for "what chains do you have", "list your pipelines", "what autotron chains are available"
      - "doctor"   for ANY meta-health/diagnostic question about zoidberg itself, including: "are you healthy", "are you working", "are you ok", "doctor", "healthcheck", "health check", "self test", "self-test", "self diagnostic", "self-diagnostic", "run diagnostics", "system check", "status check", "what's broken", "show your status", "are tools available", "are your providers up"
+     - "llm"      for live LLM provider probe questions: "probe llm", "probe providers", "test llm", "test the llm", "check llm", "are LLMs working", "ping the providers", "live probe", "test claude", "test openai", "are my providers reachable", "llm health". This actually hits each provider's API (15s timeout each, parallel) and shows latency + tier assignments. Slower than "doctor" — only pick it when the user explicitly asks for a live test/probe of LLM providers.
      - "sessions" for "recent scans", "history", "what have you scanned", "list sessions"
      - "all"      for vague questions like "what can you do", "help", "hi", "what are you", "what tools do you have access to" (when asking about zoidberg's capabilities generally)
 
@@ -1184,7 +1288,7 @@ Respond as JSON matching the ChatIntent schema.`, ch.Name(), sessionState, skill
 	// Normalize capability_scope so the handler switch is exhaustive.
 	// Empty defaults to "all"; unknown values fall through to "all".
 	validScopes := map[string]bool{
-		"skills": true, "modes": true, "doctor": true,
+		"skills": true, "modes": true, "doctor": true, "llm": true,
 		"sessions": true, "chains": true, "all": true,
 	}
 	if intent.Type == "capabilities" {
