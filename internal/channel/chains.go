@@ -16,6 +16,7 @@ import (
 	"github.com/ResistanceIsUseless/zoidberg/pkg/audit"
 	pkgscope "github.com/ResistanceIsUseless/zoidberg/pkg/scope"
 	"github.com/resistanceisuseless/autotron"
+	"github.com/resistanceisuseless/autotron/graph"
 )
 
 // ChainSummary is the lightweight catalog entry the gateway exposes to
@@ -275,8 +276,10 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 		// Build runner. Logger writes to the gateway log; per-step
 		// streaming back to chat is intentionally deferred (autotron has
 		// no event channel, only slog output).
+		logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 		runner := &autotron.Runner{
-			Logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})),
+			Logger:    logger,
+			ScanRunID: sessionID, // joins chain output to the session row
 		}
 
 		// Chat mode passes an ad-hoc scope synthesized from the target
@@ -292,6 +295,26 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 			if alErr == nil {
 				runner.AuditLog = al
 				defer al.Close()
+			}
+		}
+
+		// Wire Neo4j so chain steps with `parser:` populate the graph.
+		// Best-effort: a missing/down Neo4j leaves runner.Graph nil and
+		// the runner skips persistence per-step (parser hint is logged
+		// but ignored). We don't fail the chain — the markdown report
+		// is still useful even without graph queries afterward.
+		sr.mu.RLock()
+		neo4jCfg := sr.cfg.GraphStore.Neo4j
+		sr.mu.RUnlock()
+		if neo4jCfg.URI != "" {
+			gctx, gcancel := context.WithTimeout(runCtx, 10*time.Second)
+			gc, gErr := graph.NewClient(gctx, neo4jCfg.URI, neo4jCfg.Username, neo4jCfg.Password, logger)
+			gcancel()
+			if gErr != nil {
+				log.Printf("[chain] neo4j unavailable, persistence disabled: %v", gErr)
+			} else {
+				runner.Graph = gc
+				defer gc.Close(context.Background())
 			}
 		}
 
