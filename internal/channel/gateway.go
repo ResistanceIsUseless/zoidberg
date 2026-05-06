@@ -475,8 +475,19 @@ func (sr *SessionRouter) startScan(ctx context.Context, ch Channel, msg InboundM
 		log.Printf("[gateway] SetSessionConversationKey: %v", err)
 	}
 
-	// Create a dedicated agent for this session.
-	ag := agent.NewRunner(sr.router, sr.registry, sr.runner, sr.parser, sr.db, sr.writer, sr.cfg)
+	// Chat-mode scans run through the solver (Claude Code with bash +
+	// skills + fieldkit-mcp), wrapped in an agent.Runner adapter so the
+	// rest of this function — relayEvents, lifecycle hooks, done summary
+	// — keeps working without changes. The legacy agent loop is still
+	// reachable from CLI via `zoidberg run`; chat-mode no longer touches
+	// it. See docs/INVESTIGATION_MODE_DESIGN_2026-05.md for the why.
+	sr.mu.RLock()
+	skillCatalog := sr.skills
+	sr.mu.RUnlock()
+	auditDir := defaultAuditDir() // resolves to ~/.zoidberg/audit
+	chainsDir := ""               // chat-mode does not auto-validate via chains today
+	ag := newSolverRunner(sanitized, mode, objective, sr.cfg,
+		skillCatalog, auditDir, chainsDir, nil /* default slog */)
 
 	runCtx, cancel := context.WithCancel(ctx)
 

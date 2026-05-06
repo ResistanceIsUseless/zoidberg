@@ -499,7 +499,7 @@ PIPELINE STAGES (follow this order — each stage feeds the next):
   3. IP/HOST: Port scanning + service detection (nmap, naabu) → port, service
   4. SERVICE: Version fingerprinting + CVE matching (nmap, nuclei) → technology, vulnerability
   5. TLS: Certificate parsing + SAN extraction (nmap --script ssl-cert) → tls_endpoint, subdomain (backward edge)
-  6. WEB RECON: Crawling + JS analysis + content discovery (katana, ffuf, jsrecon) → endpoint, parameter, secret
+  6. WEB RECON: Crawling (katana, webscope) + JS analysis on discovered JS files (jsrecon) + content discovery (ffuf) → endpoint, parameter, secret
   7. WEB VULN: Template scanning + injection testing (nuclei, ffuf) → vulnerability
   8. CLOUD/SUPPLY: Repo scanning + dependency audit (trufflehog, semgrep, pip-audit) → secret, vulnerability
 

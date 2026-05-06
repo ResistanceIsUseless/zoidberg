@@ -3,20 +3,23 @@
 # Extracts secrets, API paths, HTTP call patterns, client-side behaviors, GraphQL operations,
 # request parameters, object schemas, route definitions, and vulnerability patterns (XSS,
 # prototype pollution, open redirect, postMessage, CORS).
-# Supports crawl mode (katana-powered JS discovery) and URL monitoring with change detection.
+#
+# SCOPE: jsrecon does NOT crawl. It analyzes JavaScript files that were already discovered
+# by other tools (katana, webscope). Feed it specific JS URLs or files. For domain-wide
+# JS discovery, use webscope (with javascript/advanced-javascript modules) or katana with
+# the `js` preset.
 name: jsrecon
-description: "JavaScript static analysis — extracts secrets, API endpoints, request parameters, HTTP call patterns, client behaviors, GraphQL operations, vulnerability patterns (DOM XSS, prototype pollution, open redirect, postMessage), and route definitions from JS source via AST parsing. Use 'crawl' preset for domain-wide JS discovery, 'url' preset for single JS file analysis."
+description: "JavaScript static analysis (AST-based) — analyzes a SPECIFIC JS file/URL already discovered by katana or webscope. Extracts secrets, API endpoints, request parameters, HTTP call patterns, client behaviors, GraphQL operations, vulnerability patterns (DOM XSS, prototype pollution, open redirect, postMessage), and route definitions. Does NOT crawl — use webscope or katana for JS discovery first, then feed individual JS URLs to jsrecon."
 command: "{cmd:tools/scripts/jsrecon-analyze.sh} {mode:--url} {target} {flags}"
 timeout: 300
 
 timeout_tips:
-  - "Use 'url' preset for a single JS file instead of 'crawl' for full domain"
-  - "Reduce crawl concurrency: --concurrency 2 in crawl mode"
-  - "Target specific JS URLs discovered by katana rather than full crawl"
+  - "Run against a single JS URL rather than batches"
+  - "If the jsRecon API server (default: http://localhost:37232) is unreachable, the tool will fail fast"
 
 requires:
-  - domain     # crawl mode works on any domain
-  - endpoint   # url mode needs a JS URL or discovered endpoint
+  - endpoint          # a specific JS URL discovered by katana/webscope
+  - javascript_source # explicit JS file/URL produced by an earlier crawl
 
 produces:
   - secret
@@ -45,17 +48,11 @@ tags:
   ]
 
 presets:
-  crawl:
-    flags: "--json --js-only --concurrency 5"
-    params:
-      cmd: "jsrecon crawl --target"
-      mode: ""
-    description: "Crawl a domain and analyze all discovered JavaScript — uses katana for JS discovery + AST analysis (~2-5 min)"
   url:
     flags: ""
     params:
       mode: "--url"
-    description: "Analyze JavaScript from a single URL (jsRecon fetches and analyzes it)"
+    description: "Analyze JavaScript from a single URL (jsRecon fetches and analyzes it). Default — use this for JS endpoints discovered by katana/webscope."
   file:
     flags: ""
     params:

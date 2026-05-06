@@ -1,15 +1,41 @@
 ---
 name: report-draft-from-log
 description: >-
-  Draft a HackerOne-style vulnerability report from an audit log and
-  findings data. Triggers on "draft the report", "write up the
-  findings", "prepare the deliverable", or at the end of any engagement
-  before handoff. Do NOT use for executive summaries (those have a
-  separate prompt) or for internal status notes.
+  Phase 6 of the pentest investigation playbook — draft a HackerOne-
+  style vulnerability report from the audit log and findings data.
+  Triggers ONLY when the investigation is complete: findings exist in
+  $AUDIT_DIR/findings.jsonl, at least one stack has been fingerprinted,
+  verification has been attempted on the high-impact findings,
+  dedup-findings has run, and finding-triage-by-impact has run. Also
+  triggers on "draft the report", "write up the findings", "prepare
+  the deliverable" — but only when those preconditions are met. Do NOT
+  use early in a session, do NOT use when the findings file is empty,
+  do NOT use for executive summaries (separate prompt), and do NOT use
+  for internal status notes (use the chat-mode status command).
 tools_required: []
 ---
 
 # Report Drafting
+
+This skill is **phase 6 of the pentest-investigation-playbook**. It is
+the final step. If you are reading this skill at session start, the
+LLM has triggered it prematurely — stop, return to the playbook, and
+complete phases 1-5 first.
+
+## Preconditions (verify before drafting)
+
+1. `$AUDIT_DIR/findings.jsonl` exists and is non-empty.
+2. At least one `entity_type:stack` record exists in the audit log
+   (fingerprinting was done).
+3. At least one `entity_type:vuln` record with `verified:true` exists,
+   OR the operator has explicitly requested an empty-findings report.
+4. The `dedup-findings` skill has been applied (its output is the
+   working findings list).
+5. The `finding-triage-by-impact` skill has been applied (priorities
+   are assigned).
+
+If any precondition is missing, do NOT draft — surface the missing
+precondition to the operator instead.
 
 Given an audit log and findings data, draft a professional vulnerability report:
 

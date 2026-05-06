@@ -893,6 +893,10 @@ func main() {
 			ChainsCount: countChainFiles(opChainsDir),
 			ClaudeCLI:   opClaudeOK == nil,
 			FieldkitMCP: opFkitOK == nil,
+			OnScanLaunched: func(sid string) {
+				uiSrv.SetSession(sid)
+				log.Printf("[webui] active session set to %s (run_scan)", sid)
+			},
 		}
 		op := operator.New(router, opDeps)
 		uiSrv.SetOperator(op)
@@ -1205,6 +1209,10 @@ func runAgentMode(
 			ChainsCount: countChainFiles(opChainsDir),
 			ClaudeCLI:   opClaudeOK == nil,
 			FieldkitMCP: opFkitOK == nil,
+			OnScanLaunched: func(sid string) {
+				uiSrv.SetSession(sid)
+				log.Printf("[webui] active session set to %s (run_scan)", sid)
+			},
 		}
 		op := operator.New(router, opDeps)
 		uiSrv.SetOperator(op)
@@ -1229,6 +1237,12 @@ func runAgentMode(
 					info.Mode = session.Mode
 				}
 				uiSrv.RegisterChannelScan(info)
+				// Flip the dashboard's "active session" pointer to the
+				// most recently started channel scan. Without this the
+				// AGENT STATUS panel stays stuck on whatever session
+				// existed at startup (or "inactive" if none).
+				uiSrv.SetSession(ms.SessionID)
+				log.Printf("[webui] active session set to %s (channel:%s)", ms.SessionID, ms.Channel.Name())
 			},
 			func(ms *channel.ManagedSession) {
 				uiSrv.UnregisterChannelScan(ms.SessionID)

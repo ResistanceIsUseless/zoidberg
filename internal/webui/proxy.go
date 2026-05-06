@@ -24,15 +24,12 @@ func (s *Server) registerProxyRoutes() {
 		return
 	}
 
-	// /api/asm/* → autotron /api/*
-	asmProxy := newStripProxy(target, "/api/asm/", "/api/")
-	s.mux.Handle("/api/asm/", asmProxy)
-
 	// /api/jsrecon/* → autotron /api/jsrecon/*
+	// Note: /api/asm/* is now served locally from the SQLite store (see asm.go).
 	jsreconProxy := newStripProxy(target, "/api/jsrecon/", "/api/jsrecon/")
 	s.mux.Handle("/api/jsrecon/", jsreconProxy)
 
-	log.Printf("[webui] Proxy routes registered: /api/asm/* and /api/jsrecon/* → %s", autotronURL)
+	log.Printf("[webui] Proxy routes registered: /api/jsrecon/* → %s", autotronURL)
 }
 
 // newStripProxy creates a reverse proxy that rewrites the URL path from

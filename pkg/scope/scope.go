@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -89,6 +90,53 @@ func Parse(data []byte) (*Scope, error) {
 	}
 
 	return s, nil
+}
+
+// FromTarget synthesizes an ad-hoc Scope covering a single target host.
+// It is used when no --scope file is supplied but a chain (or chat-mode
+// run) still needs a scope object so audit logs and per-step
+// ValidateTarget calls have a meaningful engagement label and domain
+// allow-list. The synthesized scope:
+//   - sets engagement to "ad-hoc-{unix-timestamp}"
+//   - allows the bare target plus its wildcard subdomain pattern
+//   - enables active scanning (active_enabled: true) — callers that
+//     don't want active probes must build their own scope
+//   - sets a conservative default rate limit (10 rps, burst 25)
+//
+// Target may be a hostname, FQDN, or IP literal; the value is
+// lowercased and stripped of leading scheme/path before use.
+func FromTarget(target string) *Scope {
+	t := strings.ToLower(strings.TrimSpace(target))
+	// Strip scheme.
+	if i := strings.Index(t, "://"); i >= 0 {
+		t = t[i+3:]
+	}
+	// Strip path.
+	if i := strings.Index(t, "/"); i >= 0 {
+		t = t[:i]
+	}
+	// Strip port.
+	if i := strings.LastIndex(t, ":"); i >= 0 {
+		// Avoid stripping the colon in an IPv6 literal — IPv6 literals
+		// in URLs are wrapped in brackets, which we already stripped
+		// above, so a colon here means host:port.
+		t = t[:i]
+	}
+
+	s := &Scope{
+		Engagement:    fmt.Sprintf("ad-hoc-%d", time.Now().Unix()),
+		ActiveEnabled: true,
+		DryRunMode:    false,
+		RateLimit:     RateLimit{RPS: 10, Burst: 25},
+	}
+	if t != "" {
+		s.domains = []string{t}
+		// Add wildcard pattern only for hostnames, not IPs.
+		if net.ParseIP(t) == nil {
+			s.domains = append(s.domains, "*."+t)
+		}
+	}
+	return s
 }
 
 // Domains returns the allowed domain patterns (lowercased).

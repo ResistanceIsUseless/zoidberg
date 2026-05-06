@@ -200,20 +200,13 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 		})
 	}
 
-	// Refuse chains that explicitly require a scope file — chat mode
-	// has no per-conversation scope wiring yet, so passing an empty
-	// pkgscope.Scope{} would silently bypass the chain author's intent.
-	if chain.ScopeRequired {
-		rollback()
-		return ch.Send(ctx, OutboundMessage{
-			ConversationID: msg.ConversationID,
-			Text: fmt.Sprintf("Chain `%s` requires a scope file (scope_required: true). "+
-				"Chat mode cannot supply scopes yet — run it from a shell: "+
-				"`zoidberg run %s --target %s --scope path/to/scope.yaml`",
-				summary.Name, summary.Name, sanitized),
-			InThread: true,
-		})
-	}
+	// Chains with scope_required: true used to be refused in chat mode.
+	// We now synthesize an ad-hoc scope from the sanitized target so the
+	// audit trail still carries an engagement label and ValidateTarget
+	// has a domain allow-list to check against. Operators wanting
+	// strict scope enforcement should run the chain from CLI with
+	// --scope path/to/scope.yaml.
+	chatScope := pkgscope.FromTarget(sanitized)
 
 	// Refuse chains containing active steps. Active probing requires
 	// explicit scope acknowledgement (active_enabled in scope file);
@@ -296,12 +289,12 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 			Logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})),
 		}
 
-		// Pre-empty scope so Runner.Run skips scope checks but still
-		// runs ValidateTarget upstream of any active step. We've already
-		// rejected chains with ScopeRequired or any active step above,
-		// so this is safe — the empty Scope cannot enable an active
-		// probe that would otherwise have been gated.
-		runner.Scope = &pkgscope.Scope{}
+		// Chat mode passes an ad-hoc scope synthesized from the target
+		// so chains with scope_required: true still execute. Active
+		// chains and per-step active flags were refused above, so
+		// active_enabled here cannot enable a probe that wasn't already
+		// authorized at the chain level.
+		runner.Scope = chatScope
 
 		// Best-effort audit log; failure is non-fatal.
 		if home, hErr := os.UserHomeDir(); hErr == nil {

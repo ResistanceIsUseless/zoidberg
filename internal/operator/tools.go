@@ -309,6 +309,13 @@ type Deps struct {
 	// Active scans launched from the operator (run_scan).
 	scansMu sync.Mutex
 	scans   map[string]*activeScan
+
+	// OnScanLaunched, if set, is invoked synchronously with the
+	// session ID immediately after run_scan creates a session and
+	// before the agent loop starts in the background. Used by the
+	// web UI to flip its "active session" pointer to the new scan
+	// without restarting the server.
+	OnScanLaunched func(sessionID string)
 }
 
 // activeScan tracks a background agent scan launched from the operator.
@@ -893,6 +900,13 @@ func dispatchRunScan(ctx context.Context, deps *Deps, argsJSON string) string {
 	}
 	deps.scans[sessionID] = scan
 	deps.scansMu.Unlock()
+
+	// Notify subscribers (web UI, dashboards) that a new scan owns
+	// the active-session slot. Done before launching the goroutine
+	// so the UI flips to "running" before the first iteration.
+	if deps.OnScanLaunched != nil {
+		deps.OnScanLaunched(sessionID)
+	}
 
 	// Run in background.
 	go func() {

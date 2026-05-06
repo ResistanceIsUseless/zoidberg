@@ -370,7 +370,7 @@ tr:hover td { background: var(--bg2); }
         <div class="kpi-card">
           <div class="label">ASM Findings</div>
           <div class="value" x-text="dashAsm.findings ?? '\u2014'"></div>
-          <div class="sub" x-text="dashAsm.domains ? dashAsm.domains + ' domains, ' + dashAsm.services + ' services' : upstreamHealth.autotron ? 'Loading...' : 'ASM unavailable'"></div>
+          <div class="sub" x-text="dashAsm.domains ? dashAsm.domains + ' domains, ' + dashAsm.services + ' services' : 'Loading...'"></div>
         </div>
         <div class="kpi-card">
           <div class="label">JS Sources</div>
@@ -412,11 +412,7 @@ tr:hover td { background: var(--bg2); }
   <!-- ═══════════════ ASM VIEW ═══════════════ -->
   <template x-if="activeView === 'asm'">
     <div class="view">
-      <template x-if="!upstreamHealth.autotron">
-        <div class="empty" style="padding:40px">ASM (autotron) is not connected. Configure <code>webui.autotron_url</code> and ensure autotron is running.</div>
-      </template>
-      <template x-if="upstreamHealth.autotron">
-        <div>
+      <div>
           <div class="kpi-grid">
             <div class="kpi-card" x-show="asmSummary.domains != null">
               <div class="label">Domains</div>
@@ -478,7 +474,6 @@ tr:hover td { background: var(--bg2); }
             </template>
           </div>
         </div>
-      </template>
     </div>
   </template>
 

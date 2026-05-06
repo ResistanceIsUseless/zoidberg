@@ -6,6 +6,7 @@ package solver
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -41,6 +42,21 @@ type Config struct {
 	// Findings to validate after the solver session completes.
 	// Can be populated by stream parsing or passed in directly.
 	Findings []Finding
+
+	// StreamCallbacks receives parsed Claude Code stream events
+	// (tool calls, turns, cost updates, final result) as they arrive.
+	// Used by chat-mode (internal/channel) to translate solver events
+	// into the agent.Event shape so the existing Discord relay and
+	// WebUI sink keep working without knowing the underlying mechanism.
+	// Optional — when nil, no events are forwarded.
+	StreamCallbacks *launcher.StreamParser
+
+	// Stdout and Stderr override the launcher's default os.Stdout/
+	// os.Stderr destinations for Claude Code's process output. Chat-mode
+	// sets these to a discard or log writer so subprocess output doesn't
+	// leak into the Discord bot's terminal. Optional.
+	Stdout io.Writer
+	Stderr io.Writer
 
 	// Logger (optional, defaults to slog.Default).
 	Logger *slog.Logger
@@ -108,15 +124,29 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	// Build goal-directed prompt.
 	prompt := buildGoalPrompt(cfg.Goal, cfg.Target)
 
-	// Configure launcher with budget tracking.
+	// Choose stdout/stderr — chat-mode passes io.Discard or a log writer
+	// to keep Claude Code's subprocess output off the bot's terminal.
+	stdout := cfg.Stdout
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	stderr := cfg.Stderr
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+
+	// Configure launcher with budget tracking and optional stream callbacks.
+	// When StreamCallbacks is set, chat-mode receives live tool/cost/result
+	// events and translates them into agent.Event for Discord + WebUI relay.
 	l := &launcher.Launcher{
-		FieldkitBin: cfg.FieldkitBin,
-		ScopePath:   cfg.ScopePath,
-		AuditDir:    cfg.AuditDir,
-		SkillsIndex: skillsIndex,
-		Budget:      tracker,
-		Stdout:      os.Stdout,
-		Stderr:      os.Stderr,
+		FieldkitBin:     cfg.FieldkitBin,
+		ScopePath:       cfg.ScopePath,
+		AuditDir:        cfg.AuditDir,
+		SkillsIndex:     skillsIndex,
+		Budget:          tracker,
+		StreamCallbacks: cfg.StreamCallbacks,
+		Stdout:          stdout,
+		Stderr:          stderr,
 	}
 
 	log.Info("solver starting",

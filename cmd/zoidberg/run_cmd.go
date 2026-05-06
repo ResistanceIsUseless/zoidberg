@@ -121,15 +121,23 @@ func runChain(chainPath, target, scopePath string) error {
 		Logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})),
 	}
 
-	// Load scope if provided.
+	// Load scope if provided. If absent, synthesize an ad-hoc scope
+	// from --target so chains needing scope_required still run, with a
+	// real engagement label (audit trail) and a domain allow-list
+	// derived from the target.
 	if scopePath != "" {
 		scope, err := pkgscope.Load(scopePath)
 		if err != nil {
 			return fmt.Errorf("load scope: %w", err)
 		}
 		runner.Scope = scope
-	} else if chain.ScopeRequired {
-		return fmt.Errorf("chain %q requires scope but --scope was not provided", chain.Name)
+	} else {
+		runner.Scope = pkgscope.FromTarget(target)
+		if chain.ScopeRequired {
+			fmt.Fprintf(os.Stderr,
+				"Note: --scope not provided; using ad-hoc scope for %q (engagement=%s).\n",
+				target, runner.Scope.Engagement)
+		}
 	}
 
 	// Initialize audit logger.

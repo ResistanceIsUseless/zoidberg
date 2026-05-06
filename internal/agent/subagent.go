@@ -448,6 +448,30 @@ func (sa *SubAgent) Run() error {
 			}
 		}
 
+		// Block exact duplicate of a prior turn — same tool with the
+		// same args won't produce different output. Sub-agents don't go
+		// through the main-agent guardrail pipeline, so the check is
+		// inlined here.
+		argsKey := fmt.Sprintf("%v", decision.Args)
+		duplicate := false
+		for _, prior := range sa.memory.ToolHistory {
+			if strings.EqualFold(prior.Tool, decision.Tool) && prior.Args == argsKey {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
+			log.Printf("[subagent:%s] Skipping duplicate run of %s with identical args", sa.id, decision.Tool)
+			sa.failTracker.RecordFailure(decision.Tool, "duplicate_args")
+			sa.memory.ToolHistory = append(sa.memory.ToolHistory, ToolHistoryEntry{
+				Turn:  sa.turnCount,
+				Tool:  decision.Tool,
+				Args:  argsKey,
+				Error: "duplicate of prior turn — same tool+args already executed",
+			})
+			continue
+		}
+
 		start := time.Now()
 		runResult := sa.coordinator.executeToolWithRetry(sa.ctx, sa.sessionID, manifest, decision)
 		duration := time.Since(start)

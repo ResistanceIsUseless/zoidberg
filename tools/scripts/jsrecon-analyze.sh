@@ -13,6 +13,23 @@ set -euo pipefail
 
 JSRECON_HOST="${JSRECON_HOST:-http://localhost:37232}"
 ENDPOINT="${JSRECON_HOST}/api/analyze"
+HEALTH_ENDPOINT="${JSRECON_HOST}/api/health"
+
+# Pre-flight: verify the jsRecon API server is reachable BEFORE attempting
+# analysis. Without this check, a non-running server produced cryptic curl
+# errors and (in some run paths) a near-instant exit_code=0/duration=0
+# tool-run record, which the agent kept retrying. Fail loudly with an
+# actionable message instead.
+if ! curl -sS -o /dev/null --max-time 3 --fail "${HEALTH_ENDPOINT}" 2>/dev/null; then
+    # /api/health may not exist on older builds — fall back to /api/analyze
+    # with a HEAD request to detect connection-level reachability.
+    if ! curl -sS -o /dev/null --max-time 3 --connect-timeout 2 -X OPTIONS "${ENDPOINT}" 2>/dev/null; then
+        echo "Error: jsRecon API server is not reachable at ${JSRECON_HOST}." >&2
+        echo "       Start jsRecon (default port 37232) or set JSRECON_HOST to override." >&2
+        echo "       jsrecon is JS-analysis-only; for crawling/JS discovery use webscope or katana." >&2
+        exit 2
+    fi
+fi
 
 # Build auth header if API key is set
 AUTH_HEADER=""

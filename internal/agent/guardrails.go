@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -252,6 +253,39 @@ func defaultGuardrails() []Guardrail {
 				return true, ""
 			},
 			Action:   GuardrailWarn,
+			Severity: "medium",
+		},
+		{
+			Name: "no_duplicate_recent_run",
+			CheckCtx: func(d *ToolDecision, ctx *AgentContext) (bool, string) {
+				if ctx == nil || len(ctx.RecentRuns) == 0 {
+					return true, ""
+				}
+				// Canonicalize the proposed args. json.Marshal on
+				// map[string]string emits keys sorted, so the resulting
+				// JSON is byte-identical to RecentRuns[i].Args (which
+				// is produced by the same code path in saveToolRun).
+				proposed, err := json.Marshal(d.Args)
+				if err != nil {
+					return true, ""
+				}
+				proposedStr := string(proposed)
+				for _, rr := range ctx.RecentRuns {
+					if !strings.EqualFold(rr.Tool, d.Tool) {
+						continue
+					}
+					if rr.Args == proposedStr {
+						return false, fmt.Sprintf(
+							"%s with identical args was already run in this session "+
+								"(exit=%d, findings=%d, duration=%dms). Re-running with the "+
+								"same arguments will produce the same output. Pick a "+
+								"different preset/flags, switch tools, or move on to the next gap.",
+							d.Tool, rr.ExitCode, rr.Findings, rr.DurationMs)
+					}
+				}
+				return true, ""
+			},
+			Action:   GuardrailBlock,
 			Severity: "medium",
 		},
 		{

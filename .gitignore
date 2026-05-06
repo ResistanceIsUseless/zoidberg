@@ -1,5 +1,6 @@
 # Binaries
 /zoidberg
+/bin/
 *.exe
 *.dll
 *.so
@@ -40,6 +41,9 @@ resume.cfg
 
 # Session data
 /sessions/
+
+# Local scope files (engagement-specific, not for shared repo)
+/scopes/
 
 # Reports
 /reports/

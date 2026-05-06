@@ -112,10 +112,14 @@ func (l *Launcher) Run(ctx context.Context, prompt string) error {
 	fullPrompt := l.buildPrompt(prompt)
 
 	// Spawn claude CLI.
+	// --output-format=stream-json requires --verbose when combined
+	// with -p (claude refuses otherwise: "When using --print,
+	// --output-format=stream-json requires --verbose").
 	args := []string{
 		"-p", fullPrompt,
 		"--mcp-config", cfgPath,
 		"--output-format", "stream-json",
+		"--verbose",
 	}
 
 	cmd := exec.CommandContext(ctx, "claude", args...)

@@ -191,6 +191,13 @@ func (s *Server) registerRoutes() {
 	// Channel scan tracking.
 	s.mux.HandleFunc("/api/active-scans", s.handleActiveScans)
 
+	// ASM endpoints (local-store backed; replaces autotron HTTP proxy).
+	s.mux.HandleFunc("/api/asm/summary", s.handleASMSummary)
+	s.mux.HandleFunc("/api/asm/top-findings", s.handleASMTopFindings)
+	s.mux.HandleFunc("/api/asm/activity", s.handleASMActivity)
+	s.mux.HandleFunc("/api/asm/data/services", s.handleASMServices)
+	s.mux.HandleFunc("/api/asm/enricher-progress", s.handleASMEnricherProgress)
+
 	// Reverse proxy routes for autotron/jsrecon.
 	s.registerProxyRoutes()
 
