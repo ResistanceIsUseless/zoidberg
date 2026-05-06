@@ -206,34 +206,17 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 	// has a domain allow-list to check against. Operators wanting
 	// strict scope enforcement should run the chain from CLI with
 	// --scope path/to/scope.yaml.
+	//
+	// Active chains (active_required: true) and per-step active flags
+	// used to be refused here too. The refusal predated FromTarget()
+	// setting ActiveEnabled: true on the synthesized scope and is now
+	// redundant — the synthesized scope is locked to the sanitized
+	// target via its domains list, so active probes can only reach the
+	// host the user explicitly named in the chain request. Removing
+	// the gate keeps chat-mode permissive (matching --target auto-
+	// synthesis) while ValidateTarget still rejects any step that
+	// wanders off-scope.
 	chatScope := pkgscope.FromTarget(sanitized)
-
-	// Refuse chains containing active steps. Active probing requires
-	// explicit scope acknowledgement (active_enabled in scope file);
-	// chat-mode has no scope, so any active step would run with neither
-	// a scope check nor user consent. CLI is the only path for active.
-	if chain.ActiveRequired {
-		rollback()
-		return ch.Send(ctx, OutboundMessage{
-			ConversationID: msg.ConversationID,
-			Text: fmt.Sprintf("Chain `%s` performs active scanning (active_required: true). "+
-				"Chat mode is passive-only — run it from a shell with a scope file that sets "+
-				"active_enabled: true: `zoidberg run %s --target %s --scope path/to/scope.yaml`",
-				summary.Name, summary.Name, sanitized),
-			InThread: true,
-		})
-	}
-	for _, step := range chain.Steps {
-		if step.Active {
-			rollback()
-			return ch.Send(ctx, OutboundMessage{
-				ConversationID: msg.ConversationID,
-				Text: fmt.Sprintf("Chain `%s` contains an active step (`%s`). "+
-					"Chat mode is passive-only.", summary.Name, step.ID),
-				InThread: true,
-			})
-		}
-	}
 
 	// 5. Create a session record so chain runs show up in history
 	// alongside agent-loop scans. Mode is set to "chain:<name>" so the
@@ -261,12 +244,19 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 		startSink(managed)
 	}
 
-	// 6. Tell the user what's about to happen (in-thread).
+	// 6. Tell the user what's about to happen (in-thread). Flag active
+	// chains so operators have a chance to stop the run before any
+	// bytes hit the target — the gate that used to refuse these is
+	// gone, replaced by the per-step ValidateTarget scope check.
+	announce := fmt.Sprintf("Running chain **%s** on `%s` (%d steps). I'll post the result when it finishes.",
+		summary.Name, sanitized, len(chain.Steps))
+	if chain.ActiveRequired {
+		announce += "\n\n⚠️ This chain performs **active scanning** — bytes will hit the target. Send `stop` to abort."
+	}
 	_ = ch.Send(ctx, OutboundMessage{
 		ConversationID: msg.ConversationID,
-		Text: fmt.Sprintf("Running chain **%s** on `%s` (%d steps). I'll post the result when it finishes.",
-			summary.Name, sanitized, len(chain.Steps)),
-		InThread: true,
+		Text:           announce,
+		InThread:       true,
 	})
 
 	// 7. Run the chain off the inbound message goroutine so we don't
