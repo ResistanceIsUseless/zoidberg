@@ -627,42 +627,77 @@ func (sr *SessionRouter) relayEvents(ctx context.Context, ms *ManagedSession) {
 	}
 }
 
-// handleQuery answers questions about findings from an active session.
+// handleQuery answers questions about findings from an active or past
+// session. If a scan is currently running in this conversation, that
+// session is used. Otherwise we fall back to the most recent session
+// recorded for the same conversation_key — so users can still ask
+// "show findings" / "what was the cost" / "list subdomains" after a
+// scan has completed. Cross-conversation isolation is preserved
+// because ListSessionsByConversation filters by the same
+// "platform:conversationID" key the live map is indexed on.
 func (sr *SessionRouter) handleQuery(ctx context.Context, ch Channel, msg InboundMessage, intent ChatIntent) error {
 	key := fmt.Sprintf("%s:%s", ch.Name(), msg.ConversationID)
 	sr.mu.RLock()
-	managed, exists := sr.active[key]
+	managed, live := sr.active[key]
 	sr.mu.RUnlock()
 
-	if !exists {
-		return ch.Send(ctx, OutboundMessage{
-			ConversationID: msg.ConversationID,
-			Text:           "No active scan in this conversation. Start one with something like: `scan example.com for vulnerabilities`",
-		})
-	}
+	var (
+		session *store.Session
+		banner  string
+	)
 
-	session, err := sr.db.GetSession(managed.SessionID)
-	if err != nil {
-		return ch.Send(ctx, OutboundMessage{
-			ConversationID: msg.ConversationID,
-			Text:           "Could not retrieve session data.",
-		})
+	if live {
+		s, err := sr.db.GetSession(managed.SessionID)
+		if err != nil {
+			return ch.Send(ctx, OutboundMessage{
+				ConversationID: msg.ConversationID,
+				Text:           "Could not retrieve session data.",
+			})
+		}
+		session = s
+	} else {
+		// No live scan — look up the most recent past session in this
+		// conversation so the user can still ask about it.
+		sessions, err := sr.db.ListSessionsByConversation(key, 1)
+		if err != nil {
+			return ch.Send(ctx, OutboundMessage{
+				ConversationID: msg.ConversationID,
+				Text:           fmt.Sprintf("Could not look up past scans: %v", err),
+			})
+		}
+		if len(sessions) == 0 {
+			return ch.Send(ctx, OutboundMessage{
+				ConversationID: msg.ConversationID,
+				Text:           "No scans in this conversation yet. Start one with: `scan example.com for vulnerabilities`",
+			})
+		}
+		session = &sessions[0]
+		banner = fmt.Sprintf("*(showing results from your last scan: `%s`, %s %s ago)*\n\n",
+			session.Target, pastScanVerb(session.Status), formatDuration(time.Since(session.UpdatedAt)))
 	}
 
 	switch intent.QueryType {
 	case "status":
-		elapsed := time.Since(managed.StartedAt)
+		if live {
+			elapsed := time.Since(managed.StartedAt)
+			return ch.Send(ctx, OutboundMessage{
+				ConversationID: msg.ConversationID,
+				Text: fmt.Sprintf("Session `%s`: target=%s, mode=%s, iteration=%d, elapsed=%s, cost=$%.4f",
+					shortID(session.ID, 8), session.Target, session.Mode, session.Iteration,
+					formatDuration(elapsed), session.TotalCost),
+			})
+		}
 		return ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
-			Text: fmt.Sprintf("Session `%s`: target=%s, mode=%s, iteration=%d, elapsed=%s, cost=$%.4f",
-				shortID(session.ID, 8), session.Target, session.Mode, session.Iteration,
-				formatDuration(elapsed), session.TotalCost),
+			Text: fmt.Sprintf("Session `%s`: target=%s, mode=%s, status=%s, iterations=%d, finished %s ago, cost=$%.4f",
+				shortID(session.ID, 8), session.Target, session.Mode, session.Status, session.Iteration,
+				formatDuration(time.Since(session.UpdatedAt)), session.TotalCost),
 		})
 
 	case "cost":
 		return ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
-			Text:           fmt.Sprintf("Session cost: $%.4f (%d tokens)", session.TotalCost, session.TotalTokens),
+			Text:           banner + fmt.Sprintf("Session cost: $%.4f (%d tokens)", session.TotalCost, session.TotalTokens),
 		})
 
 	default: // "findings", "history", or unspecified
@@ -671,7 +706,7 @@ func (sr *SessionRouter) handleQuery(ctx context.Context, ch Channel, msg Inboun
 		// per-type count summary. The classifier sets EntityType to
 		// the canonical entity name (subdomain, ip, url, …).
 		if intent.EntityType != "" {
-			values, err := sr.db.GetFindingValues(managed.SessionID, intent.EntityType, 50)
+			values, err := sr.db.GetFindingValues(session.ID, intent.EntityType, 50)
 			if err != nil {
 				return ch.Send(ctx, OutboundMessage{
 					ConversationID: msg.ConversationID,
@@ -681,10 +716,11 @@ func (sr *SessionRouter) handleQuery(ctx context.Context, ch Channel, msg Inboun
 			if len(values) == 0 {
 				return ch.Send(ctx, OutboundMessage{
 					ConversationID: msg.ConversationID,
-					Text:           fmt.Sprintf("No %s findings yet for `%s`.", intent.EntityType, session.Target),
+					Text:           banner + fmt.Sprintf("No %s findings recorded for `%s`.", intent.EntityType, session.Target),
 				})
 			}
 			var sb strings.Builder
+			sb.WriteString(banner)
 			fmt.Fprintf(&sb, "**%d %s findings for `%s`** (showing up to 50):\n```\n",
 				len(values), intent.EntityType, session.Target)
 			for _, v := range values {
@@ -698,14 +734,19 @@ func (sr *SessionRouter) handleQuery(ctx context.Context, ch Channel, msg Inboun
 			})
 		}
 
-		counts, err := sr.db.GetEntityCounts(managed.SessionID)
+		counts, err := sr.db.GetEntityCounts(session.ID)
 		if err != nil || len(counts) == 0 {
+			emptyMsg := "No findings recorded for this scan."
+			if live {
+				emptyMsg = "No findings yet — scan is still running."
+			}
 			return ch.Send(ctx, OutboundMessage{
 				ConversationID: msg.ConversationID,
-				Text:           "No findings yet — scan is still running.",
+				Text:           banner + emptyMsg,
 			})
 		}
 		var sb strings.Builder
+		sb.WriteString(banner)
 		sb.WriteString(fmt.Sprintf("Findings for `%s` (iteration %d):\n", session.Target, session.Iteration))
 		for _, c := range counts {
 			sb.WriteString(fmt.Sprintf("  %d %s\n", c.Count, c.EntityType))
@@ -714,6 +755,25 @@ func (sr *SessionRouter) handleQuery(ctx context.Context, ch Channel, msg Inboun
 			ConversationID: msg.ConversationID,
 			Text:           sb.String(),
 		})
+	}
+}
+
+// pastScanVerb maps a session's terminal status to a past-tense verb
+// for the fallback banner ("completed 2h ago", "cancelled 5m ago").
+// Unknown/in-flight statuses fall through to "ended" so we never
+// produce empty strings.
+func pastScanVerb(status string) string {
+	switch status {
+	case "done", "completed", "succeeded":
+		return "completed"
+	case "cancelled", "canceled":
+		return "cancelled"
+	case "failed", "error":
+		return "failed"
+	case "stopped":
+		return "stopped"
+	default:
+		return "ended"
 	}
 }
 

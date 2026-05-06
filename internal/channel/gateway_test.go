@@ -261,3 +261,165 @@ func TestRenderRecentSessions_EmptyConversation(t *testing.T) {
 		t.Errorf("expected 'No sessions' hint; got:\n%s", out)
 	}
 }
+
+// recordingChannel captures Send calls so handler tests can assert on
+// the outbound text. fakeChannel panics on Send to surface accidental
+// invocations; this variant is for tests that intentionally drive the
+// send path.
+type recordingChannel struct {
+	name string
+	sent []OutboundMessage
+}
+
+func (r *recordingChannel) Name() string { return r.name }
+func (r *recordingChannel) Connect(ctx context.Context, h MessageHandler) error {
+	panic("recordingChannel.Connect should not be called in unit tests")
+}
+func (r *recordingChannel) Send(ctx context.Context, msg OutboundMessage) error {
+	r.sent = append(r.sent, msg)
+	return nil
+}
+func (r *recordingChannel) SendTyping(ctx context.Context, convID string) func() {
+	return func() {}
+}
+
+// TestHandleQuery_FallsBackToCompletedSession: after a scan finishes,
+// `sr.active` no longer holds the session, but the user can still ask
+// for findings/cost/status. handleQuery must look up the most recent
+// session in this conversation via ListSessionsByConversation and
+// render its data with a fallback banner.
+func TestHandleQuery_FallsBackToCompletedSession(t *testing.T) {
+	sr := newRouterWithCfg(t, &config.Config{})
+
+	id, err := sr.db.CreateSession("acme.example", "recon", "")
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := sr.db.SetSessionConversationKey(id, "discord:room-X"); err != nil {
+		t.Fatalf("tag session: %v", err)
+	}
+	if err := sr.db.UpdateSessionStatus(id, "done"); err != nil {
+		t.Fatalf("mark done: %v", err)
+	}
+	// Seed a couple of entities so GetEntityCounts returns rows. Without
+	// these we'd hit the "no findings recorded" branch — still a valid
+	// test, but we want to exercise the success path.
+	if _, err := sr.db.CreateEntity(&store.Entity{
+		SessionID: id, EntityType: "subdomain", Value: "api.acme.example",
+		SourceTool: "subfinder", Status: store.EntityDiscovered,
+	}); err != nil {
+		t.Fatalf("seed entity 1: %v", err)
+	}
+	if _, err := sr.db.CreateEntity(&store.Entity{
+		SessionID: id, EntityType: "subdomain", Value: "www.acme.example",
+		SourceTool: "subfinder", Status: store.EntityDiscovered,
+	}); err != nil {
+		t.Fatalf("seed entity 2: %v", err)
+	}
+
+	ch := &recordingChannel{name: "discord"}
+	msg := InboundMessage{ConversationID: "room-X", UserID: "alice"}
+	intent := ChatIntent{Type: "query", QueryType: "findings"}
+
+	if err := sr.handleQuery(context.Background(), ch, msg, intent); err != nil {
+		t.Fatalf("handleQuery: %v", err)
+	}
+	if len(ch.sent) != 1 {
+		t.Fatalf("expected exactly 1 outbound message, got %d", len(ch.sent))
+	}
+	body := ch.sent[0].Text
+	if strings.Contains(body, "No active scan") {
+		t.Errorf("handleQuery still returns the live-only error text on fallback path:\n%s", body)
+	}
+	if !strings.Contains(body, "showing results from your last scan") {
+		t.Errorf("expected fallback banner; got:\n%s", body)
+	}
+	if !strings.Contains(body, "acme.example") {
+		t.Errorf("expected target in body; got:\n%s", body)
+	}
+	if !strings.Contains(body, "subdomain") {
+		t.Errorf("expected entity-type counts in body; got:\n%s", body)
+	}
+	if !strings.Contains(body, "completed") {
+		t.Errorf("expected pastScanVerb 'completed' for status=done; got:\n%s", body)
+	}
+}
+
+// TestHandleQuery_NoSessionsInConversation: the brand-new "no scans
+// yet in this conversation" copy must replace the old "No active scan"
+// message when the DB also has no past sessions for this key.
+func TestHandleQuery_NoSessionsInConversation(t *testing.T) {
+	sr := newRouterWithCfg(t, &config.Config{})
+
+	ch := &recordingChannel{name: "discord"}
+	msg := InboundMessage{ConversationID: "fresh-room", UserID: "alice"}
+	intent := ChatIntent{Type: "query", QueryType: "findings"}
+
+	if err := sr.handleQuery(context.Background(), ch, msg, intent); err != nil {
+		t.Fatalf("handleQuery: %v", err)
+	}
+	if len(ch.sent) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(ch.sent))
+	}
+	body := ch.sent[0].Text
+	if !strings.Contains(body, "No scans in this conversation yet") {
+		t.Errorf("expected new empty-conversation message; got:\n%s", body)
+	}
+}
+
+// TestHandleQuery_DoesNotLeakAcrossConversations: a past session in
+// room-1 must not be visible to a query from room-2. Pins the
+// multi-tenancy contract that ListSessionsByConversation provides.
+func TestHandleQuery_DoesNotLeakAcrossConversations(t *testing.T) {
+	sr := newRouterWithCfg(t, &config.Config{})
+
+	id, err := sr.db.CreateSession("secret.example", "recon", "")
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := sr.db.SetSessionConversationKey(id, "discord:room-1"); err != nil {
+		t.Fatalf("tag session: %v", err)
+	}
+	if err := sr.db.UpdateSessionStatus(id, "done"); err != nil {
+		t.Fatalf("mark done: %v", err)
+	}
+
+	// Query from a different conversation.
+	ch := &recordingChannel{name: "discord"}
+	msg := InboundMessage{ConversationID: "room-2", UserID: "mallory"}
+	intent := ChatIntent{Type: "query", QueryType: "findings"}
+
+	if err := sr.handleQuery(context.Background(), ch, msg, intent); err != nil {
+		t.Fatalf("handleQuery: %v", err)
+	}
+	body := ch.sent[0].Text
+	if strings.Contains(body, "secret.example") {
+		t.Fatalf("session from room-1 leaked into room-2 query:\n%s", body)
+	}
+	if !strings.Contains(body, "No scans in this conversation yet") {
+		t.Errorf("expected empty-conversation message; got:\n%s", body)
+	}
+}
+
+// TestPastScanVerb covers the small status->verb mapper used by the
+// fallback banner. Adding a new terminal status to the agent without
+// updating this switch should be caught by the "ended" default.
+func TestPastScanVerb(t *testing.T) {
+	cases := map[string]string{
+		"done":      "completed",
+		"completed": "completed",
+		"succeeded": "completed",
+		"cancelled": "cancelled",
+		"canceled":  "cancelled",
+		"failed":    "failed",
+		"error":     "failed",
+		"stopped":   "stopped",
+		"running":   "ended", // default — running shouldn't reach the fallback path, but be safe
+		"":          "ended",
+	}
+	for status, want := range cases {
+		if got := pastScanVerb(status); got != want {
+			t.Errorf("pastScanVerb(%q) = %q, want %q", status, got, want)
+		}
+	}
+}
