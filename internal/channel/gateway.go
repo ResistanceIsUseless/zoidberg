@@ -745,15 +745,16 @@ func (sr *SessionRouter) handleQuery(ctx context.Context, ch Channel, msg Inboun
 				Text:           banner + emptyMsg,
 			})
 		}
-		var sb strings.Builder
-		sb.WriteString(banner)
-		sb.WriteString(fmt.Sprintf("Findings for `%s` (iteration %d):\n", session.Target, session.Iteration))
-		for _, c := range counts {
-			sb.WriteString(fmt.Sprintf("  %d %s\n", c.Count, c.EntityType))
-		}
+
+		// Pull the actual finding rows so the renderer can include
+		// sample values (top secrets, top misconfigs, top subdomains)
+		// instead of just per-type counts. Best-effort — if the load
+		// fails, the renderer falls back to a count-only view.
+		findings, _ := sr.db.GetAllFindings(session.ID)
+		body := renderFindingsSummary(session, findings, counts)
 		return ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
-			Text:           sb.String(),
+			Text:           banner + body,
 		})
 	}
 }
