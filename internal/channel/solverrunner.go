@@ -121,6 +121,15 @@ func (r *solverBackedRunner) Run(ctx context.Context, sessionID string) error {
 	defer tailCancel()
 	go r.tailFindings(tailCtx, sessionID)
 
+	// Capture Claude's stderr into a ring buffer instead of discarding
+	// it. When claude exits non-zero (auth missing, MCP config bad,
+	// argument error, quota exceeded, …) the user previously saw only
+	// "claude exited: exit status 1" with no diagnostic — turning a
+	// 30-second debug into a 30-minute one. The buffer is bounded so a
+	// chatty subprocess can't OOM the bot. We surface the tail on
+	// failure via an error event + structured log.
+	stderrBuf := newRingBuffer(8 * 1024)
+
 	// Build the solver config. Skills, audit dir, scope path are wired
 	// from the runner; budget converts from cfg.Budget to budget.Limit;
 	// stream callbacks translate launcher events to agent.Events.
@@ -133,11 +142,12 @@ func (r *solverBackedRunner) Run(ctx context.Context, sessionID string) error {
 		AuditDir:    r.auditDir,
 		ChainsDir:   r.chainsDir,
 		Logger:      r.logger,
-		// Discard subprocess stdout/stderr — Claude Code's raw output
-		// would otherwise flood the bot's terminal. Audit log + stream
-		// callbacks already capture everything we need.
+		// Discard subprocess stdout — Claude Code's raw stream-json
+		// output would otherwise flood the bot's terminal; the audit
+		// log + stream callbacks already capture what we need.
+		// Stderr goes to the ring buffer so we can attribute exits.
 		Stdout: io.Discard,
-		Stderr: io.Discard,
+		Stderr: stderrBuf,
 		StreamCallbacks: &launcher.StreamParser{
 			OnToolCall: func(tc launcher.ToolCall) {
 				r.emit(agent.Event{
@@ -176,6 +186,38 @@ func (r *solverBackedRunner) Run(ctx context.Context, sessionID string) error {
 	// summary is built from the DB by gateway.go's startScan goroutine
 	// after this returns, so nothing here needs the Result fields.
 	_, runErr := solver.Run(ctx, solverCfg)
+	if runErr != nil {
+		// Surface Claude's stderr tail to the operator. Without this,
+		// every solver failure looks like "exit status 1" in the chat
+		// channel. Structured log so the WebUI / journalctl gets the
+		// full ring; the agent.Event carries a clipped version for
+		// the user-facing transcript.
+		tail := stderrBuf.String()
+		if tail != "" {
+			r.logger.Error("solver subprocess stderr",
+				"session_id", sessionID,
+				"target", r.target,
+				"err", runErr,
+				"stderr", tail)
+			snippet := tail
+			if len(snippet) > 1000 {
+				snippet = "…" + snippet[len(snippet)-1000:]
+			}
+			r.emit(agent.Event{
+				Type: "error",
+				Data: agent.EventError{
+					Message: fmt.Sprintf("%v\n--- claude stderr (tail) ---\n%s", runErr, snippet),
+				},
+			})
+		} else {
+			r.emit(agent.Event{
+				Type: "error",
+				Data: agent.EventError{
+					Message: fmt.Sprintf("%v (no stderr captured — check claude binary, MCP config at %s, and auth)", runErr, r.scopeFilePath),
+				},
+			})
+		}
+	}
 	return runErr
 }
 
@@ -394,3 +436,48 @@ func (r *solverBackedRunner) tailFindingsOnce(path string) {
 		})
 	}
 }
+
+// ringBuffer is a fixed-size byte sink that retains the most recent
+// `cap` bytes written to it. Used to capture Claude Code's stderr
+// without unbounded growth — a misconfigured launcher could otherwise
+// fill memory with retry/error spam, and a healthy run produces tens
+// of MB of progress output. Only the tail matters for diagnosing
+// exit failures.
+//
+// Not goroutine-safe. The launcher writes from a single goroutine
+// (the subprocess attendant) and we only read after Run returns, so
+// no synchronisation is needed.
+type ringBuffer struct {
+	buf []byte
+	cap int
+}
+
+func newRingBuffer(cap int) *ringBuffer {
+	if cap <= 0 {
+		cap = 4 * 1024
+	}
+	return &ringBuffer{cap: cap}
+}
+
+// Write appends p, dropping older bytes if the total would exceed
+// cap. Always returns len(p), nil — io.Writer contract requires we
+// never short-write a logging sink.
+func (r *ringBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if n >= r.cap {
+		// Single write larger than capacity: keep only the tail.
+		r.buf = append(r.buf[:0], p[n-r.cap:]...)
+		return n, nil
+	}
+	if len(r.buf)+n > r.cap {
+		// Drop enough head bytes to fit p in the tail.
+		drop := len(r.buf) + n - r.cap
+		r.buf = r.buf[drop:]
+	}
+	r.buf = append(r.buf, p...)
+	return n, nil
+}
+
+// String returns the current buffer contents as a string. Safe to
+// call after the writer has stopped.
+func (r *ringBuffer) String() string { return string(r.buf) }

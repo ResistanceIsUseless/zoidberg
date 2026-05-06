@@ -386,3 +386,49 @@ func TestWriteTempScope_BlockDestructiveTurnsOffActive(t *testing.T) {
 		t.Errorf("expected active_enabled: false with BlockDestructive; got:\n%s", body)
 	}
 }
+
+// TestRingBuffer_DropsHeadOnOverflow exercises the bounded stderr
+// sink used to capture Claude Code's failure output. Three contracts
+// matter: a single oversize Write keeps only the trailing `cap` bytes,
+// many small Writes that together exceed cap drop the head, and a
+// fully-filled buffer's String() returns exactly `cap` bytes.
+func TestRingBuffer_DropsHeadOnOverflow(t *testing.T) {
+	rb := newRingBuffer(8)
+
+	// Single oversize write — should keep only the last 8 bytes.
+	rb.Write([]byte("0123456789abcdef")) // 16 bytes
+	if got := rb.String(); got != "89abcdef" {
+		t.Errorf("oversize single write: got %q, want %q", got, "89abcdef")
+	}
+
+	// Reset and exercise the multi-write path.
+	rb = newRingBuffer(8)
+	rb.Write([]byte("AAAA"))
+	rb.Write([]byte("BBBB")) // exactly fills
+	if got := rb.String(); got != "AAAABBBB" {
+		t.Errorf("filled buffer: got %q, want %q", got, "AAAABBBB")
+	}
+	rb.Write([]byte("CC")) // overflow by 2 — drop head
+	if got := rb.String(); got != "AABBBBCC" {
+		t.Errorf("after overflow: got %q, want %q", got, "AABBBBCC")
+	}
+	if len(rb.String()) != 8 {
+		t.Errorf("buffer length must equal cap after fill; got %d", len(rb.String()))
+	}
+}
+
+// TestRingBuffer_NeverShortWrites pins the io.Writer contract: even
+// when bytes are dropped, the returned n must equal len(p) so log
+// callers don't loop or panic.
+func TestRingBuffer_NeverShortWrites(t *testing.T) {
+	rb := newRingBuffer(4)
+	for _, p := range [][]byte{[]byte("hi"), []byte("there"), []byte("partner")} {
+		n, err := rb.Write(p)
+		if err != nil {
+			t.Errorf("Write(%q) err: %v", p, err)
+		}
+		if n != len(p) {
+			t.Errorf("Write(%q) n=%d, want %d", p, n, len(p))
+		}
+	}
+}
