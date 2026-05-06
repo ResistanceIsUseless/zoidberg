@@ -10,10 +10,12 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/agent"
+	"github.com/ResistanceIsUseless/zoidberg/internal/config"
 	"github.com/ResistanceIsUseless/zoidberg/internal/launcher"
 )
 
@@ -309,5 +311,78 @@ func TestIsLikelyHostname(t *testing.T) {
 		if got := isLikelyHostname(in); got != want {
 			t.Errorf("isLikelyHostname(%q) = %v, want %v", in, got, want)
 		}
+	}
+}
+
+// TestWriteTempScope_NilScopeConfig is a regression for an NPE seen
+// in production: when the loaded zoidberg config has no `scope:` block
+// at all, Config.Scope (a *ScopeConfig pointer) stays nil. The chat
+// scan path called r.cfg.Scope.BlockDestructive without nil-checking
+// the inner pointer and crashed the goroutine. The handler must
+// instead default to active=true and produce a valid scope file.
+func TestWriteTempScope_NilScopeConfig(t *testing.T) {
+	r := &solverBackedRunner{
+		target: "acme.example",
+		// cfg.Scope intentionally nil — this is the panicking shape.
+		cfg:    &config.Config{},
+		logger: slog.Default(),
+	}
+
+	path, cleanup, err := r.writeTempScope()
+	if cleanup != nil {
+		t.Cleanup(cleanup)
+	}
+	if err != nil {
+		t.Fatalf("writeTempScope: %v", err)
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read scope file: %v", err)
+	}
+	// Default for a nil scope config must be active_enabled: true,
+	// otherwise chat scans silently degrade to passive when the
+	// operator hasn't customised scope at all.
+	if !strings.Contains(string(body), "active_enabled: true") {
+		t.Errorf("expected active_enabled: true in scope file; got:\n%s", body)
+	}
+	if !strings.Contains(string(body), "acme.example") {
+		t.Errorf("expected target in scope file; got:\n%s", body)
+	}
+}
+
+// TestWriteTempScope_NilCfg covers the other half of the same guard:
+// even r.cfg itself can be nil in tests / future call sites that
+// wire the runner directly. Must not panic.
+func TestWriteTempScope_NilCfg(t *testing.T) {
+	r := &solverBackedRunner{target: "acme.example", logger: slog.Default()}
+	_, cleanup, err := r.writeTempScope()
+	if cleanup != nil {
+		t.Cleanup(cleanup)
+	}
+	if err != nil {
+		t.Fatalf("writeTempScope with nil cfg: %v", err)
+	}
+}
+
+// TestWriteTempScope_BlockDestructiveTurnsOffActive: when the
+// operator has explicitly set scope.block_destructive: true, chat
+// scans should default to passive (active_enabled: false) — that's
+// the existing behaviour the nil-guard mustn't regress.
+func TestWriteTempScope_BlockDestructiveTurnsOffActive(t *testing.T) {
+	r := &solverBackedRunner{
+		target: "acme.example",
+		cfg:    &config.Config{Scope: &config.ScopeConfig{BlockDestructive: true}},
+		logger: slog.Default(),
+	}
+	path, cleanup, err := r.writeTempScope()
+	if cleanup != nil {
+		t.Cleanup(cleanup)
+	}
+	if err != nil {
+		t.Fatalf("writeTempScope: %v", err)
+	}
+	body, _ := os.ReadFile(path)
+	if !strings.Contains(string(body), "active_enabled: false") {
+		t.Errorf("expected active_enabled: false with BlockDestructive; got:\n%s", body)
 	}
 }

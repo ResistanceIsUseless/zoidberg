@@ -252,8 +252,11 @@ func (r *solverBackedRunner) writeTempScope() (string, func(), error) {
 
 	// active_enabled mirrors the global default. Operators who want
 	// strictly passive chat scans can set this to false in config.
+	// Both cfg and cfg.Scope can be nil — Config.Scope is a pointer
+	// (*ScopeConfig) and is omitempty in YAML, so a config without a
+	// scope: block leaves it nil. Guard both before dereferencing.
 	active := true
-	if r.cfg != nil && r.cfg.Scope.BlockDestructive {
+	if r.cfg != nil && r.cfg.Scope != nil && r.cfg.Scope.BlockDestructive {
 		// BlockDestructive is the closest existing flag — when true,
 		// the operator is signalling caution; flip active off so
 		// chat scans default to passive.
