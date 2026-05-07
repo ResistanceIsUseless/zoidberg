@@ -328,20 +328,53 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 			return
 		}
 
-		// Render markdown summary, chunk-safe via splitMarkdown.
-		var buf bytes.Buffer
-		if err := autotron.FormatMarkdown(&buf, result); err != nil {
-			_ = ch.Send(context.Background(), OutboundMessage{
-				ConversationID: msg.ConversationID,
-				Text:           fmt.Sprintf("Chain finished but rendering failed: %v", err),
-				InThread:       true,
-			})
-			return
-		}
+		// Render output. Preferred: ask the chat LLM to curate a
+		// concise summary (counts, novel findings, errors, next-step
+		// suggestions). The raw step-by-step markdown that
+		// FormatMarkdown produces is too verbose for chat — full output
+		// remains in the audit log and (where parsers are wired) Neo4j.
+		//
+		// Fallback to FormatMarkdown when:
+		//   - sr.router is nil (no LLM configured / CLI mode)
+		//   - the LLM call returns an error (rate limit, transient)
+		//   - the summary comes back empty
+		// Errors are logged at warn — the chain itself succeeded, the
+		// operator deserves something even if curation failed.
+		sr.mu.RLock()
+		llmRouter := sr.router
+		sr.mu.RUnlock()
+
+		var body string
+		summaryCtx, summaryCancel := context.WithTimeout(context.Background(), 60*time.Second)
+		summary, summaryErr := summarizeChainResult(summaryCtx, llmRouter, &result)
+		summaryCancel()
 
 		header := fmt.Sprintf("**Chain `%s` finished** — %d steps in %s\n\n",
 			result.Chain, len(result.Steps), formatDuration(result.Elapsed))
-		body := header + buf.String()
+
+		switch {
+		case summaryErr != nil:
+			log.Printf("[chain] llm summary failed, falling back to raw markdown: %v", summaryErr)
+			fallthrough
+		case summary == "":
+			var buf bytes.Buffer
+			if err := autotron.FormatMarkdown(&buf, result); err != nil {
+				_ = ch.Send(context.Background(), OutboundMessage{
+					ConversationID: msg.ConversationID,
+					Text:           fmt.Sprintf("Chain finished but rendering failed: %v", err),
+					InThread:       true,
+				})
+				return
+			}
+			body = header + buf.String()
+		default:
+			// Footer points the operator to where raw output lives.
+			// Audit log path matches the al.NewLogger directory above;
+			// neo4j hint is generic since not every chain populates it.
+			footer := "\n\n_Raw step output in `~/.zoidberg/audit/`. Query the graph with `query <target>` for persisted findings._"
+			body = header + summary + footer
+		}
+
 		for _, chunk := range splitMarkdown(body, 1900) {
 			_ = ch.Send(context.Background(), OutboundMessage{
 				ConversationID: msg.ConversationID,
