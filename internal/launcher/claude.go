@@ -125,6 +125,46 @@ func (l *Launcher) Run(ctx context.Context, prompt string) error {
 	cmd := exec.CommandContext(ctx, "claude", args...)
 	cmd.Stderr = l.stderr()
 
+	// On any claude exit failure below we emit a diagnostic block to
+	// the configured stderr writer (= the ring buffer in solver-mode).
+	// This guarantees the operator-facing error never degrades to the
+	// bare "claude exited: exit status 1 (no stderr captured)" message
+	// — even if claude itself wrote nothing to stderr (e.g. instant
+	// arg-parse error logged to its own ~/.claude/logs/ file). The
+	// block is intentionally compact and excludes the full prompt
+	// (could be tens of KB of skills+goal); we log the prompt size
+	// instead so a "prompt too large" failure is at least visible.
+	emitDiagnostic := func(failure error) {
+		var b []byte
+		claudePath, lookErr := exec.LookPath("claude")
+		if lookErr != nil {
+			claudePath = fmt.Sprintf("not found on PATH (%v)", lookErr)
+		}
+		cwd, _ := os.Getwd()
+		// Auth env presence (NO values — just whether they're set).
+		authEnv := []string{}
+		for _, k := range []string{"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "AWS_PROFILE", "AWS_BEARER_TOKEN_BEDROCK"} {
+			if v := os.Getenv(k); v != "" {
+				authEnv = append(authEnv, k+"=<set>")
+			} else {
+				authEnv = append(authEnv, k+"=<unset>")
+			}
+		}
+		b = fmt.Appendf(b, "\n[zoidberg launcher diagnostic on claude exit]\n")
+		b = fmt.Appendf(b, "  failure:       %v\n", failure)
+		b = fmt.Appendf(b, "  claude path:   %s\n", claudePath)
+		b = fmt.Appendf(b, "  cwd:           %s\n", cwd)
+		b = fmt.Appendf(b, "  mcp config:    %s\n", cfgPath)
+		b = fmt.Appendf(b, "  scope file:    %s\n", l.ScopePath)
+		b = fmt.Appendf(b, "  audit dir:     %s\n", l.AuditDir)
+		b = fmt.Appendf(b, "  prompt bytes:  %d (full prompt elided to keep diagnostic compact)\n", len(fullPrompt))
+		b = fmt.Appendf(b, "  cmd args:      [-p <prompt> --mcp-config %s --output-format stream-json --verbose]\n", cfgPath)
+		b = fmt.Appendf(b, "  skills count:  %d\n", len(l.Skills))
+		b = fmt.Appendf(b, "  auth env:      %v\n", authEnv)
+		b = fmt.Appendf(b, "  hint:          if stderr above is empty, check ~/.claude/logs/ for the actual error (claude logs there on startup failures)\n")
+		_, _ = l.stderr().Write(b)
+	}
+
 	// If budget tracking or stream callbacks are configured, pipe stdout
 	// through the stream parser while still forwarding to the output writer.
 	if l.Budget != nil || l.StreamCallbacks != nil {
@@ -144,15 +184,18 @@ func (l *Launcher) Run(ctx context.Context, prompt string) error {
 		if err := cmd.Run(); err != nil {
 			pw.Close()
 			<-parserDone
+			emitDiagnostic(err)
 			return fmt.Errorf("launcher: claude exited: %w", err)
 		}
 		pw.Close()
 		if err := <-parserDone; err != nil {
+			emitDiagnostic(err)
 			return fmt.Errorf("launcher: stream parser: %w", err)
 		}
 	} else {
 		cmd.Stdout = l.stdout()
 		if err := cmd.Run(); err != nil {
+			emitDiagnostic(err)
 			return fmt.Errorf("launcher: claude exited: %w", err)
 		}
 	}

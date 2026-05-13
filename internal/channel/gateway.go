@@ -378,7 +378,7 @@ func (sr *SessionRouter) helpText() string {
 	b.WriteString("Hi — I'm Zoidberg, an autonomous security recon agent. Here's what you can ask me:\n\n")
 	b.WriteString("• **Run a scan** — e.g. `scan example.com for vulnerabilities` (modes: bounty, recon, pentest, ctf, code_review)\n")
 	if chainCount > 0 {
-		fmt.Fprintf(&b, "• **Run a chain** — e.g. `run subscope-quick on example.com` (%d chains available; ask `what chains do you have`)\n", chainCount)
+		fmt.Fprintf(&b, "• **Run a chain** — e.g. `portscan 10.0.0.0/24`, `recon example.com`, `run scan-nuclei on https://x.com` (%d chains available; ask `what chains do you have`)\n", chainCount)
 	}
 	b.WriteString("• **Check status** — `status`, `cost`, or `findings` for the active scan\n")
 	b.WriteString("• **Control a scan** — `pause` or `stop`\n")
@@ -1242,7 +1242,17 @@ You are chatting with a user on %s. Classify the user's intent into one of these
 
 1. "scan" — they describe a target to scan with the autonomous agent loop. Extract: target (domain, IP/CIDR, URL, or repo URL), mode (bounty/recon/pentest/ctf/code_review; default "recon"), objective.
 
-2. "chain" — they want to run a specific named autotron chain (deterministic pipeline, no LLM in the loop) on a target. Triggers: "run <chain-name>", "use the <chain-name> chain", "run pipeline <name>", "kick off <name> on <target>". Extract: chain_name (the exact name from the catalog below) and target. Only classify as "chain" if chain_name matches one in the catalog; otherwise treat the request as "scan". If the user clearly wants a chain but did not name one, set type="chain" and leave chain_name empty so the handler can list options.
+2. "chain" — they want to run a specific named autotron chain (deterministic pipeline, no LLM in the loop) on a target. Extract: chain_name (the exact name from the catalog below) and target.
+
+   Trigger phrases (any of these — be liberal):
+     - explicit: "run <chain-name>", "use the <chain-name> chain", "kick off <name> on <target>"
+     - action-verb describing what a chain does, when a matching chain exists in the catalog: "portscan <target>" → scan-portscan; "scan for vulns on <target>" → scan-nuclei; "enumerate subdomains of <target>" → recon-basic or recon-deep; "do a quick recon" → recon-basic; "do deep recon" → recon-deep; "test for XSS on <url>" → validate-xss; "check JWT" → technique-jwt; etc.
+     - bare tool/action nouns paired with a target: "portscan 10.0.0.0/24", "subdomain scan example.com", "vuln scan https://x.com" — match these to whichever cataloged chain's name/description fits best.
+
+   Rules:
+     - Only classify as "chain" if you can pick a chain_name from the catalog below. If nothing matches, fall through to "scan" (solver-mode).
+     - Prefer "chain" over "scan" when the user describes a single specific recon/scanning action that maps to a cataloged chain — solver-mode is for open-ended objectives that need an LLM in the loop, not for "run tool X against target Y".
+     - If the user clearly wants a chain but you cannot pick one, set type="chain" with empty chain_name so the handler can list options.
 
 3. "query" — they ask about findings, status, or cost of an active or past session. Set query_type to one of: findings, status, cost, history. If they ask for a specific kind of finding ("show me the subdomains", "list the IPs", "what URLs did you find"), also set entity_type to the singular canonical name (subdomain, ip, url, port, dns_record, etc.); leave empty for general "show findings" requests.
 
