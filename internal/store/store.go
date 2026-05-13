@@ -147,6 +147,32 @@ type ReflectionRow struct {
 	Suggestions  []string `json:"suggestions"`
 }
 
+// Fix links a remediation recommendation to a specific vulnerability finding.
+// Source distinguishes AI-generated from human-edited remediations.
+type Fix struct {
+	ID          int64  `json:"id"`
+	SessionID   string `json:"session_id"`
+	FindingID   int64  `json:"finding_id"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Source      string `json:"source"` // "ai" or "manual"
+	CVE         string `json:"cve,omitempty"`
+	CreatedAt   string `json:"created_at"`
+}
+
+// ExploitAttempt records an exploitation attempt against a vulnerability.
+type ExploitAttempt struct {
+	ID        int64  `json:"id"`
+	SessionID string `json:"session_id"`
+	FindingID int64  `json:"finding_id,omitempty"`
+	Tool      string `json:"tool"`
+	Payload   string `json:"payload,omitempty"`
+	Result    string `json:"result"`  // "success", "failure", "partial", "unknown"
+	Success   bool   `json:"success"` // convenience boolean
+	Notes     string `json:"notes,omitempty"`
+	CreatedAt string `json:"created_at"`
+}
+
 // New opens (or creates) a SQLite database at path and runs migrations.
 // graphCfg selects the entity graph backend; nil defaults to SQLite.
 func New(path string, graphCfg *config.GraphStoreConfig) (*Store, error) {
@@ -367,6 +393,40 @@ func (s *Store) migrate() error {
 	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN requested_model TEXT DEFAULT ''")
 	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN error_text TEXT DEFAULT ''")
 	s.db.Exec("ALTER TABLE llm_calls ADD COLUMN is_error INTEGER DEFAULT 0")
+	// Remediation fixes linked to specific vulnerability findings.
+	// Source tracks whether the fix came from AI analysis or was manually
+	// edited by a human operator. CVE field enables cross-referencing.
+	s.db.Exec(`CREATE TABLE IF NOT EXISTS fixes (
+		id           INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id   TEXT NOT NULL REFERENCES sessions(id),
+		finding_id   INTEGER NOT NULL REFERENCES findings(id),
+		title        TEXT NOT NULL,
+		description  TEXT NOT NULL,
+		source       TEXT DEFAULT 'ai',
+		cve          TEXT DEFAULT '',
+		created_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+	)`)
+	s.db.Exec("CREATE INDEX IF NOT EXISTS idx_fixes_session ON fixes(session_id)")
+	s.db.Exec("CREATE INDEX IF NOT EXISTS idx_fixes_finding ON fixes(finding_id)")
+
+	// Exploit attempt tracking — records each time the agent or a manual
+	// operator attempts to exploit a vulnerability. Separate from findings
+	// because one finding may have multiple exploit attempts, and attempt
+	// metadata (tool, payload, result) is richer than a finding's value.
+	s.db.Exec(`CREATE TABLE IF NOT EXISTS exploit_attempts (
+		id           INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id   TEXT NOT NULL REFERENCES sessions(id),
+		finding_id   INTEGER REFERENCES findings(id),
+		tool         TEXT NOT NULL,
+		payload      TEXT DEFAULT '',
+		result       TEXT DEFAULT 'unknown',
+		success      INTEGER DEFAULT 0,
+		notes        TEXT DEFAULT '',
+		created_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+	)`)
+	s.db.Exec("CREATE INDEX IF NOT EXISTS idx_exploits_session ON exploit_attempts(session_id)")
+	s.db.Exec("CREATE INDEX IF NOT EXISTS idx_exploits_finding ON exploit_attempts(finding_id)")
+
 	// Entity graph tables (Change 6).
 	if err := s.migrateEntityGraph(); err != nil {
 		return err
@@ -517,6 +577,48 @@ func (s *Store) UpdateSessionStatus(id, status string) error {
 		status, id,
 	)
 	return err
+}
+
+// PreviousScanSummary is a brief record of a prior scan on the same target.
+type PreviousScanSummary struct {
+	SessionID string
+	Mode      string
+	Status    string
+	Iteration int
+	Findings  int
+	Cost      float64
+	CreatedAt string
+}
+
+// GetPreviousScans returns prior sessions that scanned the same target.
+// Used to warn users about duplicate scans at session start.
+func (s *Store) GetPreviousScans(target string, limit int) ([]PreviousScanSummary, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	rows, err := s.db.Query(
+		`SELECT s.id, s.mode, s.status, s.iteration, s.total_cost, s.created_at,
+		        (SELECT COUNT(*) FROM findings f WHERE f.session_id = s.id) as finding_count
+		 FROM sessions s
+		 WHERE s.target = ?
+		 ORDER BY s.created_at DESC
+		 LIMIT ?`, target, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get previous scans: %w", err)
+	}
+	defer rows.Close()
+
+	var results []PreviousScanSummary
+	for rows.Next() {
+		var ps PreviousScanSummary
+		if err := rows.Scan(&ps.SessionID, &ps.Mode, &ps.Status, &ps.Iteration,
+			&ps.Cost, &ps.CreatedAt, &ps.Findings); err != nil {
+			return nil, fmt.Errorf("scan previous scan: %w", err)
+		}
+		results = append(results, ps)
+	}
+	return results, rows.Err()
 }
 
 // IncrementIteration bumps the iteration counter for a session.
@@ -1490,6 +1592,121 @@ func (s *Store) CompletePlan(sessionID string) error {
 		sessionID,
 	)
 	return err
+}
+
+// ---------------------------------------------------------------------------
+// Fixes (remediation linked to vulnerabilities)
+// ---------------------------------------------------------------------------
+
+// SaveFix stores a remediation recommendation linked to a finding.
+func (s *Store) SaveFix(sessionID string, findingID int64, title, description, source, cve string) (int64, error) {
+	if source == "" {
+		source = "ai"
+	}
+	result, err := s.db.Exec(
+		`INSERT INTO fixes (session_id, finding_id, title, description, source, cve)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		sessionID, findingID, title, description, source, cve,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("save fix: %w", err)
+	}
+	return result.LastInsertId()
+}
+
+// GetFixesForSession returns all fixes for a session.
+func (s *Store) GetFixesForSession(sessionID string) ([]Fix, error) {
+	rows, err := s.db.Query(
+		`SELECT id, session_id, finding_id, title, description, source, cve, created_at
+		 FROM fixes WHERE session_id = ? ORDER BY created_at`, sessionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get fixes: %w", err)
+	}
+	defer rows.Close()
+
+	var fixes []Fix
+	for rows.Next() {
+		var f Fix
+		if err := rows.Scan(&f.ID, &f.SessionID, &f.FindingID, &f.Title,
+			&f.Description, &f.Source, &f.CVE, &f.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan fix: %w", err)
+		}
+		fixes = append(fixes, f)
+	}
+	return fixes, rows.Err()
+}
+
+// GetFixesForFinding returns fixes linked to a specific finding.
+func (s *Store) GetFixesForFinding(findingID int64) ([]Fix, error) {
+	rows, err := s.db.Query(
+		`SELECT id, session_id, finding_id, title, description, source, cve, created_at
+		 FROM fixes WHERE finding_id = ? ORDER BY created_at`, findingID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get fixes for finding: %w", err)
+	}
+	defer rows.Close()
+
+	var fixes []Fix
+	for rows.Next() {
+		var f Fix
+		if err := rows.Scan(&f.ID, &f.SessionID, &f.FindingID, &f.Title,
+			&f.Description, &f.Source, &f.CVE, &f.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan fix: %w", err)
+		}
+		fixes = append(fixes, f)
+	}
+	return fixes, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// Exploit Attempts
+// ---------------------------------------------------------------------------
+
+// SaveExploitAttempt records an exploitation attempt.
+func (s *Store) SaveExploitAttempt(sessionID string, findingID int64, tool, payload, result string, success bool, notes string) (int64, error) {
+	res, err := s.db.Exec(
+		`INSERT INTO exploit_attempts (session_id, finding_id, tool, payload, result, success, notes)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		sessionID, findingID, tool, payload, result, boolToInt(success), notes,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("save exploit attempt: %w", err)
+	}
+	return res.LastInsertId()
+}
+
+// GetExploitAttempts returns all exploit attempts for a session.
+func (s *Store) GetExploitAttempts(sessionID string) ([]ExploitAttempt, error) {
+	rows, err := s.db.Query(
+		`SELECT id, session_id, COALESCE(finding_id, 0), tool, payload, result, success, notes, created_at
+		 FROM exploit_attempts WHERE session_id = ? ORDER BY created_at`, sessionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get exploit attempts: %w", err)
+	}
+	defer rows.Close()
+
+	var attempts []ExploitAttempt
+	for rows.Next() {
+		var ea ExploitAttempt
+		var successInt int
+		if err := rows.Scan(&ea.ID, &ea.SessionID, &ea.FindingID, &ea.Tool,
+			&ea.Payload, &ea.Result, &successInt, &ea.Notes, &ea.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan exploit attempt: %w", err)
+		}
+		ea.Success = successInt != 0
+		attempts = append(attempts, ea)
+	}
+	return attempts, rows.Err()
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // ---------------------------------------------------------------------------

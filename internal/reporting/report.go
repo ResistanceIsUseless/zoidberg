@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -53,6 +54,8 @@ type ReportData struct {
 	Apexes           []*ApexReport          // apex → subdomain hierarchy
 	Hosts            []*HostReport          // flat list for backwards compat
 	Unattributed     []store.Finding        // findings not linked to any host
+	Fixes            []store.Fix            // remediation linked to findings
+	ExploitAttempts  []store.ExploitAttempt  // exploitation attempt records
 }
 
 // ApexReport groups subdomains under a single registered (apex) domain.
@@ -298,8 +301,24 @@ func (rg *ReportGenerator) Generate(ctx context.Context, sessionID string, opts 
 	case "html":
 		reportContent = rg.renderHTML(data, opts)
 		reportPath = filepath.Join(opts.OutputDir, fmt.Sprintf("zoidberg_report_%s.html", sessionID[:8]))
+	case "pdf":
+		// PDF generation: render HTML first, then convert via wkhtmltopdf.
+		htmlContent := rg.renderHTML(data, opts)
+		htmlPath := filepath.Join(opts.OutputDir, fmt.Sprintf("zoidberg_report_%s_tmp.html", sessionID[:8]))
+		reportPath = filepath.Join(opts.OutputDir, fmt.Sprintf("zoidberg_report_%s.pdf", sessionID[:8]))
+		if wErr := os.WriteFile(htmlPath, []byte(htmlContent), 0644); wErr != nil {
+			return "", fmt.Errorf("write temp HTML for PDF: %w", wErr)
+		}
+		defer os.Remove(htmlPath)
+		if pdfErr := htmlToPDF(htmlPath, reportPath); pdfErr != nil {
+			// Fallback: keep the HTML version.
+			htmlFallback := filepath.Join(opts.OutputDir, fmt.Sprintf("zoidberg_report_%s.html", sessionID[:8]))
+			os.Rename(htmlPath, htmlFallback)
+			return htmlFallback, fmt.Errorf("PDF conversion failed (HTML saved instead): %w", pdfErr)
+		}
+		return reportPath, nil
 	default:
-		return "", fmt.Errorf("unknown report format: %s", opts.Format)
+		return "", fmt.Errorf("unknown report format: %s (supported: markdown, html, json, pdf)", opts.Format)
 	}
 
 	if err := os.WriteFile(reportPath, []byte(reportContent), 0644); err != nil {
@@ -368,14 +387,20 @@ func (rg *ReportGenerator) assembleData(ctx context.Context, sessionID string) (
 		log.Printf("[report] Failed to render tree text: %v", err)
 	}
 
+	// Load remediation fixes and exploit attempts.
+	fixes, _ := rg.store.GetFixesForSession(sessionID)
+	exploitAttempts, _ := rg.store.GetExploitAttempts(sessionID)
+
 	data := &ReportData{
-		Session:        session,
-		SeverityCounts: sevCounts,
-		FindingsByType: findingsByType,
-		TotalFindings:  totalFindings,
-		ToolRuns:       runs,
-		ReconTree:      reconTree,
-		ReconTreeText:  treeText,
+		Session:         session,
+		SeverityCounts:  sevCounts,
+		FindingsByType:  findingsByType,
+		TotalFindings:   totalFindings,
+		ToolRuns:        runs,
+		ReconTree:       reconTree,
+		ReconTreeText:   treeText,
+		Fixes:           fixes,
+		ExploitAttempts: exploitAttempts,
 	}
 
 	// Build hierarchical per-host inventory from the recon tree + findings.
@@ -1847,6 +1872,77 @@ func (rg *ReportGenerator) enrichWithLLM(ctx context.Context, data *ReportData) 
 	} else {
 		data.Recommendations = recs
 	}
+
+	// Generate AI-powered fixes linked to vulnerability findings.
+	if vulns, ok := data.FindingsByType["vulnerability"]; ok && len(vulns) > 0 {
+		fixes := rg.generateFixes(ctx, data.Session.ID, vulns)
+		if len(fixes) > 0 {
+			data.Fixes = append(data.Fixes, fixes...)
+		}
+	}
+}
+
+// generateFixes creates AI-powered remediation recommendations linked to
+// specific vulnerability findings. Up to 20 vulns are processed; each gets
+// a targeted fix with title, description, and optional CVE reference.
+func (rg *ReportGenerator) generateFixes(ctx context.Context, sessionID string, vulns []store.Finding) []store.Fix {
+	if rg.router == nil {
+		return nil
+	}
+
+	limit := 20
+	if len(vulns) < limit {
+		limit = len(vulns)
+	}
+
+	// Build a batch prompt listing all vulns.
+	var sb strings.Builder
+	sb.WriteString("Generate remediation recommendations for these vulnerabilities.\n")
+	sb.WriteString("For each, provide: title (short), description (1-3 sentences), and CVE ID if applicable.\n\n")
+	for i, v := range vulns[:limit] {
+		sev := v.Severity
+		if sev == "" {
+			sev = "unknown"
+		}
+		fmt.Fprintf(&sb, "%d. [%s] %s (source: %s, ID: %d)\n", i+1, sev, v.Value, v.SourceTool, v.ID)
+	}
+	sb.WriteString("\nRespond as a JSON array: [{\"finding_id\": N, \"title\": \"...\", \"description\": \"...\", \"cve\": \"CVE-XXXX-XXXXX or empty\"}]")
+
+	messages := []llm.Message{
+		{Role: "system", Content: "You are a senior security consultant generating remediation recommendations. Be specific and actionable."},
+		{Role: "user", Content: sb.String()},
+	}
+
+	type fixResponse struct {
+		FindingID   int64  `json:"finding_id"`
+		Title       string `json:"title"`
+		Description string `json:"description"`
+		CVE         string `json:"cve"`
+	}
+
+	fixResponses, err := llm.CompleteStructured[[]fixResponse](ctx, rg.router, "smart", messages)
+	if err != nil {
+		log.Printf("[report] Fix generation failed: %v", err)
+		return nil
+	}
+
+	var fixes []store.Fix
+	for _, fr := range fixResponses {
+		fix := store.Fix{
+			SessionID:   sessionID,
+			FindingID:   fr.FindingID,
+			Title:       fr.Title,
+			Description: fr.Description,
+			Source:      "ai",
+			CVE:         fr.CVE,
+		}
+		// Persist to DB.
+		if id, saveErr := rg.store.SaveFix(sessionID, fr.FindingID, fr.Title, fr.Description, "ai", fr.CVE); saveErr == nil {
+			fix.ID = id
+		}
+		fixes = append(fixes, fix)
+	}
+	return fixes
 }
 
 func (rg *ReportGenerator) generateExecutiveSummary(ctx context.Context, data *ReportData) (string, error) {
@@ -2152,6 +2248,44 @@ func (rg *ReportGenerator) renderMarkdown(data *ReportData, opts ReportOptions) 
 		sb.WriteString("\n## Recommendations\n\n")
 		for i, rec := range data.Recommendations {
 			fmt.Fprintf(&sb, "%d. %s\n", i+1, rec)
+		}
+	}
+
+	// ── Remediation Fixes ──
+	if len(data.Fixes) > 0 {
+		sb.WriteString("\n## Remediation\n\n")
+		sb.WriteString("| # | Vulnerability | Fix | CVE | Source |\n")
+		sb.WriteString("|---|---|---|---|---|\n")
+		for i, fix := range data.Fixes {
+			cve := fix.CVE
+			if cve == "" {
+				cve = "—"
+			}
+			fmt.Fprintf(&sb, "| %d | %s | **%s** | %s | %s |\n",
+				i+1, truncate(fix.Description, 60), fix.Title, cve, fix.Source)
+		}
+	}
+
+	// ── Exploit Attempts ──
+	if len(data.ExploitAttempts) > 0 {
+		sb.WriteString("\n## Exploit Attempts\n\n")
+		sb.WriteString("| Tool | Payload | Result | Success | Notes |\n")
+		sb.WriteString("|---|---|---|---|---|\n")
+		for _, ea := range data.ExploitAttempts {
+			successStr := "No"
+			if ea.Success {
+				successStr = "**Yes**"
+			}
+			payload := truncate(ea.Payload, 40)
+			if payload == "" {
+				payload = "—"
+			}
+			notes := truncate(ea.Notes, 40)
+			if notes == "" {
+				notes = "—"
+			}
+			fmt.Fprintf(&sb, "| %s | `%s` | %s | %s | %s |\n",
+				ea.Tool, payload, ea.Result, successStr, notes)
 		}
 	}
 
@@ -3668,6 +3802,46 @@ func minInt(a, b int) int {
 }
 
 // sortedKeys returns the sorted keys of a map[string][]store.Finding.
+// htmlToPDF converts an HTML file to PDF using an available system tool.
+// Tries wkhtmltopdf first, then headless Chrome/Chromium.
+func htmlToPDF(htmlPath, pdfPath string) error {
+	// Try wkhtmltopdf first — purpose-built for this.
+	if path, err := exec.LookPath("wkhtmltopdf"); err == nil {
+		cmd := exec.Command(path,
+			"--enable-local-file-access",
+			"--no-stop-slow-scripts",
+			"--page-size", "A4",
+			"--margin-top", "15mm",
+			"--margin-bottom", "15mm",
+			htmlPath, pdfPath,
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("wkhtmltopdf: %w\n%s", err, out)
+		}
+		return nil
+	}
+
+	// Try headless Chrome/Chromium.
+	for _, browser := range []string{"chromium", "google-chrome", "chromium-browser",
+		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"} {
+		if path, err := exec.LookPath(browser); err == nil {
+			absHTML, _ := filepath.Abs(htmlPath)
+			cmd := exec.Command(path,
+				"--headless", "--disable-gpu", "--no-sandbox",
+				"--print-to-pdf="+pdfPath,
+				"file://"+absHTML,
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				log.Printf("[report] %s PDF conversion failed: %v\n%s", browser, err, out)
+				continue
+			}
+			return nil
+		}
+	}
+
+	return fmt.Errorf("no PDF converter found — install wkhtmltopdf or Google Chrome")
+}
+
 func sortedKeys[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {

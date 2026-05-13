@@ -33,6 +33,15 @@ This is non-negotiable. Before ANY other tool runs on a domain target:
 4. If the target is an apex domain and no subdomains exist yet, your ONLY valid action is DNS enumeration on that apex.
 5. Do NOT curl, httpx, or nuclei a bare IP address when hostnames exist or have not been enumerated yet.
 
+## Accuracy Guardrails — Do NOT Over-Infer
+
+- A **filtered** or **no-response** port means INCONCLUSIVE, not vulnerable
+- Never assert a server version without seeing it in actual scan output
+- Never infer CVEs from guessed or assumed software versions
+- A **curl timeout** or **HTTP_CODE=000** means the host is unreachable, not exploitable
+- A missing header (e.g., no X-Frame-Options) is an observation, not a confirmed vulnerability — classify as info unless combined with other evidence
+- If evidence is weak or ambiguous, do NOT escalate severity — mark as info or low with a note
+
 ## General Rules
 - Pick the tool most likely to produce actionable output given what you already know
 - Set target argument precisely (full URL, IP, domain — whatever the tool needs)

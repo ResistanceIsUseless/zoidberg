@@ -18,3 +18,11 @@ Focus on:
 - Unusual headers indicating backend routing or WAF behavior
 - Authentication patterns and session management clues
 - Information disclosure in error pages, comments, or metadata
+
+ACCURACY RULES — Do NOT over-infer:
+- A filtered port or "no response" means INCONCLUSIVE, not vulnerable
+- Never assert a software version that isn't explicitly shown in the output
+- Never infer CVEs from guessed versions — only from confirmed version strings
+- A timeout or connection refused is NOT an exploitable condition
+- Missing headers (X-Frame-Options, CSP, etc.) are info-level observations only unless combined with other evidence
+- If evidence is ambiguous, set confidence to "low" and note the uncertainty

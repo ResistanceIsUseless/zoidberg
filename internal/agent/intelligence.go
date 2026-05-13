@@ -171,6 +171,62 @@ func signalsToFindings(sessionID string, toolName string, signals []Signal) []st
 	return findings
 }
 
+// ── Output Compression ───────────────────────────────────────────────────
+//
+// Summarizes long tool output to a compact bullet-point digest. Used to
+// inject a meaningful summary of the last tool run into the next iteration's
+// tool_select prompt instead of just "X findings (ok)". This saves tokens
+// when the LLM is deciding what to do next — it sees *what* was found, not
+// just a count.
+
+const (
+	// compressMinBytes is the minimum raw output size to trigger compression.
+	// Below this threshold the output is short enough to skip LLM compression.
+	compressMinBytes = 500
+	// compressSampleBytes is how much of the raw output to send to the LLM.
+	compressSampleBytes = 4000
+)
+
+// compressToolOutput uses a cheap LLM call to summarize tool output into
+// a short bullet-point digest (max ~200 words). Returns empty string if
+// the output is too small or the LLM call fails.
+func (a *Agent) compressToolOutput(ctx context.Context, toolName string, stdout []byte, findings []store.Finding) string {
+	if len(stdout) < compressMinBytes {
+		return ""
+	}
+
+	sample := sampleRawOutput(stdout, "head_tail", compressSampleBytes)
+	parsedSummary := summarizeParsedFindings(findings)
+
+	prompt := fmt.Sprintf(`Tool: %s
+Parsed findings: %s
+
+Raw output sample:
+%s
+
+Summarize the security-relevant facts from this tool output in maximum 10 bullet points.
+Focus on: hosts/IPs discovered, open ports, services, technologies, vulnerabilities, secrets, misconfigurations.
+Omit boilerplate, banner text, and non-actionable data. Be terse — each bullet should be one line.
+If the output shows nothing interesting, say "No notable findings."`, toolName, parsedSummary, sample)
+
+	messages := []llm.Message{
+		{Role: "system", Content: "You are a security analyst summarizing tool output. Be extremely concise."},
+		{Role: "user", Content: prompt},
+	}
+
+	resp, err := a.router.Complete(llm.WithPurpose(ctx, "output_compress"), "cheap", messages)
+	if err != nil {
+		return ""
+	}
+
+	summary := strings.TrimSpace(resp.Content)
+	// Cap at 500 chars to prevent runaway summaries.
+	if len(summary) > 500 {
+		summary = summary[:500] + "..."
+	}
+	return summary
+}
+
 // ── Layer 2: Context-Rich AI Review (Change 7.5) ──────────────────────────
 //
 // After an enrichment completes with ai_review = "smart" or "cheap", the

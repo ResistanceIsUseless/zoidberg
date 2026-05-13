@@ -81,12 +81,13 @@ func main() {
 			reportFlags := flag.NewFlagSet("report", flag.ExitOnError)
 			reportDB := reportFlags.String("db", "", "SQLite database path (default: zoidberg.db)")
 			reportDir := reportFlags.String("out", ".", "Output directory for the report")
+			reportFormat := reportFlags.String("format", "markdown", "Report format: markdown, html, json, pdf")
 			reportFlags.Parse(os.Args[2:])
 			sessionID := "latest"
 			if reportFlags.NArg() > 0 {
 				sessionID = reportFlags.Arg(0)
 			}
-			if err := runReportGenerator(sessionID, *reportDir, *reportDB); err != nil {
+			if err := runReportGenerator(sessionID, *reportDir, *reportDB, *reportFormat); err != nil {
 				log.Fatalf("Report generation failed: %v", err)
 			}
 			os.Exit(0)
@@ -735,6 +736,24 @@ func main() {
 		sessionID, err = db.CreateSession(target, cfg.Agent.DefaultMode, objective)
 		if err != nil {
 			log.Fatalf("Failed to create session: %v", err)
+		}
+
+		// Warn if this target has been scanned before.
+		if prevScans, psErr := db.GetPreviousScans(target, 5); psErr == nil && len(prevScans) > 1 {
+			// len > 1 because the current session is already in the DB.
+			prior := prevScans[1:] // skip the just-created session
+			totalFindings := 0
+			for _, ps := range prior {
+				totalFindings += ps.Findings
+			}
+			fmt.Printf("\n%s This target has been scanned %d time(s) before (%d findings across prior sessions).\n",
+				ui.WarnStyle.Render("NOTE:"), len(prior), totalFindings)
+			if len(prior) > 0 {
+				last := prior[0]
+				fmt.Printf("  Last scan: %s (%s mode, %d iterations, %d findings, $%.4f)\n",
+					last.CreatedAt, last.Mode, last.Iteration, last.Findings, last.Cost)
+			}
+			fmt.Println()
 		}
 
 		// Only print the header if we didn't already print it during prompt extraction.

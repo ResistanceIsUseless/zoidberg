@@ -276,6 +276,11 @@ type Agent struct {
 	// gap path uses StageTracker-driven coverage instead of entity-count
 	// chains. Set via SetGapHeuristic() after agent creation.
 	gapHeuristic *GapHeuristic
+
+	// lastOutputSummary holds the LLM-compressed digest of the most recent
+	// tool run's output. Injected into the next iteration's RecentRunEntry
+	// so the tool_select prompt shows *what* was found, not just a count.
+	lastOutputSummary string
 }
 
 // NewAgent creates an agent with all dependencies wired.
@@ -548,6 +553,14 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 		agentCtx.MaxIter = maxIter
 		agentCtx.YieldSummary = a.yieldTracker.YieldSummary()
 		agentCtx.WordlistCatalog = buildWordlistCatalog(&a.config.Tools.Wordlists)
+
+		// Inject the compressed output summary from the previous iteration
+		// into the most recent RecentRunEntry so FormatToolSelect shows what
+		// was found, not just a count.
+		if a.lastOutputSummary != "" && len(agentCtx.RecentRuns) > 0 {
+			agentCtx.RecentRuns[len(agentCtx.RecentRuns)-1].Summary = a.lastOutputSummary
+			a.lastOutputSummary = "" // consumed
+		}
 		if isResuming {
 			agentCtx.Resuming = true
 			isResuming = false // only flag the first iteration after resume

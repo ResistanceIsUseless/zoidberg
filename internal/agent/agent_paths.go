@@ -155,6 +155,11 @@ func (a *Agent) runPlanIteration(
 		}
 	}
 
+	// Stash the compressed output summary for the next iteration's context.
+	if iterResult.OutputSummary != "" {
+		a.lastOutputSummary = iterResult.OutputSummary
+	}
+
 	// LLM backoff handling.
 	if action, err := a.handleLLMFailure(ctx, sessionID, session.Iteration, iterResult); action == llmActionAbort {
 		return loopReturn, err
@@ -728,6 +733,11 @@ func (a *Agent) runGapIteration(
 		}
 	} else {
 		iterResult = a.executeIteration(ctx, sessionID, agentCtx, gap)
+	}
+
+	// Stash the compressed output summary for the next iteration's context.
+	if iterResult.OutputSummary != "" {
+		a.lastOutputSummary = iterResult.OutputSummary
 	}
 
 	// ── LLM failure backoff ────────────────────────────────────────

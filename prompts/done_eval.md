@@ -14,3 +14,8 @@ Respond ONLY with valid JSON:
 - A specific untried approach has reasonable probability of new findings
 - Findings so far suggest a promising path not yet explored
 - The mode's success criteria have not been met
+
+## Accuracy — Do NOT over-claim:
+- Filtered/closed ports and timeouts are NOT findings
+- Missing security headers alone are observations, not vulnerabilities
+- Only count findings backed by direct tool output evidence

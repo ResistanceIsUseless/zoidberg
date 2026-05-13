@@ -19,7 +19,7 @@ import (
 //     (exchange-alpha format from the asset graph).
 //  2. Otherwise, fall back to the existing SQLite-based ReportGenerator,
 //     optionally with LLM-powered sections if the router is available.
-func runReportGenerator(sessionID, outputDir, dbPath string) error {
+func runReportGenerator(sessionID, outputDir, dbPath, format string) error {
 	// Open the database.
 	if dbPath == "" {
 		dbPath = "zoidberg.db"
@@ -44,9 +44,12 @@ func runReportGenerator(sessionID, outputDir, dbPath string) error {
 
 	log.Printf("Generating report for session %s", sessionID)
 
+	if format == "" {
+		format = "markdown"
+	}
 	opts := reporting.ReportOptions{
 		OutputDir:    outputDir,
-		Format:       "markdown",
+		Format:       format,
 		IncludeStats: true,
 		IncludeRaw:   false,
 	}

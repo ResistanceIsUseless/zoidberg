@@ -20,6 +20,7 @@ type IterationResult struct {
 	SkipReason     string         // human-readable reason for skip
 	Error          error          // non-nil if a fatal error occurred
 	RawOutput      []byte         // raw tool stdout (for AI review — Change 7)
+	OutputSummary  string         // LLM-compressed digest of tool output for context injection
 }
 
 // executeIteration runs a single tool iteration: select → guardrails → run → parse → store.
@@ -362,6 +363,15 @@ func (a *Agent) executeWithDecision(
 		}
 	}
 
+	// ── 5d. CVE-aware search routing ─────────────────────────────────
+	// Scan findings for CVE identifiers and auto-queue verification
+	// actions (nuclei CVE templates, NVD lookups) for any new CVEs.
+	if len(findings) > 0 {
+		if routed := a.routeCVEs(sessionID, findings, agentCtx.Target); routed > 0 {
+			log.Printf("[cve-routing] %d new CVE(s) detected and queued for verification", routed)
+		}
+	}
+
 	// ── 6. Yield tracking ─────────────────────────────────────────────
 	if inserted == 0 {
 		a.yieldTracker.RecordZeroYield(decision.Tool, gap.GapType)
@@ -399,6 +409,12 @@ func (a *Agent) executeWithDecision(
 			}
 		}
 	}
+
+	// ── 8. Output compression ─────────────────────────────────────────
+	// Summarize the tool output for the next iteration's context window.
+	// This gives the LLM a meaningful digest of what was found instead of
+	// just a findings count, improving tool selection quality.
+	result.OutputSummary = a.compressToolOutput(ctx, decision.Tool, runResult.Stdout, findings)
 
 	// Populate result.
 	result.Inserted = inserted

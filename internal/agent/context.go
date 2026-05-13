@@ -124,6 +124,7 @@ type RecentRunEntry struct {
 	ExitCode   int
 	DurationMs int64
 	Args       string // JSON string of args used (for timeout feedback)
+	Summary    string // LLM-compressed output digest (from compressToolOutput)
 }
 
 // ── Context builder ────────────────────────────────────────────────────────
@@ -630,6 +631,12 @@ func (ac *AgentContext) FormatToolSelect(gap *GapAnalysis, availableTools []tool
 			default:
 				fmt.Fprintf(&highPri, "  %s → %d findings (%s)\n", r.Tool, r.Findings, "ok")
 			}
+		}
+		// Show compressed summary from the most recent successful run.
+		if last := ac.RecentRuns[len(ac.RecentRuns)-1]; last.Summary != "" && last.ExitCode == 0 {
+			highPri.WriteString("\nLast tool output summary:\n")
+			highPri.WriteString(last.Summary)
+			highPri.WriteString("\n")
 		}
 		highPri.WriteString("\n")
 		if hasTimeouts {
