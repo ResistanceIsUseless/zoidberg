@@ -6,6 +6,7 @@
 package channel
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"os"
@@ -293,19 +294,80 @@ func TestTailFindings_HandlesTruncation(t *testing.T) {
 	}
 }
 
+func TestRecordSolverTurnStopsAfterFourStagnantTurns(t *testing.T) {
+	r := newTestRunner(t, t.TempDir())
+	defer close(r.events)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	for turn := 1; turn < solverStagnationTurnLimit; turn++ {
+		r.recordSolverTurn(cancel)
+		if ctx.Err() != nil {
+			t.Fatalf("solver cancelled after %d stagnant turns", turn)
+		}
+	}
+
+	r.recordSolverTurn(cancel)
+	if ctx.Err() == nil {
+		t.Fatal("solver was not cancelled at the stagnation threshold")
+	}
+
+	evs := drainEvents(r.events)
+	if len(evs) != 1 || evs[0].Type != "warning" {
+		t.Fatalf("expected one stagnation warning, got %+v", evs)
+	}
+	warning, ok := evs[0].Data.(agent.EventWarning)
+	if !ok || !strings.Contains(warning.Message, "stagnation") {
+		t.Fatalf("warning = %#v, want stagnation reason", evs[0].Data)
+	}
+}
+
+func TestRecordSolverTurnResetsAfterNewFinding(t *testing.T) {
+	dir := t.TempDir()
+	r := newTestRunner(t, dir)
+	defer close(r.events)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	path := filepath.Join(dir, "findings.jsonl")
+	for turn := 0; turn < solverStagnationTurnLimit-1; turn++ {
+		r.recordSolverTurn(cancel)
+	}
+	if err := os.WriteFile(path, []byte(`{"entity_type":"vulnerability"}`+"\n"), 0o600); err != nil {
+		t.Fatalf("write finding: %v", err)
+	}
+	r.tailFindingsOnce(path)
+	_ = drainEvents(r.events)
+
+	for turn := 0; turn < solverStagnationTurnLimit-1; turn++ {
+		r.recordSolverTurn(cancel)
+		if ctx.Err() != nil {
+			t.Fatalf("solver cancelled after new finding reset at turn %d", turn+1)
+		}
+	}
+	r.recordSolverTurn(cancel)
+	if ctx.Err() != nil {
+		t.Fatal("solver cancelled before four stagnant turns after the finding")
+	}
+	r.recordSolverTurn(cancel)
+	if ctx.Err() == nil {
+		t.Fatal("solver was not cancelled after four new stagnant turns")
+	}
+}
+
 // TestIsLikelyHostname covers the cheap heuristic that decides whether
 // to add a wildcard pattern to the temp scope file. IPs/CIDRs must
 // return false (no wildcard); hostnames must return true.
 func TestIsLikelyHostname(t *testing.T) {
 	cases := map[string]bool{
-		"example.com":      true,
-		"sub.example.com":  true,
-		"api.foo.bar.baz":  true,
-		"127.0.0.1":        false,
-		"10.0.0.1":         false,
-		"192.168.1.0/24":   false,
-		"":                 false,
-		"localhost":        true, // single label with letters — wildcard is harmless
+		"example.com":     true,
+		"sub.example.com": true,
+		"api.foo.bar.baz": true,
+		"127.0.0.1":       false,
+		"10.0.0.1":        false,
+		"192.168.1.0/24":  false,
+		"":                false,
+		"localhost":       true, // single label with letters — wildcard is harmless
 	}
 	for in, want := range cases {
 		if got := isLikelyHostname(in); got != want {
@@ -430,5 +492,122 @@ func TestRingBuffer_NeverShortWrites(t *testing.T) {
 		if n != len(p) {
 			t.Errorf("Write(%q) n=%d, want %d", p, n, len(p))
 		}
+	}
+}
+
+// TestRunPreflight_NoChainsDirReturnsEmpty pins the cold-start
+// behaviour: when the runner has no chains directory configured (e.g.
+// solver invoked without --autotron-chains-dir), runPreflight must log
+// a skip + return "" so the LLM starts without a seeded loot table.
+// Empty path is the contract fieldkit-mcp's SeedLoot treats as a
+// no-op; anything else would either crash or accidentally re-use a
+// stale seed file.
+func TestRunPreflight_NoChainsDirReturnsEmpty(t *testing.T) {
+	r := newTestRunner(t, t.TempDir())
+	// chainsDir defaulted to "" by newTestRunner — explicit for intent.
+	r.chainsDir = ""
+
+	got := r.runPreflight(context.Background())
+	if got != "" {
+		t.Errorf("runPreflight with empty chainsDir = %q, want \"\"", got)
+	}
+	if evs := drainEvents(r.events); len(evs) != 0 {
+		t.Errorf("expected no events when preflight is skipped; got %d", len(evs))
+	}
+}
+
+// TestRunPreflight_MissingChainFileReturnsEmpty covers the case where
+// the chains dir exists but recon-basic.yaml is absent (autotron not
+// checked out, or the chain was renamed). The runner must degrade
+// gracefully: warn + return "". Same no-event contract as the empty
+// chainsDir path because we bail before emitting "preflight running".
+func TestRunPreflight_MissingChainFileReturnsEmpty(t *testing.T) {
+	r := newTestRunner(t, t.TempDir())
+	r.chainsDir = t.TempDir() // exists but no recon-basic.yaml inside
+
+	got := r.runPreflight(context.Background())
+	if got != "" {
+		t.Errorf("runPreflight with missing chain file = %q, want \"\"", got)
+	}
+	if evs := drainEvents(r.events); len(evs) != 0 {
+		t.Errorf("expected no events when chain file is missing; got %d", len(evs))
+	}
+}
+
+// TestRunPreflight_BadChainEmitsStartAndReturnsEmpty covers the
+// failure-after-emit path: a chain file exists (so we pass the
+// os.Stat gate) but parsing/executing it fails. runPreflight must
+// emit the "preflight: running" analysis event (so chat-mode shows
+// progress) before bailing, and still return "" so launcher cold-
+// starts. This is the most common real-world failure mode (binary
+// missing, scope error, malformed YAML), and we don't want
+// half-success to wedge the run.
+func TestRunPreflight_BadChainEmitsStartAndReturnsEmpty(t *testing.T) {
+	chainsDir := t.TempDir()
+	// Write an obviously malformed chain file so autotron's loader
+	// rejects it. We don't care about the exact error — only that
+	// preflight.Run returns one.
+	badChain := filepath.Join(chainsDir, "recon-basic.yaml")
+	if err := os.WriteFile(badChain, []byte("not: [valid: yaml: at all"), 0o644); err != nil {
+		t.Fatalf("seed bad chain: %v", err)
+	}
+	r := newTestRunner(t, t.TempDir())
+	r.chainsDir = chainsDir
+
+	// Short ctx in case the chain somehow loads and tries to run real
+	// network tools; we want this test hermetic + fast.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	got := r.runPreflight(ctx)
+	if got != "" {
+		t.Errorf("runPreflight with bad chain = %q, want \"\"", got)
+	}
+	evs := drainEvents(r.events)
+	if len(evs) == 0 {
+		t.Fatalf("expected at least the start event; got 0")
+	}
+	if evs[0].Type != "analysis" {
+		t.Errorf("first event type = %q, want \"analysis\"", evs[0].Type)
+	}
+	an, ok := evs[0].Data.(agent.EventAnalysis)
+	if !ok {
+		t.Fatalf("first event data = %T, want agent.EventAnalysis", evs[0].Data)
+	}
+	if !strings.Contains(an.Reason, "preflight") {
+		t.Errorf("start event reason = %q, expected to mention \"preflight\"", an.Reason)
+	}
+}
+
+// TestTailFindings_PlaybookSchemaWithoutEntityType reproduces the bug
+// where cbord.com findings were silently dropped: the playbook skill
+// writes JSON like {"severity":"medium","title":"...","target":"..."}
+// without an entity_type field. The old tailer only counted records
+// where entity_type != "" so total stayed 0 and no findings_new event
+// was emitted, which meant no Discord message at all. The fix
+// classifies any record carrying severity or title as a "vuln".
+func TestTailFindings_PlaybookSchemaWithoutEntityType(t *testing.T) {
+	dir := t.TempDir()
+	r := newTestRunner(t, dir)
+	defer close(r.events)
+
+	path := filepath.Join(dir, "findings.jsonl")
+	if err := os.WriteFile(path, []byte(
+		`{"ts":null,"severity":"medium","title":"CORS Wildcard","target":"https://get.cbord.com"}`+"\n"+
+			`{"ts":null,"severity":"low","title":"HSTS Missing","target":"https://x.example"}`+"\n",
+	), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	r.tailFindingsOnce(path)
+	evs := drainEvents(r.events)
+	if len(evs) != 1 {
+		t.Fatalf("want 1 findings_new event, got %d", len(evs))
+	}
+	d := evs[0].Data.(agent.EventFindingsNew)
+	if d.Count != 2 {
+		t.Errorf("count=%d want 2", d.Count)
+	}
+	if d.Types["vuln"] != 2 {
+		t.Errorf("vuln bucket=%d want 2 (full=%v)", d.Types["vuln"], d.Types)
 	}
 }

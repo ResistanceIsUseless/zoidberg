@@ -3,6 +3,7 @@
 package launcher
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/budget"
 )
@@ -41,6 +43,12 @@ type Launcher struct {
 	// Injected as FIELDKIT_AUDIT_DIR env var for fieldkit-mcp.
 	AuditDir string
 
+	// LootSeedPath is an optional pre-flight roster JSONL produced by
+	// internal/preflight. Injected as FIELDKIT_LOOT_SEED so fieldkit-mcp
+	// pre-populates the loot table at startup, before the LLM's first
+	// loot_list call.
+	LootSeedPath string
+
 	// Skills are skill markdown contents to inject as system context.
 	// When using progressive disclosure, this should contain only the
 	// bodies of specifically-requested skills (not all skills).
@@ -53,6 +61,20 @@ type Launcher struct {
 
 	// Budget tracks token/cost/call consumption. Optional.
 	Budget *budget.Tracker
+
+	// BaseURL, when non-empty, is exported as ANTHROPIC_BASE_URL in the
+	// claude subprocess environment. Used to route Claude Code at an
+	// Anthropic-compatible endpoint (Azure AI Foundry, Bedrock proxy,
+	// etc.) instead of the default api.anthropic.com. Pairs with APIKey.
+	BaseURL string
+
+	// APIKey, when non-empty, is exported as ANTHROPIC_API_KEY in the
+	// claude subprocess environment, overriding whatever the parent
+	// shell has set. Use this to scope a Claude Code launch to a
+	// specific key (e.g. an Azure Anthropic resource key) without
+	// mutating the operator's shell. Leave empty to inherit from the
+	// parent environment.
+	APIKey string
 
 	// StreamCallbacks receives parsed stream events. Optional.
 	StreamCallbacks *StreamParser
@@ -81,6 +103,9 @@ func (l *Launcher) Run(ctx context.Context, prompt string) error {
 	}
 	if l.AuditDir != "" {
 		env["FIELDKIT_AUDIT_DIR"] = l.AuditDir
+	}
+	if l.LootSeedPath != "" {
+		env["FIELDKIT_LOOT_SEED"] = l.LootSeedPath
 	}
 
 	cfg := mcpConfig{
@@ -115,15 +140,52 @@ func (l *Launcher) Run(ctx context.Context, prompt string) error {
 	// --output-format=stream-json requires --verbose when combined
 	// with -p (claude refuses otherwise: "When using --print,
 	// --output-format=stream-json requires --verbose").
+	//
+	// --permission-mode bypassPermissions disables claude's interactive
+	// approval prompts for tool calls. Required for headless solver
+	// runs: without it the model has to ask the operator before every
+	// MCP tool, Read, or Bash invocation and the session deadlocks
+	// (no stdin handler). The audit log + scope policy enforce
+	// engagement boundaries; claude's own permission UI is redundant
+	// in this mode.
 	args := []string{
 		"-p", fullPrompt,
 		"--mcp-config", cfgPath,
 		"--output-format", "stream-json",
 		"--verbose",
+		"--permission-mode", "bypassPermissions",
 	}
 
 	cmd := exec.CommandContext(ctx, "claude", args...)
 	cmd.Stderr = l.stderr()
+
+	// Override claude's auth env if the launcher was configured with an
+	// alternate endpoint or key. We must inherit the parent env first
+	// (claude needs PATH, HOME, etc.) and then layer our overrides last
+	// — Go's exec semantics use the last-wins value for duplicate keys
+	// (`os/exec.Cmd.Env` is passed verbatim to execve which takes
+	// last-wins on linux/darwin libc; we rely on that here).
+	if l.BaseURL != "" || l.APIKey != "" {
+		env := os.Environ()
+		if l.BaseURL != "" {
+			env = append(env, "ANTHROPIC_BASE_URL="+l.BaseURL)
+		}
+		if l.APIKey != "" {
+			env = append(env, "ANTHROPIC_API_KEY="+l.APIKey)
+		}
+		cmd.Env = env
+	}
+
+	// Tap claude's stdout for synthetic auth/quota errors. Claude Code
+	// reports these in its stream-json output (NOT stderr) as an
+	// assistant turn with model="<synthetic>" and a top-level
+	// "error":"<code>" field, then exits non-zero. Without this tap
+	// the operator-facing diagnostic only shows "exit status 1" with no
+	// useful text — see the "Invalid API key · Fix external API key"
+	// repro that motivated this code. The tap is a streaming scanner
+	// that holds at most the last error line; we read it from the
+	// diagnostic emitter below.
+	errTap := newSynthErrorTap()
 
 	// On any claude exit failure below we emit a diagnostic block to
 	// the configured stderr writer (= the ring buffer in solver-mode).
@@ -161,6 +223,16 @@ func (l *Launcher) Run(ctx context.Context, prompt string) error {
 		b = fmt.Appendf(b, "  cmd args:      [-p <prompt> --mcp-config %s --output-format stream-json --verbose]\n", cfgPath)
 		b = fmt.Appendf(b, "  skills count:  %d\n", len(l.Skills))
 		b = fmt.Appendf(b, "  auth env:      %v\n", authEnv)
+		if l.BaseURL != "" || l.APIKey != "" {
+			b = fmt.Appendf(b, "  launcher override: base_url=%q api_key=%s\n",
+				l.BaseURL, ternary(l.APIKey != "", "<set>", "<unset>"))
+		}
+		if synth := errTap.last(); synth != "" {
+			// Claude emits its real error (auth, quota, model not
+			// found, …) in stream-json on stdout, not stderr. Without
+			// this line the operator only saw "exit status 1".
+			b = fmt.Appendf(b, "  claude error:  %s\n", synth)
+		}
 		b = fmt.Appendf(b, "  hint:          if stderr above is empty, check ~/.claude/logs/ for the actual error (claude logs there on startup failures)\n")
 		_, _ = l.stderr().Write(b)
 	}
@@ -169,8 +241,8 @@ func (l *Launcher) Run(ctx context.Context, prompt string) error {
 	// through the stream parser while still forwarding to the output writer.
 	if l.Budget != nil || l.StreamCallbacks != nil {
 		pr, pw := io.Pipe()
-		// Tee stdout to both the parser pipe and the configured output writer.
-		cmd.Stdout = io.MultiWriter(l.stdout(), pw)
+		// Tee stdout to: configured output writer, parser pipe, error tap.
+		cmd.Stdout = io.MultiWriter(l.stdout(), pw, errTap)
 
 		parser := l.streamParser()
 
@@ -185,7 +257,7 @@ func (l *Launcher) Run(ctx context.Context, prompt string) error {
 			pw.Close()
 			<-parserDone
 			emitDiagnostic(err)
-			return fmt.Errorf("launcher: claude exited: %w", err)
+			return fmt.Errorf("launcher: claude exited: %w%s", err, errTap.suffix())
 		}
 		pw.Close()
 		if err := <-parserDone; err != nil {
@@ -193,14 +265,137 @@ func (l *Launcher) Run(ctx context.Context, prompt string) error {
 			return fmt.Errorf("launcher: stream parser: %w", err)
 		}
 	} else {
-		cmd.Stdout = l.stdout()
+		cmd.Stdout = io.MultiWriter(l.stdout(), errTap)
 		if err := cmd.Run(); err != nil {
 			emitDiagnostic(err)
-			return fmt.Errorf("launcher: claude exited: %w", err)
+			return fmt.Errorf("launcher: claude exited: %w%s", err, errTap.suffix())
 		}
 	}
 
 	return nil
+}
+
+// ternary is a tiny string-only conditional helper.
+func ternary(cond bool, a, b string) string {
+	if cond {
+		return a
+	}
+	return b
+}
+
+// synthErrorTap is an io.Writer that scans claude's stream-json stdout
+// for synthetic auth/quota errors (model="<synthetic>" + top-level
+// "error" field) and remembers the most recent human-readable text.
+// Thread-safe; safe to compose with io.MultiWriter.
+type synthErrorTap struct {
+	mu      sync.Mutex
+	pending []byte // current incomplete line
+	latest  string // last detected error text
+}
+
+func newSynthErrorTap() *synthErrorTap { return &synthErrorTap{} }
+
+func (t *synthErrorTap) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.pending = append(t.pending, p...)
+	for {
+		i := bytes.IndexByte(t.pending, '\n')
+		if i < 0 {
+			break
+		}
+		line := t.pending[:i]
+		t.pending = t.pending[i+1:]
+		t.scanLine(line)
+	}
+	// Cap pending buffer at 1 MiB to bound memory if claude streams a
+	// massive line without newlines (shouldn't happen with stream-json
+	// but defensive).
+	if len(t.pending) > 1<<20 {
+		t.pending = t.pending[len(t.pending)-(1<<20):]
+	}
+	return len(p), nil
+}
+
+// scanLine inspects one stream-json line for the synthetic-error
+// signature and updates `latest` when found.
+func (t *synthErrorTap) scanLine(line []byte) {
+	if len(line) == 0 || line[0] != '{' {
+		return
+	}
+	// Cheap pre-filter: avoid JSON parse cost on lines that can't match.
+	hasSynth := bytes.Contains(line, []byte(`"<synthetic>"`))
+	hasErr := bytes.Contains(line, []byte(`"is_error":true`)) ||
+		bytes.Contains(line, []byte(`"error":"`))
+	if !hasSynth && !hasErr {
+		return
+	}
+	var ev struct {
+		Type    string `json:"type"`
+		Error   string `json:"error,omitempty"`
+		IsError bool   `json:"is_error,omitempty"`
+		Result  string `json:"result,omitempty"`
+		Message *struct {
+			Model   string `json:"model"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"message,omitempty"`
+	}
+	if err := json.Unmarshal(line, &ev); err != nil {
+		return
+	}
+	switch ev.Type {
+	case "assistant":
+		if ev.Message == nil || ev.Message.Model != "<synthetic>" {
+			return
+		}
+		var text string
+		for _, b := range ev.Message.Content {
+			if b.Type == "text" && b.Text != "" {
+				text = b.Text
+				break
+			}
+		}
+		if text == "" {
+			text = ev.Error
+		}
+		if text != "" {
+			t.latest = text
+			if ev.Error != "" && ev.Error != text {
+				t.latest = ev.Error + ": " + text
+			}
+		}
+	case "result":
+		if ev.IsError && ev.Result != "" {
+			// Don't overwrite a more-specific assistant-turn error
+			// already captured for the same session.
+			if t.latest == "" {
+				t.latest = ev.Result
+			}
+		}
+	}
+}
+
+// last returns the most recent synthetic error text, or "" if none seen.
+func (t *synthErrorTap) last() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.latest
+}
+
+// suffix returns a `" (claude: <text>)"` fragment suitable for appending
+// to error wrappers, or "" if no synthetic error was captured. Used by
+// Run() so the top-level error string carries the real reason — not
+// just "exit status 1" — even when callers don't read the diagnostic
+// block on stderr.
+func (t *synthErrorTap) suffix() string {
+	s := t.last()
+	if s == "" {
+		return ""
+	}
+	return " (claude: " + s + ")"
 }
 
 // streamParser returns a StreamParser wired to the budget tracker and any user callbacks.

@@ -397,14 +397,16 @@ func (sa *SubAgent) Run() error {
 		if decision.Args == nil {
 			decision.Args = make(map[string]string)
 		}
+		scopeTarget := sa.target
+		if scopeTarget == "" {
+			session, _ := sa.coordinator.store.GetSession(sa.sessionID)
+			if session != nil {
+				scopeTarget = session.Target
+			}
+		}
 		if _, ok := decision.Args["target"]; !ok {
-			if sa.target != "" {
-				decision.Args["target"] = sa.target
-			} else {
-				session, _ := sa.coordinator.store.GetSession(sa.sessionID)
-				if session != nil {
-					decision.Args["target"] = session.Target
-				}
+			if scopeTarget != "" {
+				decision.Args["target"] = scopeTarget
 			}
 		}
 
@@ -421,6 +423,17 @@ func (sa *SubAgent) Run() error {
 				})
 				continue
 			}
+		}
+
+		if reason := subdomainEnumeratorTargetError(scopeTarget, decision.Args["target"], manifest); reason != "" {
+			sa.failTracker.RecordFailure(decision.Tool, "subdomain_target_blocked")
+			sa.memory.ToolHistory = append(sa.memory.ToolHistory, ToolHistoryEntry{
+				Turn:  sa.turnCount,
+				Tool:  decision.Tool,
+				Args:  fmt.Sprintf("%v", decision.Args),
+				Error: reason,
+			})
+			continue
 		}
 
 		// Prefer hostnames over bare IPs for web tools (virtual hosting/SNI).
@@ -445,6 +458,19 @@ func (sa *SubAgent) Run() error {
 						sa.id, target, hostnames[0], decision.Tool)
 					decision.Args["target"] = hostnames[0]
 				}
+			}
+		}
+
+		if target := decision.Args["target"]; target != "" {
+			if valErr := tools.ValidateToolInput(manifest, target); valErr != nil {
+				sa.failTracker.RecordFailure(decision.Tool, "input_type_mismatch")
+				sa.memory.ToolHistory = append(sa.memory.ToolHistory, ToolHistoryEntry{
+					Turn:  sa.turnCount,
+					Tool:  decision.Tool,
+					Args:  fmt.Sprintf("%v", decision.Args),
+					Error: fmt.Sprintf("input validation: %v", valErr),
+				})
+				continue
 			}
 		}
 

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/budget"
@@ -35,6 +36,11 @@ type Config struct {
 	// AuditDir for audit logging (optional).
 	AuditDir string
 
+	// LootSeedPath is the pre-flight roster JSONL forwarded to
+	// fieldkit-mcp via FIELDKIT_LOOT_SEED. Optional; empty disables
+	// pre-seeded loot.
+	LootSeedPath string
+
 	// ChainsDir is the directory containing validator chains.
 	// When set, the solver auto-validates findings after completion.
 	ChainsDir string
@@ -58,30 +64,50 @@ type Config struct {
 	Stdout io.Writer
 	Stderr io.Writer
 
+	// ClaudeBaseURL, when non-empty, is exported as ANTHROPIC_BASE_URL in
+	// the claude subprocess environment so Claude Code targets an
+	// Anthropic-compatible endpoint (Azure AI Foundry, Bedrock proxy, …)
+	// instead of api.anthropic.com. Pairs with ClaudeAPIKey. Sourced
+	// from config.yaml `solver.claude.base_url`.
+	ClaudeBaseURL string
+
+	// ClaudeAPIKey, when non-empty, overrides ANTHROPIC_API_KEY for the
+	// claude subprocess only. Lets a deployment scope Claude Code at a
+	// specific key (e.g. the Azure resource key) without mutating the
+	// operator's shell. Resolved upstream from
+	// config.yaml `solver.claude.api_key_env` (env-var indirection so
+	// secrets stay out of the YAML).
+	ClaudeAPIKey string
+
 	// Logger (optional, defaults to slog.Default).
 	Logger *slog.Logger
 }
 
 // Result captures the outcome of a solver session.
 type Result struct {
-	Goal              string
-	Target            string
-	Completed         bool
-	Summary           string
-	TokensUsed        int
-	CostUSD           float64
-	ToolCalls         int
-	Elapsed           time.Duration
-	BudgetStatus      budget.Status
-	ValidatorResults  []ValidatorResult // populated if validator hook ran
+	Goal             string
+	Target           string
+	Completed        bool
+	Summary          string
+	TokensUsed       int
+	CostUSD          float64
+	ToolCalls        int
+	Elapsed          time.Duration
+	BudgetStatus     budget.Status
+	ValidatorResults []ValidatorResult // populated if validator hook ran
 }
 
-// Run executes a supervised solver session. It:
-// 1. Builds a goal-directed prompt with scope and skills
-// 2. Launches Claude Code with budget tracking
-// 3. Monitors budget, cancels on exceeded
-// 4. Returns results with goal completion assessment
+// Run executes a supervised solver session with automatic context compression
+// and restart limits.
 func Run(ctx context.Context, cfg Config) (Result, error) {
+	return RunWithRestart(ctx, cfg, RestartConfig{
+		MaxTurnsPerSession:     15,
+		MaxTokensBeforeRestart: 100_000,
+	})
+}
+
+// runSingleSession executes one Claude Code session without restart handling.
+func runSingleSession(ctx context.Context, cfg Config) (Result, error) {
 	log := cfg.Logger
 	if log == nil {
 		log = slog.Default()
@@ -97,6 +123,11 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	}
 	if cfg.Target == "" {
 		return result, fmt.Errorf("solver: target is required")
+	}
+
+	goalSkills, err := loadRequiredGoalSkills(cfg.Skills)
+	if err != nil {
+		return result, err
 	}
 
 	// Initialize budget tracker.
@@ -122,7 +153,7 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	skillsIndex := skills.SkillsIndex(cfg.Skills)
 
 	// Build goal-directed prompt.
-	prompt := buildGoalPrompt(cfg.Goal, cfg.Target)
+	prompt := buildGoalPrompt(cfg.Goal, cfg.Target, goalSkills)
 
 	// Choose stdout/stderr — chat-mode passes io.Discard or a log writer
 	// to keep Claude Code's subprocess output off the bot's terminal.
@@ -142,8 +173,11 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 		FieldkitBin:     cfg.FieldkitBin,
 		ScopePath:       cfg.ScopePath,
 		AuditDir:        cfg.AuditDir,
+		LootSeedPath:    cfg.LootSeedPath,
 		SkillsIndex:     skillsIndex,
 		Budget:          tracker,
+		BaseURL:         cfg.ClaudeBaseURL,
+		APIKey:          cfg.ClaudeAPIKey,
 		StreamCallbacks: cfg.StreamCallbacks,
 		Stdout:          stdout,
 		Stderr:          stderr,
@@ -181,15 +215,19 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	result.Summary = "Session completed within budget"
 
 	// Run validator hook if chains dir and findings are available.
-	if cfg.ChainsDir != "" && len(cfg.Findings) > 0 {
-		log.Info("running validator hook", "findings", len(cfg.Findings), "chains_dir", cfg.ChainsDir)
+	findings := cfg.Findings
+	if cfg.ChainsDir != "" && len(findings) == 0 {
+		findings = loadValidationFindings(cfg, log)
+	}
+	if cfg.ChainsDir != "" && len(findings) > 0 {
+		log.Info("running validator hook", "findings", len(findings), "chains_dir", cfg.ChainsDir)
 		vh := &ValidatorHook{
 			ChainsDir: cfg.ChainsDir,
 			ScopePath: cfg.ScopePath,
 			Logger:    log,
 		}
 		// Use parent context (not solverCtx) since Claude Code is done.
-		result.ValidatorResults = vh.Validate(ctx, cfg.Findings, cfg.Target)
+		result.ValidatorResults = vh.Validate(ctx, findings, cfg.Target)
 
 		confirmed := 0
 		for _, vr := range result.ValidatorResults {
@@ -213,21 +251,54 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	return result, nil
 }
 
-func buildGoalPrompt(goal, target string) string {
+func loadRequiredGoalSkills(skillSet []skills.Skill) (string, error) {
+	required := []string{
+		"pentest-investigation-playbook",
+		"scope-validate-before-action",
+	}
+	sections := make([]string, 0, len(required))
+	for _, name := range required {
+		skill := skills.FindSkill(skillSet, name)
+		if skill == nil {
+			return "", fmt.Errorf("solver: required skill %q is not available", name)
+		}
+		if err := skill.LoadBody(); err != nil {
+			return "", fmt.Errorf("solver: load required skill %q: %w", name, err)
+		}
+		if strings.TrimSpace(skill.Content) == "" {
+			return "", fmt.Errorf("solver: required skill %q has an empty body", name)
+		}
+		sections = append(sections, fmt.Sprintf("### %s\n\n%s", name, skill.Content))
+	}
+	return strings.Join(sections, "\n\n"), nil
+}
+
+func buildGoalPrompt(goal, target, skillBodies string) string {
 	return fmt.Sprintf(`You are operating in GOAL mode. Your objective:
 
 **Goal:** %s
 **Target:** %s
 
-Instructions:
-1. Investigate the target methodically toward the stated goal.
-2. Use available tools (fieldkit-mcp) to gather information.
-3. Stay within the engagement scope — all targets must be validated.
-4. Document findings clearly as you go.
-5. When you believe the goal is achieved or cannot be achieved with available information, state your conclusion.
+## Standing investigation skills
 
-Begin investigation.`, goal, target)
+Apply the following skill guidance throughout the session:
+
+%s
+
+## Required investigation discipline
+
+%s
+
+Begin investigation.`, goal, target, skillBodies, goalLoopDiscipline)
 }
+
+const goalLoopDiscipline = `- Treat the stated goal and its explicit success criteria as the done condition. Verify the evidence before claiming success; if the goal cannot be completed, stop and explain the blocker.
+- Do not repeat the same tool with the same target and arguments when it produced no new information. Track unproductive actions and choose a different approach.
+- Check $AUDIT_DIR/findings.jsonl after each investigation turn. If four consecutive turns append no new finding, stop and summarize the work instead of continuing until the budget is exhausted.
+- For a hostname target, perform DNS enumeration before any other network action. Do not start HTTP or port scanning until the DNS step is complete.
+- Never rewrite the user's target: do not replace a subdomain with its parent or a hostname with a resolved IP. If a tool cannot accept the target as provided, skip it or choose a compatible tool.
+- Web/HTTP tools must use DNS hostnames, never bare IPs. Never use curl against a bare IP; preserve the hostname for Host and SNI routing.
+- Validate every target against the engagement scope before using a tool. For IP or repository targets, skip the hostname-specific DNS workflow.`
 
 // WriteResultMarkdown writes a solver result to a markdown file in the given directory.
 func WriteResultMarkdown(dir string, r Result) error {

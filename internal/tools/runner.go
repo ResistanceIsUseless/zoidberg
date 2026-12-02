@@ -198,7 +198,8 @@ func resolvePreset(manifest *ToolManifest, args map[string]string) {
 			"aggressive": {"full"},
 			"bounty":     {"standard", "quick"},
 			"normal":     {"standard", "quick"},
-			"pentest":    {"standard", "full"},
+			"pentest":      {"standard", "full"},
+			"pentest-deep": {"full", "standard"},
 		}
 		if candidates, ok := synonyms[strings.ToLower(presetName)]; ok {
 			for _, candidate := range candidates {

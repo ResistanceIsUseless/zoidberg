@@ -164,6 +164,15 @@ func (a *Agent) executeWithDecision(
 		decision.Args["target"] = agentCtx.Target
 	}
 
+	if reason := subdomainEnumeratorTargetError(agentCtx.Target, decision.Args["target"], manifest); reason != "" {
+		a.emit("error", EventError{Tool: decision.Tool, Message: reason})
+		a.failTracker.RecordFailure(decision.Tool, "subdomain_target_blocked")
+		a.recordBadDecision(sessionID, decision, reason)
+		result.Skipped = true
+		result.SkipReason = reason
+		return result
+	}
+
 	// Smart target resolution (IP/endpoint substitution from findings).
 	a.resolveTargetForTool(sessionID, manifest, decision.Args)
 
@@ -320,6 +329,11 @@ func (a *Agent) executeWithDecision(
 			}
 		}
 	}
+
+	// ── 5a1. Adversarial validation (Cloudflare VVS pattern) ─────────
+	// Filters high/critical findings through an independent LLM (validate
+	// tier, different provider) to reject false positives before storage.
+	findings = a.adversarialValidate(ctx, findings, decision.Tool, runResult.Stdout)
 
 	// ── 5. Graph emission (tool-specific emitter) ───────────────────
 	// If a tool-specific emitter exists, emit raw output directly to the

@@ -2194,7 +2194,7 @@ func (rg *ReportGenerator) renderMarkdown(data *ReportData, opts ReportOptions) 
 
 	// Title — mode-aware.
 	switch data.Session.Mode {
-	case "pentest":
+	case "pentest", "pentest-deep":
 		sb.WriteString("# Penetration Test Report\n\n")
 	case "bounty":
 		sb.WriteString("# Bug Bounty Assessment Report\n\n")

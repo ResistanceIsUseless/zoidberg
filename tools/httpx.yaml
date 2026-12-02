@@ -12,7 +12,6 @@ timeout_tips:
 requires:
   - domain
   - endpoint
-  - ip
 
 produces:
   - endpoint

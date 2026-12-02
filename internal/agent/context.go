@@ -421,7 +421,7 @@ QUICK MODE RULES:
 func portScanStrategy(mode string, entityCounts map[string]int) string {
 	// Only relevant for modes where port scanning matters.
 	switch mode {
-	case "pentest", "recon", "bounty":
+	case "pentest", "pentest-deep", "recon", "bounty":
 		// Continue — these modes benefit from port scanning strategy.
 	default:
 		return ""

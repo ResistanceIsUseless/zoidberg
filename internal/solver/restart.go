@@ -8,6 +8,7 @@ import (
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/budget"
 	"github.com/ResistanceIsUseless/zoidberg/internal/launcher"
+	"github.com/ResistanceIsUseless/zoidberg/internal/skills"
 )
 
 // RestartConfig controls when and how the solver restarts Claude Code sessions.
@@ -16,26 +17,28 @@ type RestartConfig struct {
 	// 0 = no restart (default for simple sessions).
 	MaxTurnsPerSession int
 
-	// MaxTokensBeforeRestart triggers restart when cumulative tokens reach this.
-	// This prevents context window exhaustion.
+	// MaxTokensBeforeRestart limits tokens used within one session before
+	// compressing and restarting. This prevents context window exhaustion.
 	MaxTokensBeforeRestart int
 }
 
 // SessionState tracks the current solver session for restart decisions.
 type SessionState struct {
-	Iteration     int
-	TurnCount     int
-	TokensUsed    int
-	Findings      []Finding
+	Iteration       int
+	TurnCount       int
+	TokensUsed      int
+	SessionTurns    int
+	SessionTokens   int
+	Findings        []Finding
 	ConversationLog []string // summary of key events/findings per turn
 }
 
 // ShouldRestart returns true if the session should be compressed and restarted.
 func (rc RestartConfig) ShouldRestart(state SessionState) bool {
-	if rc.MaxTurnsPerSession > 0 && state.TurnCount >= rc.MaxTurnsPerSession {
+	if rc.MaxTurnsPerSession > 0 && state.SessionTurns >= rc.MaxTurnsPerSession {
 		return true
 	}
-	if rc.MaxTokensBeforeRestart > 0 && state.TokensUsed >= rc.MaxTokensBeforeRestart {
+	if rc.MaxTokensBeforeRestart > 0 && state.SessionTokens >= rc.MaxTokensBeforeRestart {
 		return true
 	}
 	return false
@@ -52,7 +55,18 @@ func RunWithRestart(ctx context.Context, cfg Config, restartCfg RestartConfig) (
 
 	if restartCfg.MaxTurnsPerSession == 0 && restartCfg.MaxTokensBeforeRestart == 0 {
 		// No restart configured — run single session.
-		return Run(ctx, cfg)
+		return runSingleSession(ctx, cfg)
+	}
+	if cfg.Goal == "" {
+		return Result{Goal: cfg.Goal, Target: cfg.Target}, fmt.Errorf("solver: goal is required")
+	}
+	if cfg.Target == "" {
+		return Result{Goal: cfg.Goal, Target: cfg.Target}, fmt.Errorf("solver: target is required")
+	}
+
+	goalSkills, err := loadRequiredGoalSkills(cfg.Skills)
+	if err != nil {
+		return Result{Goal: cfg.Goal, Target: cfg.Target}, err
 	}
 
 	// Track state across restart iterations.
@@ -62,6 +76,15 @@ func RunWithRestart(ctx context.Context, cfg Config, restartCfg RestartConfig) (
 	var allResults []Result
 
 	tracker := budget.NewTracker(cfg.BudgetLimit)
+	var cancelSession context.CancelFunc
+	tracker.OnStatusChange(func(_, new budget.Status) {
+		if new == budget.Exceeded {
+			log.Warn("budget exceeded — cancelling solver session")
+			if cancelSession != nil {
+				cancelSession()
+			}
+		}
+	})
 	maxIterations := 10 // safety cap on restarts
 
 	for i := 0; i < maxIterations; i++ {
@@ -70,9 +93,9 @@ func RunWithRestart(ctx context.Context, cfg Config, restartCfg RestartConfig) (
 		// Build prompt with compressed context from prior iterations.
 		var prompt string
 		if i == 0 {
-			prompt = buildGoalPrompt(cfg.Goal, cfg.Target)
+			prompt = buildGoalPrompt(cfg.Goal, cfg.Target, goalSkills)
 		} else {
-			prompt = buildRestartPrompt(cfg.Goal, cfg.Target, state)
+			prompt = buildRestartPrompt(cfg.Goal, cfg.Target, state, goalSkills)
 		}
 
 		// Check remaining budget.
@@ -87,40 +110,75 @@ func RunWithRestart(ctx context.Context, cfg Config, restartCfg RestartConfig) (
 			"prior_tokens", state.TokensUsed,
 		)
 
-		// Build skill contents.
-		var skillContents []string
-		for _, s := range cfg.Skills {
-			skillContents = append(skillContents, s.Content)
-		}
-
 		// Track turns in this session via stream callbacks.
 		sessionTurns := 0
 		sessionTokens := 0
-
-		l := &launcher.Launcher{
-			FieldkitBin: cfg.FieldkitBin,
-			ScopePath:   cfg.ScopePath,
-			AuditDir:    cfg.AuditDir,
-			Skills:      skillContents,
-			Budget:      tracker,
-			StreamCallbacks: &launcher.StreamParser{
-				OnTurn: func(t launcher.Turn) {
-					sessionTurns++
-					summary := summarizeTurn(t)
-					if summary != "" {
-						state.ConversationLog = append(state.ConversationLog, summary)
-					}
-				},
-				OnCost: func(cu launcher.CostUpdate) {
-					sessionTokens += cu.InputTokens + cu.OutputTokens
-				},
+		sessionState := func() SessionState {
+			return SessionState{SessionTurns: sessionTurns, SessionTokens: sessionTokens}
+		}
+		sessionCtx, cancel := context.WithCancel(ctx)
+		cancelSession = cancel
+		var userCallbacks *launcher.StreamParser
+		if cfg.StreamCallbacks != nil {
+			userCallbacks = cfg.StreamCallbacks
+		}
+		callbacks := &launcher.StreamParser{
+			OnTurn: func(t launcher.Turn) {
+				sessionTurns++
+				summary := summarizeTurn(t)
+				if summary != "" {
+					state.ConversationLog = append(state.ConversationLog, summary)
+				}
+				if userCallbacks != nil && userCallbacks.OnTurn != nil {
+					userCallbacks.OnTurn(t)
+				}
+				if restartCfg.ShouldRestart(sessionState()) {
+					cancel()
+				}
+			},
+			OnCost: func(cu launcher.CostUpdate) {
+				sessionTokens += cu.InputTokens + cu.OutputTokens
+				if userCallbacks != nil && userCallbacks.OnCost != nil {
+					userCallbacks.OnCost(cu)
+				}
+				if restartCfg.ShouldRestart(sessionState()) {
+					cancel()
+				}
 			},
 		}
+		if userCallbacks != nil {
+			callbacks.OnToolCall = userCallbacks.OnToolCall
+			callbacks.OnResult = userCallbacks.OnResult
+		}
 
-		runErr := l.Run(ctx, prompt)
+		l := &launcher.Launcher{
+			FieldkitBin:     cfg.FieldkitBin,
+			ScopePath:       cfg.ScopePath,
+			AuditDir:        cfg.AuditDir,
+			LootSeedPath:    cfg.LootSeedPath,
+			SkillsIndex:     skills.SkillsIndex(cfg.Skills),
+			Budget:          tracker,
+			BaseURL:         cfg.ClaudeBaseURL,
+			APIKey:          cfg.ClaudeAPIKey,
+			StreamCallbacks: callbacks,
+			Stdout:          cfg.Stdout,
+			Stderr:          cfg.Stderr,
+		}
+
+		runErr := l.Run(sessionCtx, prompt)
+		cancel()
+		cancelSession = nil
 
 		state.TurnCount += sessionTurns
 		state.TokensUsed += sessionTokens
+		if cfg.AuditDir != "" {
+			auditFindings, err := readAuditFindings(cfg.AuditDir, log)
+			if err != nil {
+				log.Warn("failed to read solver findings after session", "error", err)
+			}
+			state.Findings = mergeFindings(state.Findings, auditFindings)
+		}
+		restart := restartCfg.ShouldRestart(sessionState())
 
 		// Capture partial result.
 		tokens, usd, toolCalls, elapsed := tracker.Snapshot()
@@ -145,25 +203,43 @@ func RunWithRestart(ctx context.Context, cfg Config, restartCfg RestartConfig) (
 				allResults = append(allResults, partialResult)
 				break
 			}
+			if restart {
+				partialResult.Summary = "Session context limit reached; restarting with compressed history"
+				allResults = append(allResults, partialResult)
+				log.Info("restarting solver session",
+					"iteration", i+1,
+					"turns_so_far", state.TurnCount,
+					"tokens_so_far", state.TokensUsed,
+				)
+				continue
+			}
 			partialResult.Summary = fmt.Sprintf("Session error: %v", runErr)
 			allResults = append(allResults, partialResult)
 			break
 		}
 
-		partialResult.Completed = true
-		allResults = append(allResults, partialResult)
-
-		// Check if we should restart.
-		if !restartCfg.ShouldRestart(state) {
-			log.Info("session completed without needing restart")
+		if tracker.Check() == budget.Exceeded {
+			partialResult.Summary = "Session terminated: budget exceeded"
+			allResults = append(allResults, partialResult)
 			break
 		}
 
-		log.Info("restarting solver session",
-			"iteration", i+1,
-			"turns_so_far", state.TurnCount,
-			"tokens_so_far", state.TokensUsed,
-		)
+		if restart {
+			partialResult.Summary = "Session context limit reached; restarting with compressed history"
+			allResults = append(allResults, partialResult)
+			log.Info("restarting solver session",
+				"iteration", i+1,
+				"turns_so_far", state.TurnCount,
+				"tokens_so_far", state.TokensUsed,
+			)
+			continue
+		}
+
+		partialResult.Completed = true
+		allResults = append(allResults, partialResult)
+
+		log.Info("session completed without needing restart")
+		break
 	}
 
 	// Merge results.
@@ -172,9 +248,12 @@ func RunWithRestart(ctx context.Context, cfg Config, restartCfg RestartConfig) (
 	}
 
 	final := allResults[len(allResults)-1]
-	final.Summary = fmt.Sprintf("Completed after %d session(s): %s", len(allResults), final.Summary)
+	final.Summary = fmt.Sprintf("Ran %d session(s): %s", len(allResults), final.Summary)
 
 	// Run validator hook on accumulated findings.
+	if cfg.ChainsDir != "" && len(state.Findings) == 0 {
+		state.Findings = loadValidationFindings(cfg, log)
+	}
 	if cfg.ChainsDir != "" && len(state.Findings) > 0 {
 		vh := &ValidatorHook{
 			ChainsDir: cfg.ChainsDir,
@@ -188,7 +267,7 @@ func RunWithRestart(ctx context.Context, cfg Config, restartCfg RestartConfig) (
 }
 
 // buildRestartPrompt creates a continuation prompt with compressed context.
-func buildRestartPrompt(goal, target string, state SessionState) string {
+func buildRestartPrompt(goal, target string, state SessionState, skillBodies string) string {
 	var b strings.Builder
 
 	fmt.Fprintf(&b, `You are continuing a GOAL mode investigation. This is session restart #%d.
@@ -219,6 +298,13 @@ The previous session(s) covered %d turns and used %d tokens.
 			fmt.Fprintf(&b, "- [%s] %s param=%s\n", f.Class, f.URL, f.Param)
 		}
 	}
+
+	b.WriteString("\n## Standing investigation skills\n\n")
+	b.WriteString("Apply the following skill guidance throughout the session:\n\n")
+	b.WriteString(skillBodies)
+	b.WriteString("\n\n## Required investigation discipline\n\n")
+	b.WriteString(goalLoopDiscipline)
+	b.WriteString("\n")
 
 	b.WriteString(`
 ## Instructions

@@ -1,7 +1,6 @@
 package channel
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -28,6 +27,17 @@ type ChainSummary struct {
 	StepCount      int
 	ScopeRequired  bool
 	ActiveRequired bool
+	// Inputs is the chain's declared `inputs:` map (key → human
+	// description) copied verbatim from the YAML. Empty/nil when the
+	// chain takes no named parameters. Chat-mode's pending-chain
+	// collector walks this to prompt the operator for each missing
+	// key and to validate that all required keys are supplied before
+	// dispatching the run.
+	Inputs map[string]string
+	// RequiresInputs is a precomputed `len(Inputs) > 0` so callers
+	// don't have to import the map type just to gate on presence.
+	// Stays in sync because the catalog is rebuilt on SetChainsDir.
+	RequiresInputs bool
 }
 
 // loadChainCatalog walks dir for *.yaml chain files and returns one
@@ -61,6 +71,8 @@ func loadChainCatalog(dir string) []ChainSummary {
 			StepCount:      len(ch.Steps),
 			ScopeRequired:  ch.ScopeRequired,
 			ActiveRequired: ch.ActiveRequired,
+			Inputs:         ch.Inputs,
+			RequiresInputs: len(ch.Inputs) > 0,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -84,6 +96,22 @@ func (sr *SessionRouter) chainsBlock() string {
 		desc := c.Description
 		if desc == "" {
 			desc = "(no description)"
+		}
+		// Mark input-collecting chains explicitly so the classifier
+		// knows the dispatch is a two-step flow (prompt → reply),
+		// not a one-shot. The gateway's pending-chain collector
+		// handles the second leg; the classifier just needs to
+		// route the initial "run X" message to type=chain so we
+		// reach handleChain in the first place.
+		if c.RequiresInputs {
+			keys := make([]string, 0, len(c.Inputs))
+			for k := range c.Inputs {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			fmt.Fprintf(&b, "- %s — %s (%d steps; prompts for inputs: %s)\n",
+				c.Name, desc, c.StepCount, strings.Join(keys, ", "))
+			continue
 		}
 		fmt.Fprintf(&b, "- %s — %s (%d steps)\n", c.Name, desc, c.StepCount)
 	}
@@ -131,15 +159,42 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 				intent.ChainName, sr.chainNamesList()),
 		})
 	}
+	// Chains that declare an `inputs:` map need named parameters
+	// (URLs, tokens, etc.) at runtime. The classifier never fills
+	// intent.Inputs (that field is reserved for the gateway-internal
+	// collection flow), so on a fresh "run technique-jwt on host"
+	// message Inputs is nil. We branch into the pending-chain
+	// collector which prompts the operator for each missing key and
+	// re-enters handleChain (with intent.Inputs populated) once
+	// every required value has been supplied. If Inputs is already
+	// populated we fall through to the normal dispatch path —
+	// runner.Run consumes them via text/template `.Inputs.foo`.
+	if summary.RequiresInputs && len(intent.Inputs) == 0 {
+		// Target must be valid before we open a collection so the
+		// pending prompt can quote the host back at the operator
+		// and so we don't accumulate state for unscannable inputs.
+		target := sr.resolveTarget(ch.Name(), msg.ConversationID, intent.Target)
+		sanitized, err := ValidateTarget(target)
+		if err != nil {
+			return ch.Send(ctx, OutboundMessage{
+				ConversationID: msg.ConversationID,
+				Text:           fmt.Sprintf("Invalid target: %s%s", err, sr.targetHint(ch.Name(), msg.ConversationID, intent.Target)),
+			})
+		}
+		sr.rememberTarget(ch.Name(), msg.ConversationID, sanitized)
+		return sr.startPendingChain(ctx, ch, msg, summary, sanitized)
+	}
 
 	// 2. Validate target (chains always need one; ValidateTarget enforces scope/sanitization rules)
-	sanitized, err := ValidateTarget(intent.Target)
+	target := sr.resolveTarget(ch.Name(), msg.ConversationID, intent.Target)
+	sanitized, err := ValidateTarget(target)
 	if err != nil {
 		return ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
-			Text:           fmt.Sprintf("Invalid target: %s", err),
+			Text:           fmt.Sprintf("Invalid target: %s%s", err, sr.targetHint(ch.Name(), msg.ConversationID, intent.Target)),
 		})
 	}
+	sr.rememberTarget(ch.Name(), msg.ConversationID, sanitized)
 
 	// 3. Concurrency / dedup. Single Lock covering existence check +
 	// platform cap + slot reservation prevents the TOCTOU race that
@@ -318,7 +373,7 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 			}
 		}
 
-		result, runErr := runner.RunSimple(runCtx, chain, sanitized)
+		result, runErr := runner.Run(runCtx, chain, sanitized, intent.Inputs)
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
 			_ = ch.Send(context.Background(), OutboundMessage{
 				ConversationID: msg.ConversationID,
@@ -354,19 +409,14 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 
 		switch {
 		case summaryErr != nil:
-			log.Printf("[chain] llm summary failed, falling back to raw markdown: %v", summaryErr)
+			log.Printf("[chain] llm summary failed, falling back to compact summary: %v", summaryErr)
 			fallthrough
 		case summary == "":
-			var buf bytes.Buffer
-			if err := autotron.FormatMarkdown(&buf, result); err != nil {
-				_ = ch.Send(context.Background(), OutboundMessage{
-					ConversationID: msg.ConversationID,
-					Text:           fmt.Sprintf("Chain finished but rendering failed: %v", err),
-					InThread:       true,
-				})
-				return
-			}
-			body = header + buf.String()
+			// Deterministic compact summary — never dumps raw step
+			// stdout into chat. Full transcripts live in the audit
+			// log; chat gets counts + samples + status buckets.
+			body = header + compactChainSummary(result) +
+				"\n\n_Raw step output in `~/.zoidberg/audit/`._"
 		default:
 			// Footer points the operator to where raw output lives.
 			// Audit log path matches the al.NewLogger directory above;
@@ -387,9 +437,11 @@ func (sr *SessionRouter) handleChain(ctx context.Context, ch Channel, msg Inboun
 	return nil
 }
 
-// chainNamesList returns a comma-separated list of chain names for
-// "did you mean" hints. Returns "(none configured)" when the catalog is
-// empty so the user knows to set --chains-dir.
+// chainNamesList returns a comma-separated list of every chain name in
+// the catalog for "did you mean" hints. Input-collecting chains are
+// included now that the pending-chain flow makes them reachable from
+// chat. Returns "(none configured)" when the catalog is empty so the
+// user knows to set --chains-dir.
 func (sr *SessionRouter) chainNamesList() string {
 	sr.mu.RLock()
 	chains := sr.chainCatalog
@@ -397,9 +449,9 @@ func (sr *SessionRouter) chainNamesList() string {
 	if len(chains) == 0 {
 		return "(none configured — start zoidberg with --chains-dir)"
 	}
-	names := make([]string, len(chains))
-	for i, c := range chains {
-		names[i] = "`" + c.Name + "`"
+	names := make([]string, 0, len(chains))
+	for _, c := range chains {
+		names = append(names, "`"+c.Name+"`")
 	}
 	return strings.Join(names, ", ")
 }
@@ -420,7 +472,23 @@ func (sr *SessionRouter) renderChains() string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "**Autotron chains (%d)**\n\n", len(chains))
+
+	// Split target-only chains from those that need operator-supplied
+	// `inputs:`. The two flows are different from the user's point of
+	// view — target-only chains run immediately on dispatch, while
+	// input-chains open a multi-message collection — so grouping
+	// them here surfaces the contract instead of hiding it behind
+	// a single flat list.
+	var targetOnly, withInputs []ChainSummary
 	for _, c := range chains {
+		if c.RequiresInputs {
+			withInputs = append(withInputs, c)
+		} else {
+			targetOnly = append(targetOnly, c)
+		}
+	}
+
+	renderRow := func(c ChainSummary) {
 		desc := c.Description
 		if desc == "" {
 			desc = "(no description)"
@@ -438,6 +506,42 @@ func (sr *SessionRouter) renderChains() string {
 		}
 		fmt.Fprintf(&b, "• **%s** — %s (%d steps)%s\n", c.Name, desc, c.StepCount, flagStr)
 	}
-	b.WriteString("\nRun one with: `run <chain> on <target>`")
+
+	if len(targetOnly) > 0 {
+		b.WriteString("**Target-only chains** — run with `run <chain> on <target>`:\n\n")
+		for _, c := range targetOnly {
+			renderRow(c)
+		}
+	}
+
+	if len(withInputs) > 0 {
+		if len(targetOnly) > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("**Input-collecting chains** — these prompt for named parameters before running:\n\n")
+		for _, c := range withInputs {
+			renderRow(c)
+			// List the input keys so operators know what they'll
+			// be asked for. Keep it tight: keys + first ~40 chars
+			// of the description. Sorted for determinism.
+			keys := make([]string, 0, len(c.Inputs))
+			for k := range c.Inputs {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				desc := c.Inputs[k]
+				if len(desc) > 60 {
+					desc = desc[:57] + "..."
+				}
+				fmt.Fprintf(&b, "    ↳ `%s` — %s\n", k, desc)
+			}
+		}
+		b.WriteString("\nStart one with `run <chain> on <target>`; reply with `key=value` per line " +
+			"(say `cancel` to abort, 10-minute timeout).")
+	} else {
+		b.WriteString("\nRun one with: `run <chain> on <target>`")
+	}
+
 	return b.String()
 }
