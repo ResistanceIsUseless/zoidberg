@@ -115,6 +115,14 @@ type ChatIntent struct {
 	// from the scan fields above.
 	ChainName string `json:"chain_name,omitempty"`
 
+	// Inputs carries chain-level named parameters collected from the
+	// operator via the pending-chain prompt flow (see pending_chain.go).
+	// Never populated by the LLM classifier — the json:"-" tag keeps
+	// it out of the structured-output schema. Synthesized inside the
+	// gateway when a follow-up message completes input collection,
+	// then passed into runner.Run as the inputs map.
+	Inputs map[string]string `json:"-"`
+
 	// General fields — direct reply for non-scan requests
 	Response string `json:"response,omitempty"`
 }
@@ -153,6 +161,34 @@ type SessionRouter struct {
 
 	mu        sync.RWMutex
 	active    map[string]*ManagedSession // key: "platform:conversationID"
+	// lastTargetByConv remembers the last sanitized target used in
+	// each conversation so follow-up messages like "continue with the
+	// vuln testing" can re-use it without the operator re-typing the
+	// hostname. Key matches sr.active ("platform:conversationID").
+	// Populated on every successful Validate in startScan/handleChain;
+	// never expired (memory is tiny — one string per channel).
+	lastTargetByConv map[string]string
+	// pendingChains holds in-flight chain-input-collection state per
+	// conversation. When `handleChain` is called for a chain with
+	// declared Inputs and none provided, we register an entry here,
+	// prompt the operator for the required keys, and route subsequent
+	// inbound messages from the same conversation into a parser that
+	// fills the missing values. Once complete (or cancelled), the
+	// entry is removed. Same key format as sr.active.
+	pendingChains map[string]*pendingChainState
+
+	// pendingApprovals holds in-flight Tier-2 approval prompts per
+	// conversation. Registered by buildApprovalCallback (solverrunner
+	// glue) when the dispatcher reaches its post-validation gate, and
+	// consumed by tryConsumePendingApproval on the next inbound
+	// message from the same conversation. Same key format as
+	// sr.active and sr.pendingChains.
+	//
+	// Keyed separately from pendingChains because a conversation can
+	// theoretically have one of each in flight (chain awaiting inputs
+	// + a different scan awaiting Tier-2 approval), though in practice
+	// the gateway serializes per-conversation work.
+	pendingApprovals map[string]*pendingApprovalState
 	eventSink     EventSink         // optional: receives copies of agent events
 	scanStartSink ScanLifecycleSink // optional: called when a scan starts
 	scanStopSink  ScanLifecycleSink // optional: called when a scan completes
@@ -214,6 +250,9 @@ func NewSessionRouter(
 		router:   router,
 		cfg:      cfg,
 		active:   make(map[string]*ManagedSession),
+		lastTargetByConv: make(map[string]string),
+		pendingChains:    make(map[string]*pendingChainState),
+		pendingApprovals: make(map[string]*pendingApprovalState),
 	}
 }
 
@@ -307,6 +346,26 @@ func (sr *SessionRouter) Route(ctx context.Context, ch Channel, msg InboundMessa
 		return
 	}
 
+	// Tier-2 approval prompts take precedence over both pending
+	// chain-input collection and intent classification: the operator
+	// is replying to a "approve these follow-ups?" question we just
+	// posted, not starting a new chain. Auto-decline on TTL is
+	// handled inside the dispatcher's ApproveFollowups goroutine,
+	// not here.
+	if sr.tryConsumePendingApproval(ctx, ch, msg) {
+		return
+	}
+
+	// If this conversation has a pending chain-input collection,
+	// route the message into the collector first. It consumes
+	// key=value replies, handles "cancel", and re-enters handleChain
+	// once the required inputs are filled. Returning true means the
+	// message was handled — skip the normal classifier so a partial
+	// "url=https://…" line doesn't get LLM-classified as "general".
+	if sr.tryConsumePendingChain(ctx, ch, msg) {
+		return
+	}
+
 	stopTyping := ch.SendTyping(ctx, msg.ConversationID)
 	intent, err := sr.classifyIntent(ctx, ch, msg)
 	stopTyping()
@@ -376,7 +435,7 @@ func (sr *SessionRouter) helpText() string {
 
 	var b strings.Builder
 	b.WriteString("Hi — I'm Zoidberg, an autonomous security recon agent. Here's what you can ask me:\n\n")
-	b.WriteString("• **Run a scan** — e.g. `scan example.com for vulnerabilities` (modes: bounty, recon, pentest, ctf, code_review)\n")
+	b.WriteString("• **Run a scan** — e.g. `scan example.com for vulnerabilities` (modes: bounty, recon, pentest, pentest-deep, ctf, code_review)\n")
 	if chainCount > 0 {
 		fmt.Fprintf(&b, "• **Run a chain** — e.g. `portscan 10.0.0.0/24`, `recon example.com`, `run scan-nuclei on https://x.com` (%d chains available; ask `what chains do you have`)\n", chainCount)
 	}
@@ -394,16 +453,60 @@ func (sr *SessionRouter) helpText() string {
 	return b.String()
 }
 
+// resolveTarget returns intentTarget when the classifier extracted
+// one; otherwise it falls back to the last target used in this
+// conversation. Lets follow-ups like "continue with vuln scanning"
+// work without forcing the operator to re-type the host every
+// message. Returns "" if neither is set.
+func (sr *SessionRouter) resolveTarget(platform, conv, intentTarget string) string {
+	if strings.TrimSpace(intentTarget) != "" {
+		return intentTarget
+	}
+	sr.mu.RLock()
+	defer sr.mu.RUnlock()
+	return sr.lastTargetByConv[platform+":"+conv]
+}
+
+// rememberTarget caches the sanitized target so the next message in
+// this conversation can re-use it via resolveTarget. No-op for blank.
+func (sr *SessionRouter) rememberTarget(platform, conv, sanitized string) {
+	if strings.TrimSpace(sanitized) == "" {
+		return
+	}
+	sr.mu.Lock()
+	sr.lastTargetByConv[platform+":"+conv] = sanitized
+	sr.mu.Unlock()
+}
+
+// targetHint extends an "Invalid target" message with a contextual
+// hint when nothing was extracted AND nothing was previously cached.
+// Prevents the silent "empty target" UX where the operator can't
+// tell whether the bot forgot context or never had it.
+func (sr *SessionRouter) targetHint(platform, conv, intentTarget string) string {
+	if strings.TrimSpace(intentTarget) != "" {
+		return ""
+	}
+	sr.mu.RLock()
+	prev := sr.lastTargetByConv[platform+":"+conv]
+	sr.mu.RUnlock()
+	if prev != "" {
+		return ""
+	}
+	return " — try `scan example.com` to set a target for this conversation."
+}
+
 // startScan validates the target, creates a session, spawns the agent loop,
 // and starts the event relay goroutine.
 func (sr *SessionRouter) startScan(ctx context.Context, ch Channel, msg InboundMessage, intent ChatIntent) error {
-	sanitized, err := ValidateTarget(intent.Target)
+	target := sr.resolveTarget(ch.Name(), msg.ConversationID, intent.Target)
+	sanitized, err := ValidateTarget(target)
 	if err != nil {
 		return ch.Send(ctx, OutboundMessage{
 			ConversationID: msg.ConversationID,
-			Text:           fmt.Sprintf("Invalid target: %s", err),
+			Text:           fmt.Sprintf("Invalid target: %s%s", err, sr.targetHint(ch.Name(), msg.ConversationID, intent.Target)),
 		})
 	}
+	sr.rememberTarget(ch.Name(), msg.ConversationID, sanitized)
 
 	mode := intent.Mode
 	if mode == "" {
@@ -487,9 +590,24 @@ func (sr *SessionRouter) startScan(ctx context.Context, ch Channel, msg InboundM
 	skillCatalog := sr.skills
 	sr.mu.RUnlock()
 	auditDir := defaultAuditDir() // resolves to ~/.zoidberg/audit
-	chainsDir := ""               // chat-mode does not auto-validate via chains today
+	// chainsDir feeds preflight (recon-basic). Empty disables; the
+	// solverrunner treats empty as "cold start" via preflight.Prepare.
+	sr.mu.RLock()
+	chainsDir := sr.chainsDir
+	sr.mu.RUnlock()
 	ag := newSolverRunner(sanitized, mode, objective, sr.cfg,
-		skillCatalog, auditDir, chainsDir, nil /* default slog */)
+		skillCatalog, auditDir, chainsDir, sr.router, nil /* default slog */)
+
+	// Wire the Tier-2 human-in-the-loop approval gate when the
+	// engagement mode + env policy say to ask. Default-on for
+	// `pentest`; `recon` stays autonomous (passive, low-cost).
+	// `ZOIDBERG_INTERACTIVE=0` forces off; `=1` forces on for any
+	// mode. Setting nil leaves the dispatcher in legacy
+	// auto-approve behaviour for non-Discord/iMessage channels and
+	// for tests.
+	if shouldAskApproval(mode) {
+		ag.SetApproveFn(sr.buildApprovalCallback(ch, msg.ConversationID))
+	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 
@@ -535,8 +653,9 @@ func (sr *SessionRouter) startScan(ctx context.Context, ch Channel, msg InboundM
 			return
 		}
 		counts, _ := sr.db.GetEntityCounts(sessionID)
+		findings, _ := sr.db.GetAllFindings(sessionID)
 		elapsed := time.Since(managed.StartedAt)
-		summary := FormatDoneSummary(session, counts, elapsed)
+		summary := FormatDoneSummary(session, findings, counts, elapsed, sr.cfg.GraphStore.Neo4j)
 		_ = ch.Send(context.Background(), OutboundMessage{
 			ConversationID: msg.ConversationID,
 			Text:           summary,
@@ -558,6 +677,7 @@ func (sr *SessionRouter) relayEvents(ctx context.Context, ms *ManagedSession) {
 	var (
 		batchTimer *time.Timer
 		batchCount int
+		batchStart time.Time
 		batchTypes = make(map[string]int)
 	)
 
@@ -569,13 +689,25 @@ func (sr *SessionRouter) relayEvents(ctx context.Context, ms *ManagedSession) {
 		for t, c := range batchTypes {
 			parts = append(parts, fmt.Sprintf("%d %s", c, t))
 		}
+		// Pull the actual finding rows inserted during this batch
+		// window so the Discord/Slack message carries something
+		// actionable instead of "Found 1 new findings: 1 vuln".
+		// We filter by CreatedAt >= batchStart so we don't replay
+		// the full session history every time a batch fires.
+		header := fmt.Sprintf("Found %d new finding(s): %s", batchCount, strings.Join(parts, ", "))
+		body := formatBatchedFindings(sr.db, ms.SessionID, batchStart)
+		text := header
+		if body != "" {
+			text = header + "\n" + body
+		}
 		_ = ms.Channel.Send(ctx, OutboundMessage{
 			ConversationID: ms.ConvID,
-			Text:           fmt.Sprintf("Found %d new findings: %s", batchCount, strings.Join(parts, ", ")),
+			Text:           text,
 			InThread:       true,
 		})
 		batchCount = 0
 		batchTypes = make(map[string]int)
+		batchStart = time.Time{}
 	}
 
 	for {
@@ -609,6 +741,12 @@ func (sr *SessionRouter) relayEvents(ctx context.Context, ms *ManagedSession) {
 						batchTypes[t] += c
 					}
 					if batchTimer == nil {
+						// Anchor batchStart slightly in the past so
+						// findings inserted concurrently with the
+						// event delivery (clock skew, DB commit lag)
+						// still get picked up by the time-window
+						// filter in flushBatch.
+						batchStart = time.Now().Add(-2 * time.Second)
 						batchTimer = time.AfterFunc(5*time.Second, func() {
 							flushBatch()
 							batchTimer = nil
@@ -738,6 +876,43 @@ func (sr *SessionRouter) handleQuery(ctx context.Context, ch Channel, msg Inboun
 
 		counts, err := sr.db.GetEntityCounts(session.ID)
 		if err != nil || len(counts) == 0 {
+			// DB path yielded nothing. Precedence is now:
+			//   Neo4j (autotron graph) → findings.jsonl (legacy playbook path).
+			// The dispatcher path writes structured findings to the
+			// autotron graph via parsers; the legacy Claude Code
+			// playbook path writes to $AUDIT_DIR/findings.jsonl.
+			// Both need to render here so "show findings" works
+			// regardless of which engagement path produced the data.
+			// We prefer the graph because it carries structured
+			// severity / confidence / tool / asset linkage; the JSONL
+			// fallback only has what the playbook serialized.
+			neo4jFindings := readFindingsFromNeo4j(ctx, sr.cfg.GraphStore.Neo4j, session.Target, 25)
+			source := "neo4j (autotron graph)"
+			findings := neo4jFindings
+			if len(findings) == 0 {
+				findings = readFindingsJSONLForTarget(defaultAuditDir(), session.Target, session.ID)
+				source = "findings.jsonl (legacy playbook)"
+			}
+			if len(findings) > 0 {
+				sortBySeverity(findings)
+				var sb strings.Builder
+				sb.WriteString(banner)
+				fmt.Fprintf(&sb, "**%d finding(s) for `%s`** (source: %s):\n",
+					len(findings), session.Target, source)
+				const maxShown = 12
+				for i, f := range findings {
+					if i >= maxShown {
+						fmt.Fprintf(&sb, "…and %d more\n", len(findings)-maxShown)
+						break
+					}
+					sb.WriteString(formatFindingLine(f))
+					sb.WriteString("\n")
+				}
+				return ch.Send(ctx, OutboundMessage{
+					ConversationID: msg.ConversationID,
+					Text:           sb.String(),
+				})
+			}
 			emptyMsg := "No findings recorded for this scan."
 			if live {
 				emptyMsg = "No findings yet — scan is still running."
@@ -1240,7 +1415,7 @@ func (sr *SessionRouter) classifyIntent(ctx context.Context, ch Channel, msg Inb
 
 You are chatting with a user on %s. Classify the user's intent into one of these types and fill the matching fields:
 
-1. "scan" — they describe a target to scan with the autonomous agent loop. Extract: target (domain, IP/CIDR, URL, or repo URL), mode (bounty/recon/pentest/ctf/code_review; default "recon"), objective.
+1. "scan" — they describe a target to scan with the autonomous agent loop. Extract: target (domain, IP/CIDR, URL, or repo URL), mode (bounty/recon/pentest/pentest-deep/ctf/code_review; default "recon"; pentest-deep adds deeper subdomain enum + depth-3 crawl), objective.
 
 2. "chain" — they want to run a specific named autotron chain (deterministic pipeline, no LLM in the loop) on a target. Extract: chain_name (the exact name from the catalog below) and target.
 
@@ -1288,7 +1463,7 @@ Respond as JSON matching the ChatIntent schema.`, ch.Name(), sessionState, skill
 	}
 
 	validModes := map[string]bool{
-		"bounty": true, "ctf": true, "pentest": true,
+		"bounty": true, "ctf": true, "pentest": true, "pentest-deep": true,
 		"recon": true, "code_review": true,
 	}
 	if intent.Mode != "" && !validModes[intent.Mode] {

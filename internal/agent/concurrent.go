@@ -112,8 +112,24 @@ func (a *Agent) executeSingleTool(
 		decision.Args["target"] = agentCtx.Target
 	}
 
+	if reason := subdomainEnumeratorTargetError(agentCtx.Target, decision.Args["target"], manifest); reason != "" {
+		a.emit("error", EventError{Tool: decision.Tool, Message: reason})
+		a.failTracker.RecordFailure(decision.Tool, "subdomain_target_blocked")
+		a.recordBadDecision(sessionID, decision, reason)
+		return nil
+	}
+
 	// Smart target resolution (same as main iteration path).
 	a.resolveTargetForTool(sessionID, manifest, decision.Args)
+
+	if target := decision.Args["target"]; target != "" {
+		if valErr := tools.ValidateToolInput(manifest, target); valErr != nil {
+			a.emit("error", EventError{Tool: decision.Tool, Message: fmt.Sprintf("input validation: %v", valErr)})
+			a.failTracker.RecordFailure(decision.Tool, "input_type_mismatch")
+			a.recordBadDecision(sessionID, decision, valErr.Error())
+			return nil
+		}
+	}
 
 	// ── Execute tool with shared retry logic (includes timeout skip) ──
 	runResult := a.executeToolWithRetry(ctx, sessionID, manifest, decision)

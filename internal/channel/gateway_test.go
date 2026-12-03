@@ -50,6 +50,9 @@ func newRouterWithCfg(t *testing.T, cfg *config.Config) *SessionRouter {
 		db:     db,
 		cfg:    cfg,
 		active: make(map[string]*ManagedSession),
+		lastTargetByConv: make(map[string]string),
+		pendingChains:    make(map[string]*pendingChainState),
+		pendingApprovals: make(map[string]*pendingApprovalState),
 	}
 }
 
@@ -460,5 +463,46 @@ func TestRenderLLMProbe_RespectsContextCancel(t *testing.T) {
 	// cancellation so the user sees the actionable message.
 	if !strings.Contains(out, "LLM router not configured") {
 		t.Errorf("nil-router branch should win over ctx cancellation; got:\n%s", out)
+	}
+}
+
+// TestResolveTarget_FallbackToLastTarget proves that when the
+// classifier extracts no target on a follow-up message, we fall back
+// to the last sanitized target the operator used in this same
+// conversation. Without this, free-form follow-ups like "look at the
+// found endpoints" rejected with "Invalid target: empty target".
+func TestResolveTarget_FallbackToLastTarget(t *testing.T) {
+	sr := newRouterWithCfg(t, &config.Config{})
+
+	// Nothing cached yet, no intent target -> empty.
+	if got := sr.resolveTarget("discord", "c1", ""); got != "" {
+		t.Fatalf("expected empty resolution; got %q", got)
+	}
+
+	// Cache a target and confirm follow-ups inherit it.
+	sr.rememberTarget("discord", "c1", "example.com")
+	if got := sr.resolveTarget("discord", "c1", ""); got != "example.com" {
+		t.Fatalf("expected cached target; got %q", got)
+	}
+
+	// Explicit intent target always wins over cache.
+	if got := sr.resolveTarget("discord", "c1", "other.com"); got != "other.com" {
+		t.Fatalf("explicit target must win; got %q", got)
+	}
+
+	// Cache is scoped per platform+conversation.
+	if got := sr.resolveTarget("discord", "c2", ""); got != "" {
+		t.Fatalf("cache leaked across conversations; got %q", got)
+	}
+
+	// Hint shown only when both intent and cache are empty.
+	if h := sr.targetHint("discord", "c2", ""); h == "" {
+		t.Fatal("expected hint for empty/empty case")
+	}
+	if h := sr.targetHint("discord", "c1", ""); h != "" {
+		t.Fatalf("no hint when cache has value; got %q", h)
+	}
+	if h := sr.targetHint("discord", "c2", "x.com"); h != "" {
+		t.Fatalf("no hint when intent has value; got %q", h)
 	}
 }

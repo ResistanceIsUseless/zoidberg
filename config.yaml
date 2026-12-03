@@ -61,6 +61,14 @@ llm:
       model: "model-router"
       max_tokens: 2048
       temperature: 0.5
+    validate:
+      # Adversarial validation tier — intentionally uses a different provider
+      # from smart/cheap to prevent systematic blind spots (Cloudflare VVS pattern).
+      # claude (OAuth) gives an independent perspective from the Azure model-router.
+      provider: claude
+      model: "claude-sonnet-4-6"
+      max_tokens: 512
+      temperature: 0.1
 
   # Fallback chains — Model Router handles routing server-side, so the
   # fallback chain is only for when Azure itself is unreachable.
@@ -310,6 +318,21 @@ budget:
   warning_threshold: 0.8
   # Critical threshold as a fraction of max_cost_per_session (0.0 to 1.0)
   critical_threshold: 0.95
+
+# Solver-mode (pentest chat / `zoidberg solve`) configuration. Controls
+# the Claude Code subprocess that zoidberg spawns for goal-directed runs.
+solver:
+  claude:
+    # Route Claude Code at Matt's Azure AI Foundry Anthropic endpoint
+    # instead of api.anthropic.com. Verified working 2026-06-24 with
+    # claude-sonnet-4-6. Leaving these unset (or commenting them out)
+    # falls back to claude's default auth: ANTHROPIC_API_KEY in the
+    # parent shell OR `claude login` OAuth credentials.
+    base_url: "https://matth-mbppp40b-eastus2.services.ai.azure.com/anthropic"
+    # Name of the env var holding the API key for base_url. The *value*
+    # of this env var is exported as ANTHROPIC_API_KEY to the claude
+    # subprocess. Indirection keeps the secret out of this file.
+    api_key_env: "FIELDKIT_VALIDATOR_API_KEY"
 
 tools:
   dir: "tools"
@@ -670,6 +693,6 @@ subagent:
 # Default: sqlite (zero-dep, uses existing tables in zoidberg.db).
 # Optional: neo4j (requires Docker or remote instance).
 graph_store:
-  backend: neo4j
+  backend: sqlite
   neo4j:
     uri: "bolt://localhost:7687"

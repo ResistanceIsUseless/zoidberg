@@ -3,6 +3,10 @@ package channel
 import (
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/ResistanceIsUseless/zoidberg/internal/config"
+	"github.com/ResistanceIsUseless/zoidberg/internal/store"
 )
 
 // TestSplitMarkdown_ShortPassThrough: text under maxLen should be returned
@@ -126,4 +130,98 @@ func tail(s string, n int) string {
 		return s
 	}
 	return s[len(s)-n:]
+}
+
+// TestFormatDoneSummary_SeparatesFindingsFromSurface locks in the
+// post-incident contract: recon entity counts (subdomains, URLs, IPs)
+// must NEVER be rendered under a "Security findings" header. The old
+// implementation labeled the recon inventory as "Findings:" which the
+// operator (correctly) flagged as misleading. This test fails fast
+// if anyone reverts that.
+func TestFormatDoneSummary_SeparatesFindingsFromSurface(t *testing.T) {
+	session := &store.Session{
+		ID: "abc12345", Target: "example.com", Mode: "pentest", TotalCost: 0.42,
+	}
+	findings := []store.Finding{
+		{EntityType: "vulnerability", Value: "SQLi at /search", Severity: "high", SourceTool: "nuclei", Confidence: "0.9"},
+		{EntityType: "secret", Value: "AWS_SECRET_ACCESS_KEY=AKIA…", Severity: "critical", SourceTool: "trufflehog", Confidence: "1.0"},
+	}
+	counts := []store.EntityCount{
+		{EntityType: "subdomain", Count: 145},
+		{EntityType: "url", Count: 478},
+		{EntityType: "ip", Count: 12},
+	}
+	out := FormatDoneSummary(session, findings, counts, 5*time.Minute, config.Neo4jConfig{})
+
+	// Security section must announce real finding count.
+	if !strings.Contains(out, "Security findings: 2") {
+		t.Errorf("expected 'Security findings: 2' header; got:\n%s", out)
+	}
+	// Severity breakdown must surface critical+high.
+	if !strings.Contains(out, "critical 1") || !strings.Contains(out, "high 1") {
+		t.Errorf("expected severity breakdown 'critical 1 · high 1'; got:\n%s", out)
+	}
+	// Recon entities must live under a separately-labelled surface
+	// section, not under "Security findings".
+	if !strings.Contains(out, "Attack surface:") {
+		t.Errorf("expected 'Attack surface:' header for recon counts; got:\n%s", out)
+	}
+	if !strings.Contains(out, "145 subdomains") || !strings.Contains(out, "478 URLs") {
+		t.Errorf("expected inventory line with subdomain/URL counts; got:\n%s", out)
+	}
+	// Regression guard: the literal phrase "Findings:\n  145 subdomain"
+	// is the exact mislabel the operator complained about. Reject any
+	// rendering where a recon-entity count line appears under a header
+	// that just says "Findings".
+	if idx := strings.Index(out, "Findings:\n"); idx >= 0 {
+		// "Security findings:" is fine because it has the qualifier.
+		before := out[:idx]
+		if !strings.HasSuffix(before, "Security ") && !strings.HasSuffix(before, "**Security ") {
+			t.Errorf("bare 'Findings:' header detected — recon counts must be under 'Attack surface'; got:\n%s", out)
+		}
+	}
+	// Drill-down hint must be explicit and concrete.
+	if !strings.Contains(out, "`findings`") {
+		t.Errorf("expected drill-down hint mentioning `findings` command; got:\n%s", out)
+	}
+	if !strings.Contains(out, "`show <type>`") {
+		t.Errorf("expected drill-down hint mentioning `show <type>`; got:\n%s", out)
+	}
+}
+
+// TestFormatDoneSummary_NoFindings: when the scan produced zero
+// security findings, the operator should still see a clear "0"
+// statement (not silence, not absence-of-section). Surface section
+// renders independently.
+func TestFormatDoneSummary_NoFindings(t *testing.T) {
+	session := &store.Session{ID: "x", Target: "example.com", Mode: "recon"}
+	counts := []store.EntityCount{{EntityType: "subdomain", Count: 9}}
+	out := FormatDoneSummary(session, nil, counts, time.Minute, config.Neo4jConfig{})
+
+	if !strings.Contains(out, "Security findings: 0") {
+		t.Errorf("expected explicit 'Security findings: 0'; got:\n%s", out)
+	}
+	if !strings.Contains(out, "Attack surface: 9") {
+		t.Errorf("expected 'Attack surface: 9'; got:\n%s", out)
+	}
+}
+
+// TestFormatDoneSummary_TruncationHint: when the finding list is
+// longer than the inline cap, the operator must be told (a) how many
+// were hidden and (b) the exact command to see them all.
+func TestFormatDoneSummary_TruncationHint(t *testing.T) {
+	session := &store.Session{ID: "x", Target: "example.com", Mode: "pentest"}
+	var findings []store.Finding
+	for i := 0; i < 20; i++ {
+		findings = append(findings, store.Finding{
+			EntityType: "vulnerability", Value: "vuln", Severity: "low",
+		})
+	}
+	out := FormatDoneSummary(session, findings, nil, time.Minute, config.Neo4jConfig{})
+	if !strings.Contains(out, "and 12 more") {
+		t.Errorf("expected '…and 12 more' hint (20 total minus 8 shown); got:\n%s", out)
+	}
+	if !strings.Contains(out, "reply `findings`") {
+		t.Errorf("expected drill-down command in truncation hint; got:\n%s", out)
+	}
 }

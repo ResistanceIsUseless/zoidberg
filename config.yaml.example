@@ -126,6 +126,14 @@ llm:
       model: "gpt-4o"
       max_tokens: 2048
       temperature: 0.5
+    validate:
+      # Adversarial validation tier — intentionally different provider from smart/cheap.
+      # Use claude (OAuth) or any provider distinct from your smart tier to prevent
+      # systematic blind spots (Cloudflare VVS pattern). Only filters high/critical findings.
+      provider: claude
+      model: "claude-sonnet-4-6"
+      max_tokens: 512
+      temperature: 0.1
 
   # ── Fallback Chains ────────────────────────────────────────────────
   # When a provider fails (rate limit, outage, credit exhaustion), the

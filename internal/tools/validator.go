@@ -3,6 +3,7 @@ package tools
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -86,6 +87,13 @@ func ClassifyTarget(input string) EntityType {
 func ValidateToolInput(manifest *ToolManifest, target string) error {
 	targetType := ClassifyTarget(target)
 
+	if isWebTool(manifest) && containsIPWebTarget(target) {
+		return fmt.Errorf(
+			"web tool %q requires a DNS hostname, not a bare IP target %q",
+			manifest.Name, target,
+		)
+	}
+
 	// If the manifest doesn't declare requirements, allow anything.
 	if len(manifest.Requires) == 0 {
 		return nil
@@ -122,6 +130,36 @@ func ValidateToolInput(manifest *ToolManifest, target string) error {
 			"the agent tried to run a %s tool against a %s input",
 		manifest.Name, manifest.Requires, target, targetType,
 		describeToolPurpose(manifest), describeEntityType(targetType))
+}
+
+func isWebTool(manifest *ToolManifest) bool {
+	if manifest.HasTag("web") || manifest.HasTag("http") {
+		return true
+	}
+	for _, req := range manifest.Requires {
+		if req == "endpoint" {
+			return true
+		}
+	}
+	return false
+}
+
+func containsIPWebTarget(target string) bool {
+	for _, item := range strings.FieldsFunc(target, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	}) {
+		item = strings.TrimSpace(item)
+		if net.ParseIP(item) != nil {
+			return true
+		}
+		if host, _, err := net.SplitHostPort(item); err == nil && net.ParseIP(host) != nil {
+			return true
+		}
+		if parsed, err := url.Parse(item); err == nil && net.ParseIP(parsed.Hostname()) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // describeToolPurpose returns a human-readable description of what the

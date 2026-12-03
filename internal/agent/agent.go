@@ -608,13 +608,9 @@ func (a *Agent) Run(ctx context.Context, sessionID string) error {
 // work — the model has full agency over what to do next.
 //
 // toolSelectTier returns the LLM tier to use for tool selection decisions.
-// Quick mode upgrades from "cheap" to "smart" for better decisions with
-// a limited iteration budget.
+// Target-type and scope decisions use the smart tier in every mode.
 func (a *Agent) toolSelectTier() string {
-	if a.config.Agent.Quick {
-		return "smart"
-	}
-	return "cheap"
+	return "smart"
 }
 
 // DISCOVERY PIVOT: If the action queue (from Layer 2 Discovery Engine) has
@@ -1347,16 +1343,15 @@ func (a *Agent) restoreMemory(sessionID string) bool {
 //     the Host header — bare IPs often return default pages or 403s.
 //
 //  1. For tools requiring "endpoint": if the original target is a CIDR or bare
-//     IP with no HTTP scheme, build a comma-separated list of HTTP URLs from
-//     discovered service findings, preferring hostnames over bare IPs.
-//     Falls back to "http://{ip}" for each discovered IP if no services are known yet.
+//     IP with no HTTP scheme, build URLs from discovered services and DNS
+//     hostnames. IPs without an associated hostname are not used for web tools.
 //
 //  2. For tools requiring "ip" with a CIDR target: if we already have discovered
 //     live hosts, narrow the CIDR to only those IPs. This prevents re-scanning
 //     an entire /24 when a ping sweep already found the live hosts.
 //
-//  3. For tools requiring "ip" with a domain target: substitute the first
-//     resolved IP from findings so tools like nmap don't fail DNS resolution.
+//  3. For explicitly tagged IP-only tools with a domain target: substitute the
+//     first resolved IP from findings.
 func (a *Agent) resolveTargetForTool(sessionID string, manifest *tools.ToolManifest, args map[string]string) {
 	target := args["target"]
 	if target == "" {
@@ -1365,30 +1360,27 @@ func (a *Agent) resolveTargetForTool(sessionID string, manifest *tools.ToolManif
 
 	requiresEndpoint := false
 	requiresIP := false
-	requiresDomain := false
 	for _, req := range manifest.Requires {
 		switch req {
 		case "endpoint":
 			requiresEndpoint = true
 		case "ip":
 			requiresIP = true
-		case "domain":
-			requiresDomain = true
 		}
 	}
 
-	isWebTool := requiresEndpoint || requiresDomain || manifest.HasTag("web") || manifest.HasTag("http")
+	isWebTool := requiresEndpoint || manifest.HasTag("web") || manifest.HasTag("http")
 
 	// ── Case 0: web tool with bare IP target — prefer hostname ─────────────
 	// Virtual hosting, SNI, and CDN routing depend on the Host header.
 	// Hitting a bare IP often returns a default page, 403, or wrong site.
 	// Look up hostnames (subdomains/domains) that resolve to this IP.
-	if isWebTool && !requiresIP && looksLikeIP(target) && !strings.Contains(target, "/") {
+	if isWebTool && looksLikeIP(target) && !strings.Contains(target, "/") {
 		hostnames, err := a.store.GetHostnamesForIP(sessionID, target, 20)
 		if err == nil && len(hostnames) > 0 {
 			if requiresEndpoint {
 				// Build proper URLs from hostnames + discovered services.
-				urls := a.buildEndpointURLsFromHosts(sessionID, hostnames, target)
+				urls := a.buildEndpointURLsFromHosts(sessionID, hostnames)
 				if len(urls) > 0 {
 					joined := strings.Join(urls, ",")
 					log.Printf("[agent] Substituting IP %q with hostname URLs for %s: %s",
@@ -1433,8 +1425,9 @@ func (a *Agent) resolveTargetForTool(sessionID string, manifest *tools.ToolManif
 		// No hosts discovered yet — first scan, leave CIDR intact for host discovery.
 	}
 
-	// ── Case 3: tool needs IP and target is a domain ─────────────────────────
-	if requiresIP && !looksLikeIP(target) && !strings.Contains(target, "/") {
+	// ── Case 3: explicitly IP-only tool and target is a domain ───────────────
+	if requiresIP && manifest.HasTag("ip-only") && !isWebTool &&
+		!looksLikeIP(target) && !strings.Contains(target, "/") {
 		ips, err := a.store.GetFindingValues(sessionID, "ip", 10)
 		if err != nil || len(ips) == 0 {
 			return
@@ -1445,23 +1438,11 @@ func (a *Agent) resolveTargetForTool(sessionID string, manifest *tools.ToolManif
 		return
 	}
 
-	// ── Case 4: subdomain tool and target is already a subdomain ────────────
-	// Subdomain enumeration tools (subfinder, subscope) work best on apex/root
-	// domains. If the target has 3+ labels (e.g., "app.example.com"), strip
-	// the leftmost label so the tool enumerates siblings, not sub-subdomains.
-	if isSubdomainTool(manifest) && !looksLikeIP(target) && !strings.Contains(target, "/") {
-		labels := strings.Split(target, ".")
-		if len(labels) >= 3 {
-			parent := strings.Join(labels[1:], ".")
-			args["target"] = parent
-		}
-	}
 }
 
-// buildEndpointURLs constructs HTTP/HTTPS URLs from discovered service findings.
-// Services are stored as "port:proto" (e.g. "80:http", "443:https", "8080:http").
-// Prefers hostnames over bare IPs when available — virtual hosting and SNI
-// require the correct Host header for proper routing.
+// buildEndpointURLs constructs HTTP/HTTPS URLs from discovered services paired
+// with DNS hostnames. Bare IPs are excluded because web tools require the
+// intended hostname for virtual hosting and SNI.
 func (a *Agent) buildEndpointURLs(sessionID, originalTarget string) []string {
 	// Get discovered IPs.
 	ips, err := a.store.GetFindingValues(sessionID, "ip", 20)
@@ -1469,9 +1450,8 @@ func (a *Agent) buildEndpointURLs(sessionID, originalTarget string) []string {
 		return nil
 	}
 
-	// Build the list of hosts to use — prefer hostnames over bare IPs.
-	// For each IP, look up associated hostnames; fall back to the bare IP
-	// only if no hostnames are known.
+	// Build the list of hosts to use. Web tools require DNS hostnames so
+	// virtual hosting and SNI route to the intended site.
 	var hosts []string
 	seen := make(map[string]bool)
 	for _, ip := range ips {
@@ -1482,11 +1462,6 @@ func (a *Agent) buildEndpointURLs(sessionID, originalTarget string) []string {
 					seen[h] = true
 					hosts = append(hosts, h)
 				}
-			}
-		} else {
-			if !seen[ip] {
-				seen[ip] = true
-				hosts = append(hosts, ip)
 			}
 		}
 	}
@@ -1542,11 +1517,10 @@ func (a *Agent) buildEndpointURLs(sessionID, originalTarget string) []string {
 	return urls
 }
 
-// buildEndpointURLsFromHosts constructs HTTP/HTTPS URLs using hostnames instead
-// of bare IPs. This is critical for virtual hosting, SNI, and CDN routing where
-// the Host header determines which site is served. Falls back to the fallbackIP
-// if no HTTP services are known yet.
-func (a *Agent) buildEndpointURLsFromHosts(sessionID string, hostnames []string, fallbackIP string) []string {
+// buildEndpointURLsFromHosts constructs HTTP/HTTPS URLs using DNS hostnames.
+// This is critical for virtual hosting, SNI, and CDN routing where the Host
+// header determines which site is served.
+func (a *Agent) buildEndpointURLsFromHosts(sessionID string, hostnames []string) []string {
 	// Get discovered services to determine ports and schemes.
 	services, err := a.store.GetFindingValues(sessionID, "service", 50)
 	if err != nil || len(services) == 0 {

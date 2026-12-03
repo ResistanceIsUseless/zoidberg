@@ -159,15 +159,28 @@ var quickChains = map[TargetType][]string{
 	TargetRepo:   {"source_file", "dependency", "secret", "vulnerability"},
 }
 
+// codeReviewChains focuses on static analysis entity types.
+// All target types converge on the same source-code pipeline because
+// code_review mode only applies to repositories; non-repo targets are
+// treated as repos for gap-detection purposes.
+var codeReviewChains = map[TargetType][]string{
+	TargetDomain: {"source_file", "dependency", "secret", "vulnerability", "misconfiguration"},
+	TargetIP:     {"source_file", "dependency", "secret", "vulnerability", "misconfiguration"},
+	TargetURL:    {"source_file", "dependency", "secret", "vulnerability", "misconfiguration"},
+	TargetRepo:   {"source_file", "dependency", "secret", "vulnerability", "misconfiguration"},
+}
+
 // chainsForMode returns the priority chain map appropriate for the given mode.
 func chainsForMode(mode string) map[TargetType][]string {
 	switch mode {
-	case "pentest":
+	case "pentest", "pentest-deep":
 		return pentestChains
 	case "bounty":
 		return bountyChains
 	case "ctf":
 		return ctfChains
+	case "code_review":
+		return codeReviewChains
 	default:
 		return priorityChains
 	}
@@ -336,6 +349,24 @@ func isSubdomainTarget(target string) bool {
 	target = strings.TrimRight(target, ".")
 	labels := strings.Split(target, ".")
 	return len(labels) >= 3
+}
+
+func subdomainEnumeratorTargetError(scopeTarget, target string, manifest *tools.ToolManifest) string {
+	if !isSubdomainTool(manifest) {
+		return ""
+	}
+
+	blockedTarget := target
+	if isSubdomainTarget(scopeTarget) {
+		blockedTarget = scopeTarget
+	} else if !isSubdomainTarget(target) {
+		return ""
+	}
+
+	return fmt.Sprintf(
+		"subdomain enumeration is not run against leaf host %q; target will not be rewritten to its parent",
+		blockedTarget,
+	)
 }
 
 // filterSubdomainEnumerators removes tools whose primary purpose is to

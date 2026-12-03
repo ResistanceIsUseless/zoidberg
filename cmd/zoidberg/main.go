@@ -1104,6 +1104,21 @@ func runAgentMode(
 	enabledChannels channelFlags,
 	dbPath string, // passed through so the chat-mode doctor handler can probe the DB section
 ) {
+	// Singleton guard. Two agent processes on the same channel set
+	// will both consume every Discord message and fire duplicate
+	// scans (see singleton.go for the full failure analysis). Fail
+	// fast with a self-describing error before any channel
+	// connections or scans can start.
+	releaseLock, lockErr := acquireAgentSingleton(enabledChannels)
+	if lockErr != nil {
+		fmt.Fprintf(os.Stderr, "Error: %s\n", lockErr)
+		os.Exit(1)
+	}
+	defer releaseLock()
+	if os.Getenv("ZOIDBERG_SKIP_SINGLETON") != "" {
+		log.Printf("[agent-mode] singleton guard bypassed via ZOIDBERG_SKIP_SINGLETON")
+	}
+
 	fmt.Print(ui.AgentModeInfo(version))
 
 	sr := channel.NewSessionRouter(db, writer, registry, runner, parser, router, cfg)
@@ -1283,6 +1298,19 @@ func runAgentMode(
 			defer wg.Done()
 			handler := func(hCtx context.Context, msg channel.InboundMessage) {
 				go sr.Route(hCtx, ch, msg)
+			}
+			// Phase-2 approval flow: when the channel implements
+			// the optional ReactionListener capability, register a
+			// reaction handler that delivers tap-decisions to the
+			// approval flow. Channels without reaction support
+			// (iMessage, terminal) skip this and fall back to text
+			// replies. Type assertion is the right interface here
+			// — a hard dependency would force every adapter to
+			// stub a no-op reaction handler.
+			if rl, ok := ch.(channel.ReactionListener); ok {
+				rl.OnReaction(func(rCtx context.Context, ev channel.ReactionEvent) {
+					sr.HandleReaction(rCtx, ch, ev)
+				})
 			}
 			if err := ch.Connect(ctx, handler); err != nil {
 				if ctx.Err() == nil {

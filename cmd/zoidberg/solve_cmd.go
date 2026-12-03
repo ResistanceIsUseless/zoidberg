@@ -12,6 +12,7 @@ import (
 
 	"github.com/ResistanceIsUseless/zoidberg/internal/budget"
 	"github.com/ResistanceIsUseless/zoidberg/internal/fleet"
+	"github.com/ResistanceIsUseless/zoidberg/internal/preflight"
 	"github.com/ResistanceIsUseless/zoidberg/internal/skills"
 	"github.com/ResistanceIsUseless/zoidberg/internal/solver"
 	"github.com/ResistanceIsUseless/zoidberg/pkg/audit"
@@ -57,10 +58,45 @@ func runSolve(goal, target, scopePath string, budgetUSD float64, budgetTokens, b
 		}
 	}
 
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	// Resolve autotron chains dir and run the preflight roster builder.
+	// Empty seed path is fine — fieldkit-mcp's SeedLoot no-ops on it.
+	chainsDir, _ := resolveAutotronChainsDir("")
+	auditDir := filepath.Join(home, ".zoidberg", "audit")
+	seedPath := preflight.Prepare(ctx, target, scopePath, chainsDir, auditDir, logger,
+		func(stage string, sum *preflight.Summary) {
+			switch stage {
+			case "start":
+				fmt.Printf("Preflight: running recon-basic against %s...\n", target)
+			case "complete":
+				if sum != nil {
+					fmt.Printf("Preflight: seeded %d loot records (%d subdomains, %d live URLs) in %s\n",
+						sum.LootRecords, sum.Subdomains, sum.LiveURLs, sum.Elapsed.Round(time.Second))
+					for _, t := range sum.StepTimings {
+						status := "ok"
+						if t.Skipped {
+							status = "skipped"
+						} else if t.Err != "" {
+							status = "err"
+						}
+						fmt.Printf("  - %-12s %s  %s  exit=%d  bytes=%d\n",
+							t.StepID, t.Duration.Round(100*time.Millisecond), status, t.ExitCode, t.BytesOut)
+					}
+				}
+			}
+		})
+	if seedPath != "" {
+		defer os.Remove(seedPath)
+	}
+
 	cfg := solver.Config{
-		Goal:      goal,
-		Target:    target,
-		ScopePath: scopePath,
+		Goal:         goal,
+		Target:       target,
+		ScopePath:    scopePath,
+		LootSeedPath: seedPath,
+		ChainsDir:    chainsDir,
 		BudgetLimit: budget.Limit{
 			MaxTokens:    budgetTokens,
 			MaxUSD:       budgetUSD,
@@ -70,12 +106,9 @@ func runSolve(goal, target, scopePath string, budgetUSD float64, budgetTokens, b
 			CriticalFrac: 0.95,
 		},
 		Skills:   allSkills,
-		AuditDir: filepath.Join(home, ".zoidberg", "audit"),
+		AuditDir: auditDir,
 		Logger:   logger,
 	}
-
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
 
 	fmt.Printf("Solver session starting\n")
 	fmt.Printf("  Goal:    %s\n", goal)

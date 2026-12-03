@@ -30,6 +30,33 @@ type Config struct {
 	SubAgent     SubAgentConfig     `yaml:"subagent"`
 	GraphStore   GraphStoreConfig   `yaml:"graph_store"`
 	Pipeline     PipelineConfig     `yaml:"pipeline"`
+	Solver       SolverConfig       `yaml:"solver"`
+}
+
+// SolverConfig controls the Claude Code subprocess launched by solver-mode
+// (chat-mode `pentest` and the `zoidberg solve` CLI). Unset → claude
+// inherits the operator's shell env unchanged.
+type SolverConfig struct {
+	Claude SolverClaudeConfig `yaml:"claude"`
+}
+
+// SolverClaudeConfig configures the auth endpoint Claude Code subprocess
+// uses. Lets a deployment route claude through an Anthropic-compatible
+// endpoint (Azure AI Foundry, Bedrock proxy) without mutating the
+// operator's shell. When BaseURL is empty, claude hits api.anthropic.com
+// using whatever auth (ANTHROPIC_API_KEY or `claude login` OAuth) the
+// inherited env provides.
+type SolverClaudeConfig struct {
+	// BaseURL is exported as ANTHROPIC_BASE_URL to the claude subprocess.
+	// Example: "https://my-resource.services.ai.azure.com/anthropic"
+	BaseURL string `yaml:"base_url"`
+
+	// APIKeyEnv is the name of an environment variable holding the API
+	// key for BaseURL. The value of that env var (NOT the var name) is
+	// exported as ANTHROPIC_API_KEY to the subprocess. Indirection
+	// keeps secrets out of YAML. Ignored when BaseURL is empty.
+	// Example: "FIELDKIT_VALIDATOR_API_KEY"
+	APIKeyEnv string `yaml:"api_key_env"`
 }
 
 // PipelineConfig controls the stage-driven pipeline execution engine (Phase 2).
@@ -740,11 +767,11 @@ func (c *Config) validate() error {
 	// Validate mode if set.
 	if c.Agent.DefaultMode != "" {
 		validModes := map[string]bool{
-			"bounty": true, "ctf": true, "pentest": true,
+			"bounty": true, "ctf": true, "pentest": true, "pentest-deep": true,
 			"recon": true, "code_review": true,
 		}
 		if !validModes[c.Agent.DefaultMode] {
-			return fmt.Errorf("agent.default_mode: %q is not valid (bounty|ctf|pentest|recon|code_review)", c.Agent.DefaultMode)
+			return fmt.Errorf("agent.default_mode: %q is not valid (bounty|ctf|pentest|pentest-deep|recon|code_review)", c.Agent.DefaultMode)
 		}
 	}
 
@@ -1046,6 +1073,23 @@ func (c *Config) applyDefaults() {
 	// Graph store defaults — SQLite by default (zero-dep).
 	if c.GraphStore.Backend == "" {
 		c.GraphStore.Backend = "sqlite"
+	}
+	// Env overrides for Neo4j let operators wire the bolt endpoint
+	// from .env (NEO4J_URI / NEO4J_USERNAME / NEO4J_PASSWORD) without
+	// editing YAML. Env wins over file — matches the validator
+	// FIELDKIT_VALIDATOR_API_KEY override pattern. Without a password
+	// (file or env), handleChain still tries to connect; Neo4j 5
+	// refuses unauth'd Bolt, so the chain runs without graph
+	// persistence (runner.Graph stays nil) and parsers no-op. That's
+	// the same fail-open behaviour as before this block existed.
+	if v := os.Getenv("NEO4J_URI"); v != "" {
+		c.GraphStore.Neo4j.URI = v
+	}
+	if v := os.Getenv("NEO4J_USERNAME"); v != "" {
+		c.GraphStore.Neo4j.Username = v
+	}
+	if v := os.Getenv("NEO4J_PASSWORD"); v != "" {
+		c.GraphStore.Neo4j.Password = v
 	}
 	if c.GraphStore.Neo4j.URI == "" {
 		c.GraphStore.Neo4j.URI = "bolt://localhost:7687"
